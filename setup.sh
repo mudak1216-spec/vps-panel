@@ -67,7 +67,7 @@ cek_izin_ip() {
         exit 1
     fi
     local daftar
-    daftar="$(curl -fsSL --max-time 15 "https://raw.githubusercontent.com/mudak1216-spec/vps-panel/main/izin-ip.txt" 2>/dev/null)"
+    daftar="$(curl -fsSL --max-time 15 "https://raw.githubusercontent.com/mudak1216-spec/izin-ip/main/izin-ip.txt" 2>/dev/null)"
     if [[ -z "$daftar" ]]; then
         echo -e "${ERROR} Daftar izin IP tidak bisa diambil. Periksa jaringan lalu coba lagi."
         exit 1
