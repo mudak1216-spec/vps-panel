@@ -1,0 +1,9 @@
+[Unit]
+Description=Jalankan backup otomatis NS Panel tiap hari pukul 02:00
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
