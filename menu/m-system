@@ -227,6 +227,12 @@ ui_item 9 "FIX All Service"
 ui_item 10 "Hapus All User Vray"
 ui_item 11 "Cleanup Akun Kedaluwarsa"
 ui_item 12 "CEK KEAMANAN (Penyusupan)"
+ui_item 13 "NOTIFIKASI TELEGRAM"
+ui_item 14 "BACKUP OTOMATIS HARIAN"
+ui_item 15 "CEK SERTIFIKAT SSL"
+ui_item 16 "LIMIT LOGIN PER AKUN"
+ui_item 17 "LAPORAN BANDWIDTH PER AKUN"
+ui_item 18 "UPDATE SCRIPT"
 ui_item 0 "Back Menu"
 ui_end
 printf '%b Select menu › %b' "$GN" "$NC"
@@ -244,6 +250,12 @@ case $opt in
 10) clear ; hapus ;;
 11) clear ; cleanup_expired ;;
 12) clear ; cek-keamanan ; sleep 2 ; exec m-system ;;
+13) clear ; telegram ; sleep 2 ; exec m-system ;;
+14) clear ; backup-otomatis ; sleep 2 ; exec m-system ;;
+15) clear ; cek-sertifikat ; sleep 2 ; exec m-system ;;
+16) clear ; limit-login ; sleep 2 ; exec m-system ;;
+17) clear ; laporan-bandwidth ; sleep 2 ; exec m-system ;;
+18) clear ; update-script ; sleep 2 ; exec m-system ;;
 0) clear ; menu ;;
 x) exit ;;
 *) echo -e "" ; echo "Tekan tombol apa saja untuk kembali ke menu" ; sleep 1 ; menu ;;
