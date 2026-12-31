@@ -1053,17 +1053,20 @@ fetch_file() {
     local rel="$1"
     local dst="$2"
     mkdir -p "$(dirname "$dst")"
+    # Tulis ke file sementara lalu mv: menimpa binary yang sedang jalan
+    # gagal "Text file busy" saat install ulang.
+    local _tmp="${dst}.tmp.$$"
     if [ -f "${SCRIPT_DIR}/${rel}" ]; then
-        cp -f "${SCRIPT_DIR}/${rel}" "$dst" || return 1
+        cp -f "${SCRIPT_DIR}/${rel}" "$_tmp" || { rm -f "$_tmp"; return 1; }
     elif [ -n "${REPO:-}" ]; then
-        wget -q -O "$dst" "${REPO}${rel}" || curl -fsSL "${REPO}${rel}" -o "$dst" || { rm -f "$dst"; return 1; }
+        wget -q -O "$_tmp" "${REPO}${rel}" || curl -fsSL "${REPO}${rel}" -o "$_tmp" || { rm -f "$_tmp"; return 1; }
     else
         echo "Error: ${rel} not found locally" >&2
         return 1
     fi
-    # Unduhan gagal bisa meninggalkan file kosong/setengah — pemanggil yang
-    # mengabaikan kode kembali akan memasang file rusak itu. Tolak di sini.
-    [[ -s "$dst" ]] || { rm -f "$dst"; return 1; }
+    [[ -s "$_tmp" ]] || { rm -f "$_tmp"; return 1; }
+    chmod --reference="$dst" "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" "$dst" || { rm -f "$_tmp"; return 1; }
 }
 
 run_file() {
