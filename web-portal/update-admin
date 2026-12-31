@@ -1,0 +1,148 @@
+#!/usr/bin/python3
+"""Privileged, stdin-only credential updater for the NS TUNNELING portal."""
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sys
+import tempfile
+
+CONFIG_PATH = "/etc/ns-tunneling/portal.json"
+CREDENTIAL_PATH = "/etc/ns-tunneling/portal-credentials.txt"
+USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{1,31}$")
+PASSWORD_RE = re.compile(r"^[A-Za-z0-9!@#$%^&*._+\-]{12,64}$")
+MAX_INPUT = 4096
+
+
+def fail():
+    raise SystemExit("Credential update rejected.")
+
+
+def atomic_write(path, content, mode, uid, gid):
+    directory = os.path.dirname(path)
+    fd, temporary = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", dir=directory)
+    try:
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        dirfd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def main():
+    import grp
+
+    chunks = []
+    total = 0
+    while total <= MAX_INPUT:
+        chunk = os.read(0, min(1024, MAX_INPUT + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > MAX_INPUT:
+        fail()
+    raw = b"".join(chunks)
+    try:
+        request = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        fail()
+    if not isinstance(request, dict) or any(not isinstance(request.get(k), str) for k in
+            ("current_password", "new_username", "new_password")):
+        fail()
+
+    new_username = request["new_username"]
+    new_password = request["new_password"]
+    current_password = request["current_password"]
+    if not USERNAME_RE.fullmatch(new_username) or len(new_username) < 2:
+        fail()
+    if len(current_password) > 128 or len(new_password) > 128 or "\n" in new_password or "\r" in new_password:
+        fail()
+    # Password admin baru wajib memenuhi PASSWORD_RE (12-64, charset aman)
+    # di helper ini juga, bukan hanya di app.py.
+    if new_password and not PASSWORD_RE.fullmatch(new_password):
+        fail()
+
+    try:
+        with open(CONFIG_PATH, "rb") as handle:
+            old_config_bytes = handle.read(65536)
+        config = json.loads(old_config_bytes.decode("utf-8"))
+        old_username = config.get("username", "admin")
+        salt = bytes.fromhex(config["salt"])
+        iterations = int(config["iterations"])
+        stored_hash = config["password_hash"]
+        if not (100000 <= iterations <= 2000000) or len(salt) < 16 or len(stored_hash) != 64:
+            fail()
+        candidate = hashlib.pbkdf2_hmac("sha256", current_password.encode("utf-8"), salt, iterations).hex()
+        if not hmac.compare_digest(candidate, stored_hash):
+            fail()
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        fail()
+
+    if new_username == old_username and not new_password:
+        fail()
+
+    updated = dict(config)
+    updated["username"] = new_username
+    updated["session_secret"] = secrets.token_hex(32)
+    if new_password:
+        new_salt = secrets.token_bytes(24)
+        updated["salt"] = new_salt.hex()
+        updated["password_hash"] = hashlib.pbkdf2_hmac(
+            "sha256", new_password.encode("utf-8"), new_salt, iterations
+        ).hex()
+
+    try:
+        with open(CREDENTIAL_PATH, "rb") as handle:
+            old_credential_bytes = handle.read(4096)
+    except FileNotFoundError:
+        old_credential_bytes = b""
+    old_credential_password = ""
+    try:
+        old_credential_password = next(
+            line.split(":", 1)[1].strip() for line in old_credential_bytes.decode("utf-8").splitlines()
+            if line.startswith("Password:")
+        )
+    except (UnicodeDecodeError, StopIteration):
+        pass
+    credential_password = new_password or old_credential_password
+    credential_content = "Username: {}\n".format(new_username)
+    if credential_password:
+        credential_content += "Password: {}\n".format(credential_password)
+
+    www_gid = grp.getgrnam("www-data").gr_gid
+    new_config_bytes = (json.dumps(updated, separators=(",", ":")) + "\n").encode("utf-8")
+    try:
+        atomic_write(CONFIG_PATH, new_config_bytes, 0o640, 0, www_gid)
+        try:
+            atomic_write(CREDENTIAL_PATH, credential_content.encode("utf-8"), 0o600, 0, 0)
+        except OSError:
+            atomic_write(CONFIG_PATH, old_config_bytes, 0o640, 0, www_gid)
+            raise
+    except OSError:
+        fail()
+
+    print("OK")
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0 or len(sys.argv) != 1:
+        fail()
+    main()

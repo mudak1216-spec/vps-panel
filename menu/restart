@@ -1,0 +1,52 @@
+#!/bin/bash
+R="\e[1;31m"
+G="\e[92;1m"
+Y="\e[33m"
+B="\e[36m"
+C="\e[36m"
+M="\e[32m"
+W="\e[37;1m"
+NC="\e[0m"
+clear
+echo -e ""
+echo -e " ${G} Starting Restart All Service ${NC}"
+sleep 2
+systemctl daemon-reload >/dev/null 2>&1 || true
+
+# Restart SEMUA service (utama + pendukung). Service yang tidak ada
+# di VPS ini dilewati diam-diam. Berbeda dengan versi lama, di sini
+# SlowDNS/NSDNS/UDP/DNS/OneRing/portal benar-benar di-restart (v73:
+# nsdns dulu tidak ada di daftar ini, mux di-restart tapi NSDNS tidak), bukan cuma
+# di-enable --now (yang tidak menghidupkan ulang service yang jalan).
+for svc in ws ns-onering haproxy xray slowdns-hc slowdns-mux vmip vlip trip ssip hyip hyquota sship limitvmess limitvless limittrojan limitshadowsocks atd hysteria-server openvpn-server@server-tcp openvpn-server@server-udp ssh dropbear nginx cron slowdns nsdns slowdns-rules udp-mini-1 udp-mini-2 udp-mini-3 udp-custom ns-dnsfwd ns-dns53-split ns-tunneling-portal vnstat; do
+    systemctl restart "$svc" >/dev/null 2>&1 || true
+done
+
+# Pastikan layanan pendukung aktif saat boot
+systemctl enable --now netfilter-persistent rc-local slowdns slowdns-rules nsdns slowdns-mux udp-mini-1 udp-mini-2 udp-mini-3 udp-custom ns-dnsfwd ns-dns53-split ns-onering ns-tunneling-portal hysteria-server >/dev/null 2>&1 || true
+netfilter-persistent save >/dev/null 2>&1 || true
+netfilter-persistent reload >/dev/null 2>&1 || true
+
+echo ""
+echo -e " ${G} Status setelah restart: ${NC}"
+OFF_COUNT=0
+for svc in ssh dropbear nginx haproxy xray hysteria-server ws ns-onering slowdns slowdns-hc slowdns-mux nsdns udp-mini-1 udp-mini-2 udp-mini-3 udp-custom ns-dnsfwd ns-dns53-split ns-tunneling-portal cron vmip vlip trip ssip hyip hyquota sship limitvmess limitvless limittrojan limitshadowsocks; do
+    if systemctl is-active --quiet "$svc" 2>/dev/null; then
+        printf "  %-22s : ${G}ON${NC}\n" "$svc"
+    else
+        printf "  %-22s : ${R}OFF${NC}\n" "$svc"
+        OFF_COUNT=$((OFF_COUNT + 1))
+    fi
+done
+if [ "$OFF_COUNT" -gt 0 ]; then
+    echo ""
+    echo -e " ${Y} Ada $OFF_COUNT service yang OFF. Cek lognya: systemctl status <nama> --no-pager -l ${NC}"
+fi
+echo ""
+if [ -x /usr/local/sbin/fixweb ]; then
+    echo ""
+    /usr/local/sbin/fixweb --verify-only || true
+fi
+echo -e " ${G} Back to menu in 2 sec ${NC}"
+sleep 2
+exec menu

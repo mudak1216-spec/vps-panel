@@ -1,0 +1,94 @@
+#!/bin/bash
+FR='\033[38;5;81m'
+TT='\033[1;38;5;81m'
+NM='\033[1;38;5;81m'
+GN='\033[38;5;114m'
+NC='\033[0m'
+
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+COLOR_CONF="/etc/autoscript-vip/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+# Helper tampilan bersama (ui-theme); bila tidak ada, pakai fallback di bawah.
+_UI_THEME=""
+for _ui_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+    [[ -f "$_ui_p" ]] && { _UI_THEME="$_ui_p"; break; }
+done
+[[ -n "$_UI_THEME" ]] && . "$_UI_THEME" || true
+unset _ui_p _UI_THEME
+# Fallback tampilan bila ui-theme tidak ditemukan (instalasi lama):
+# fungsi yang sama, gaya polos tanpa kotak. Script tetap jalan.
+if ! type ui_title >/dev/null 2>&1; then
+: "${FR:=\033[38;5;81m}"; : "${GD:=\033[38;5;114m}"; : "${TT:=\033[1;38;5;81m}"
+: "${NM:=\033[1;38;5;81m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+: "${GN:=\033[38;5;114m}"; : "${RD:=\033[38;5;196m}"; : "${GR:=\033[38;5;245m}"
+: "${R:=\033[1;31m}"; : "${G:=\033[92;1m}"; : "${NC:=\033[0m}"
+ui_title() { echo -e "${TT}$1${NC}"; }
+ui_end() { :; }
+ui_sep() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_bar_top() { ui_sep; }
+ui_bar_sep() { ui_sep; }
+ui_bar_bot() { ui_sep; }
+ui_section() { echo -e "${GD}▶ $1${NC}"; }
+ui_row() { echo -e " $1"; }
+ui_center() { echo -e " $1"; }
+ui_item() { if [[ "$1" == "0" || "$1" == "00" ]]; then printf '  %b[%2s]%b %s\n' "$RD" "$1" "$NC" "$2"; else printf '  %b[%2s]%b %s\n' "$NM" "$1" "$NC" "$2"; fi; }
+ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_kv_plain() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_divider() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_ok() { printf '%b[OK]%b %s\n' "$GN" "$NC" "$1"; }
+ui_err() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1"; }
+ui_note() { printf '%b%s%b\n' "$GR" "$1" "$NC"; }
+fi
+
+HELPER=""
+for _h in /usr/local/sbin/ns-tunneling-create-user "$(dirname "${BASH_SOURCE[0]:-$0}")/../web-portal/create-account"; do
+    [[ -x "$_h" || -f "$_h" ]] && { HELPER="$_h"; break; }
+done
+run_helper() {
+    if [[ -z "$HELPER" ]]; then
+        ui_err "Helper ns-tunneling-create-user tidak ditemukan. Jalankan setup/update panel dulu."
+        return 1
+    fi
+    bash "$HELPER" "$@"
+}
+back_menu() { echo ""; read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"; menu; }
+
+# Pemakaian: lockxray <lock|unlock> <vless|vmess|trojan|ss|hysteria>
+ACTION="${1:-lock}"
+PROTO="${2:-}"
+case "$PROTO" in vless|vmess|trojan|ss|hysteria) ;; *)
+    echo "Pemakaian: lockxray <lock|unlock> <vless|vmess|trojan|ss|hysteria>"; exit 1 ;;
+esac
+case "$ACTION" in lock|unlock) ;; *)
+    echo "Pemakaian: lockxray <lock|unlock> <vless|vmess|trojan|ss|hysteria>"; exit 1 ;;
+esac
+LABEL="$(printf '%s' "$PROTO" | tr '[:lower:]' '[:upper:]')"
+clear
+if [[ "$ACTION" == "lock" ]]; then
+    ui_title "LOCK ACCOUNT $LABEL"
+    echo ""
+    ui_note "Akun dikunci: blok config dipindah ke file .locked, data tetap aman dan bisa di-unlock."
+else
+    ui_title "UNLOCK ACCOUNT $LABEL"
+    echo ""
+    ui_note "Akun yang dikunci dikembalikan ke config seperti semula."
+fi
+echo ""
+read -rp "Input Username : " user
+if [[ -z "$user" ]]; then
+    ui_err "Username kosong."
+elif [[ ! "$user" =~ ^[A-Za-z_][A-Za-z0-9_-]{1,31}$ ]]; then
+    ui_err "Username tidak valid (huruf, angka, _ dan - saja)."
+else
+    read -rp "$ACTION akun $user ($PROTO)? [y/N] : " confirm
+    if [[ "$confirm" == "y" || "$confirm" == "Y" ]]; then
+        if out="$(run_helper "$ACTION" "$PROTO" "$user" 2>&1)"; then
+            ui_ok "Akun $user berhasil di-$ACTION."
+        else
+            ui_err "$(printf '%s' "$out" | tail -n 1)"
+        fi
+    else
+        ui_note "Dibatalkan."
+    fi
+fi
+back_menu

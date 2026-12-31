@@ -1,0 +1,1531 @@
+#!/usr/bin/env bash
+umask 077
+# NS TUNNELING VIP - privileged account creator used by the web portal.
+# Usage: ns-tunneling-create-user [protocol] username days ip_limit quota_gb
+#   protocol: ssh (default when omitted) | vless | vmess | trojan | ss | hysteria
+#   The SSH password is read from stdin (one line). Xray protocols ignore
+#   stdin; their credential is a generated UUID, like the terminal menus.
+#   Hysteria2 ignores stdin; its password is generated (16 alnum chars).
+# Output on success: key=value lines (protocol, domain, expires, and for
+# Xray protocols uuid + link_tls/link_ntls/link_grpc
+# [+ link_onering untuk VMess/VLESS/Trojan WS-TLS]
+# [+ link_slowdns bila NS Xray + pubkey 1FTunnel tersedia]).
+set -Eeuo pipefail
+
+fail() {
+    printf '%s\n' "$1" >&2
+    exit "${2:-1}"
+}
+
+[[ "${EUID}" -eq 0 ]] || fail "Root permission required."
+
+# ------------------------------------------------------------ panel management
+# Extra actions used by the web panel (dispatched before account creation):
+#   list | info | links <proto> <user> | renew <proto> <user> <days>
+#   delete <proto> <user> | reset-quota <proto> <user> | backup
+#   lock <proto> <user> | unlock <proto> <user> | kill <user>
+#   passwd <proto> <user> (password dari stdin) | services
+ETC="${NS_PORTAL_ETC:-/etc}"
+domain=""
+[[ -r "$ETC/xray/domain" ]] && domain="$(cat "$ETC/xray/domain")"
+# v11 #1: Host = domain Host VPS; bila kosong, pakai IP VPS.
+if [[ -z "$domain" ]]; then
+    domain="$(curl -s --max-time 3 ipv4.icanhazip.com 2>/dev/null | tr -d '[:space:]' || true)"
+    [[ -z "$domain" ]] && domain="$(hostname -I 2>/dev/null | awk '{print $1}')"
+fi
+# Port publik WS: NAT (NodeKPT 30014/30015) vs IP publik (80/443).
+for _np in "/usr/local/sbin/ns-nat-ports" /usr/local/sbin/ns-nat-ports; do
+    [[ -f "$_np" ]] && { . "$_np"; break; }
+done
+: "${NS_WS_PLAIN_PORT:=80}" "${NS_WS_TLS_PORT:=443}" "${NS_SSH_PUBLIC_PORT:=22}"
+: "${NS_TLS_PORTS_DISPLAY:=443, 8443, 2087, 2096}" "${NS_PLAIN_PORTS_DISPLAY:=80, 8080, 8880, 2082}"
+
+# Link OneRing (v72): sni=onering:<host>:<bug> untuk WS-TLS
+# VMess/VLESS/Trojan. Bug: env NS_ONERING_BUG > $ETC/ns-panel/
+# onering.conf (NS_ONERING_BUG=) > host-domain. Helper bersama
+# menu/ns-onering-link dipasang ke /usr/local/sbin oleh update/setup;
+# fallback inline di bawah menjaga portal tetap jalan bila helper
+# belum ada (instalasi lama sebagian).
+: "${NS_ONERING_CONF:=$ETC/ns-panel/onering.conf}"
+export NS_ONERING_CONF
+for _or in "/usr/local/sbin/ns-onering-link" \
+           "$(dirname "${BASH_SOURCE[0]:-$0}")/ns-onering-link" \
+           "$(dirname "${BASH_SOURCE[0]:-$0}")/../menu/ns-onering-link"; do
+    [[ -f "$_or" ]] && { . "$_or"; break; }
+done
+unset _or
+if ! type ns_onering_link_vless >/dev/null 2>&1; then
+    ns_onering_bug() {
+        local _bug="" _k _v
+        if [[ "${NS_ONERING_BUG:-}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$ ]]; then
+            printf '%s' "$NS_ONERING_BUG"; return 0
+        fi
+        if [[ -r "$NS_ONERING_CONF" ]]; then
+            while IFS='=' read -r _k _v; do
+                _k="${_k//[[:space:]]/}"; _v="${_v//[[:space:]]/}"
+                case "$_k" in
+                    NS_ONERING_BUG|BUG_HOST|ONERING_BUG)
+                        [[ "$_v" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$ ]] && _bug="$_v" ;;
+                esac
+            done < "$NS_ONERING_CONF"
+        fi
+        printf '%s' "${_bug:-$1}"
+    }
+    ns_onering_sni() { printf 'onering:%s:%s' "$1" "$(ns_onering_bug "$1")"; }
+    ns_onering_link_vless() {
+        printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&type=ws&host=%s&path=%%2Fvless#%s-WS-TLS-ONERING' \
+            "$1" "$2" "$3" "$(url_encode "$(ns_onering_sni "$2")")" "$2" "$4"
+    }
+    ns_onering_link_trojan() {
+        printf 'trojan://%s@%s:%s?security=tls&sni=%s&type=ws&host=%s&path=%%2Ftrojan-ws#%s-WS-ONERING' \
+            "$1" "$2" "$3" "$(url_encode "$(ns_onering_sni "$2")")" "$2" "$4"
+    }
+    ns_onering_link_vmess() {
+        local _json
+        _json="$(printf '{"v":"2","ps":"%s-WS-TLS-ONERING","add":"%s","port":"%s","id":"%s","aid":"0","scy":"auto","net":"ws","type":"none","host":"%s","path":"/vmess","tls":"tls","sni":"%s"}' \
+            "$4" "$2" "$3" "$1" "$2" "$(ns_onering_sni "$2")")"
+        printf 'vmess://%s' "$(printf '%s' "$_json" | base64 -w 0)"
+    }
+fi
+
+xray_tag() {
+    case "$1" in
+        vless) printf '#&' ;;
+        vmess) printf '###' ;;
+        trojan) printf '#!' ;;
+        # SS memakai "#!#" di config — beda dari trojan "#!" (spasi sesudah
+        # "#!"). Semua pola grep/sed di bawah berjangkar penuh
+        # ("^#!# <user> ") supaya tidak pernah cocok dengan baris trojan.
+        ss) printf '#!#' ;;
+        *) printf '' ;;
+    esac
+}
+
+# Guard akun SSH: satu-satunya pintu untuk aksi destruktif/privileged
+# (lock/unlock/kill/passwd/delete/renew/reset-quota) atas user Linux.
+# Menolak: username tidak valid, UID < 1000 (root & user sistem, walau
+# namanya kebetulan ada di DB), dan user yang tidak tercatat di DB SSH
+# panel (user Linux buatan admin di luar panel tidak boleh disentuh web).
+# Argumen ke-2 "allow-missing" (khusus delete): user Linux sudah hilang
+# tetapi baris DB masih ada -> boleh dibersihkan; UID tetap dicek bila
+# usernya masih ada.
+guard_ssh_user() {
+    local user="$1" mode="${2:-require-exists}" uid db
+    [[ "$user" =~ ^[A-Za-z_][A-Za-z0-9_-]{1,31}$ ]] || fail "Invalid username."
+    db="$ETC/ssh/.ssh.db"
+    if [[ ! -f "$db" ]] || ! awk -v u="$user" '$1 == "#ssh#" && $2 == u {found=1} END {exit !found}' "$db" 2>/dev/null; then
+        fail "Account not found." 3
+    fi
+    if uid="$(id -u "$user" 2>/dev/null)"; then
+        [[ "$uid" =~ ^[0-9]+$ ]] || fail "Account not found." 3
+        if (( 10#$uid < 1000 )); then
+            fail "Refusing to operate on a system account." 3
+        fi
+    elif [[ "$mode" != "allow-missing" ]]; then
+        fail "Account not found." 3
+    fi
+}
+
+# ---- Helper SlowDNS v11 (port dari slowdns standalone v9) ----
+# dns_tag: sanitasi nama akun jadi label DNS (lowercase, hanya a-z0-9-;
+# strip di ujung dibuang; bila kosong pakai random 6 karakter).
+# url_encode: RFC 3986 pure bash (unreserved dibiarkan, sisanya %XX).
+# xray_ns/ft_pub: NS Xray + pubkey 1FTunnel (bila terinstal).
+dns_tag() {
+    local u="${1:-}" t
+    t="$(printf '%s' "$u" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')"
+    while [[ "$t" == -* ]]; do t="${t#-}"; done
+    while [[ "$t" == *- ]]; do t="${t%-}"; done
+    if [[ -z "$t" ]]; then
+        t="$(tr -dc 'a-z0-9' </dev/urandom | head -c6 || true)"
+        [[ -z "$t" ]] && t="dns$(date +%s | tail -c4)"
+    fi
+    printf '%s' "$t"
+}
+url_encode() {
+    local str="$1" out="" c hex i
+    for (( i=0; i<${#str}; i++ )); do
+        c="${str:i:1}"
+        case "$c" in
+            [a-zA-Z0-9.~_-]) out+="$c" ;;
+            *) printf -v hex '%%%02X' "'$c"; out+="$hex" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+# v58.5 merged: NS Xray di /etc/slowdns/xray-domain, pubkey dnstt di
+# /etc/slowdns/server.pub (kunci tunggal). Fallback ke path v11 bila
+# file merged belum ada (VPS belum di-update).
+xray_ns() {
+    for f in "$ETC/slowdns/xray-domain" "$ETC/dnstt-1ftunnel/xray-domain"; do
+        if [[ -s "$f" ]]; then head -n 1 "$f" | tr -d '[:space:]'; return 0; fi
+    done
+    echo ""
+}
+ft_pub() {
+    for f in "$ETC/slowdns/server.pub" "$ETC/dnstt-1ftunnel/server.pub"; do
+        if [[ -s "$f" ]]; then head -n 1 "$f" | tr -d '[:space:]'; return 0; fi
+    done
+    echo ""
+}
+
+# Validasi YAML Hysteria2: PyYAML bila ada, kalau tidak cek dasar (map
+# userpass ada + listen benar). Hanya memeriksa struktur — TIDAK mensyaratkan
+# user tertentu, supaya tetap lolos saat akun terakhir dihapus (map kosong).
+hy_config_valid() {
+    local conf="$1"
+    if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' 2>/dev/null; then
+        python3 - "$conf" <<'PY'
+import sys, yaml
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = yaml.safe_load(handle)
+users = data["auth"]["userpass"]
+assert users is None or isinstance(users, dict)
+PY
+    else
+        grep -q '^  userpass:$' "$conf" && grep -q '^listen: :443$' "$conf"
+    fi
+}
+
+xray_validate() {
+    python3 - "$ETC/xray/config.json" <<'PY'
+import json, sys
+lines = []
+with open(sys.argv[1], encoding="utf-8") as handle:
+    for line in handle:
+        if line.lstrip().startswith("#"):
+            continue
+        lines.append(line)
+json.loads("".join(lines))
+PY
+}
+
+emit_links() {
+    local proto="$1" user="$2" uuid="$3"
+    case "$proto" in
+        vless)
+            printf 'link_tls=vless://%s@%s:%s?encryption=none&security=tls&sni=%s&type=ws&host=%s&path=%%2Fvless#%s-WS-TLS\n' "$uuid" "$domain" "$NS_WS_TLS_PORT" "$domain" "$domain" "$user"
+            printf 'link_ntls=vless://%s@%s:%s?encryption=none&security=none&type=ws&host=%s&path=%%2Fvless#%s-WS-NTLS\n' "$uuid" "$domain" "$NS_WS_PLAIN_PORT" "$domain" "$user"
+            printf 'link_grpc=vless://%s@%s:%s?encryption=none&security=tls&sni=%s&type=grpc&serviceName=vless-grpc&mode=gun#%s-gRPC\n' "$uuid" "$domain" "$NS_WS_TLS_PORT" "$domain" "$user"
+            printf 'link_onering=%s\n' "$(ns_onering_link_vless "$uuid" "$domain" "$NS_WS_TLS_PORT" "$user")"
+            # v11 #12: SlowDNS Link (port 80, slowdns + slowdnskey) -- pola v9 xray_link.
+            local _nsx _pub
+            _nsx="$(xray_ns)"; _pub="$(ft_pub)"
+            if [[ -n "$_nsx" && -n "$_pub" ]]; then
+                printf 'link_slowdns=vless://%s@%s:80?encryption=none&security=none&type=ws&host=%s&path=%%2Fvless&slowdns=%s&slowdnskey=%s#%s\n' "$uuid" "$domain" "$domain" "$_nsx" "$(url_encode "$_pub")" "$user"
+            fi
+            ;;
+        vmess)
+            vmess_json() {
+                printf '{"v":"2","ps":"%s","add":"%s","port":"%s","id":"%s","aid":"0","scy":"auto","net":"%s","type":"%s","host":"%s","path":"%s","tls":"%s","sni":"%s"}' "$1" "$domain" "$2" "$uuid" "$3" "$4" "$5" "$6" "$7" "$8"
+            }
+            printf 'link_tls=vmess://%s\n' "$(vmess_json "${user}-WS-TLS" "$NS_WS_TLS_PORT" ws none "$domain" "/vmess" tls "$domain" | base64 -w 0)"
+            printf 'link_ntls=vmess://%s\n' "$(vmess_json "${user}-WS-NTLS" "$NS_WS_PLAIN_PORT" ws none "$domain" "/vmess" "" "" | base64 -w 0)"
+            printf 'link_grpc=vmess://%s\n' "$(vmess_json "${user}-gRPC" "$NS_WS_TLS_PORT" grpc gun "$domain" "vmess-grpc" tls "$domain" | base64 -w 0)"
+            printf 'link_onering=%s\n' "$(ns_onering_link_vmess "$uuid" "$domain" "$NS_WS_TLS_PORT" "$user")"
+            # v11 #12: SlowDNS Link VMess (port 80, tls none, slowdns/slowdnskey,
+            # dns 8.8.8.8:53#<tag DNS nama akun>) -- pola v9 xray_link.
+            local _nsx _pub _tag _sj
+            _nsx="$(xray_ns)"; _pub="$(ft_pub)"
+            if [[ -n "$_nsx" && -n "$_pub" ]]; then
+                _tag="$(dns_tag "$user")"
+                _sj="$(printf '{"v":"2","ps":"%s-slowdns","add":"%s","port":"80","id":"%s","aid":"0","scy":"auto","net":"ws","type":"none","host":"%s","path":"/vmess","tls":"none","slowdns":"%s","slowdnskey":"%s","dns":"8.8.8.8:53#%s"}' "$user" "$domain" "$uuid" "$domain" "$_nsx" "$_pub" "$_tag")"
+                printf 'link_slowdns=vmess://%s\n' "$(printf '%s' "$_sj" | base64 -w 0)"
+            fi
+            ;;
+        trojan)
+            printf 'link_tls=trojan://%s@%s:%s?security=tls&sni=%s&type=ws&host=%s&path=%%2Ftrojan-ws#%s-WS\n' "$uuid" "$domain" "$NS_WS_TLS_PORT" "$domain" "$domain" "$user"
+            printf 'link_ntls=trojan://%s@%s:%s?security=none&type=ws&host=%s&path=%%2Ftrojan-ws#%s-WS-NTLS\n' "$uuid" "$domain" "$NS_WS_PLAIN_PORT" "$domain" "$user"
+            printf 'link_grpc=trojan://%s@%s:%s?security=tls&sni=%s&type=grpc&serviceName=trojan-grpc&mode=gun#%s-gRPC\n' "$uuid" "$domain" "$NS_WS_TLS_PORT" "$domain" "$user"
+            printf 'link_onering=%s\n' "$(ns_onering_link_trojan "$uuid" "$domain" "$NS_WS_TLS_PORT" "$user")"
+            # v11 #12: SlowDNS Link (port 80, slowdns + slowdnskey) -- pola v9 xray_link.
+            local _nsx _pub
+            _nsx="$(xray_ns)"; _pub="$(ft_pub)"
+            if [[ -n "$_nsx" && -n "$_pub" ]]; then
+                printf 'link_slowdns=trojan://%s@%s:80?security=none&type=ws&host=%s&path=%%2Ftrojan-ws&slowdns=%s&slowdnskey=%s#%s\n' "$uuid" "$domain" "$domain" "$_nsx" "$(url_encode "$_pub")" "$user"
+            fi
+            ;;
+        ss)
+            # Kredensial SS = UUID (parameter $3), method aes-128-gcm,
+            # persis menu addss: WS TLS :443, WS non-TLS :80, gRPC TLS
+            # :443, gRPC non-TLS :80.
+            local b64
+            b64="$(printf '%s' "aes-128-gcm:${uuid}" | base64 -w 0)"
+            printf 'link_tls=ss://%s@%s:%s?path=%%2Fss-ws&security=tls&encryption=none&type=ws&host=%s&sni=%s#%s\n' "$b64" "$domain" "$NS_WS_TLS_PORT" "$domain" "$domain" "$user"
+            printf 'link_ntls=ss://%s@%s:%s?path=%%2Fss-ws&security=none&encryption=none&type=ws&host=%s#%s\n' "$b64" "$domain" "$NS_WS_PLAIN_PORT" "$domain" "$user"
+            printf 'link_grpc=ss://%s@%s:%s?mode=gun&security=tls&encryption=none&type=grpc&serviceName=ss-grpc&sni=%s#%s\n' "$b64" "$domain" "$NS_WS_TLS_PORT" "$domain" "$user"
+            printf 'link_grpc_ntls=ss://%s@%s:%s?mode=gun&security=none&encryption=none&type=grpc&serviceName=ss-grpc#%s\n' "$b64" "$domain" "$NS_WS_PLAIN_PORT" "$user"
+            ;;
+    esac
+}
+
+# ---- Registri kedaluwarsa trial (menit): menu trial menulis "proto user epoch" ----
+TRIAL_REG="$ETC/ns-tunneling/trial-expire"
+
+trial_epoch() {
+    local rproto ruser rexp
+    [[ -f "$TRIAL_REG" ]] || return 1
+    while read -r rproto ruser rexp; do
+        if [[ "$rproto" == "$1" && "$ruser" == "$2" && "$rexp" =~ ^[0-9]+$ ]]; then
+            printf '%s\n' "$rexp"
+            return 0
+        fi
+    done < "$TRIAL_REG"
+    return 1
+}
+
+trial_forget() {
+    local proto="$1" user="$2"
+    [[ -f "$TRIAL_REG" ]] || return 0
+    awk -v p="$proto" -v u="$user" '!($1 == p && $2 == u)' "$TRIAL_REG" > "$TRIAL_REG.tmp" 2>/dev/null || true
+    cat "$TRIAL_REG.tmp" > "$TRIAL_REG" 2>/dev/null || true
+    rm -f "$TRIAL_REG.tmp"
+}
+
+purge_expired() {
+    local proto="$1" user="$2"
+    ( do_delete "$proto" "$user" ) >/dev/null 2>&1 || true
+    trial_forget "$proto" "$user"
+}
+
+# ---- Akun SlowDNS: akun SSH + penanda di file ini ----
+SLOWDNS_USERS="$ETC/ns-tunneling/slowdns-users"
+
+slowdns_ns() {
+    local f
+    for f in "$ETC/xray/dns" "$ETC/slowdns/nsdomain"; do
+        if [[ -s "$f" ]]; then
+            head -n 1 "$f" | tr -d '[:space:]'
+            return 0
+        fi
+    done
+    return 1
+}
+
+slowdns_pub() {
+    [[ -s "$ETC/slowdns/server.pub" ]] || return 1
+    head -n 1 "$ETC/slowdns/server.pub" | tr -d '[:space:]'
+}
+
+nsdns_ns() { [[ -s "$ETC/nsdns/nsdomain" ]] && head -n 1 "$ETC/nsdns/nsdomain" | tr -d '[:space:]'; }
+nsdns_pub() { [[ -s "$ETC/nsdns/server.pub" ]] && head -n 1 "$ETC/nsdns/server.pub" | tr -d '[:space:]'; }
+slowdns_is_marked() {
+    [[ -f "$SLOWDNS_USERS" ]] && grep -qxF "$1" "$SLOWDNS_USERS" 2>/dev/null
+}
+
+slowdns_mark() {
+    mkdir -p "$(dirname "$SLOWDNS_USERS")"
+    touch "$SLOWDNS_USERS"
+    slowdns_is_marked "$1" || printf '%s\n' "$1" >> "$SLOWDNS_USERS"
+}
+
+slowdns_unmark() {
+    [[ -f "$SLOWDNS_USERS" ]] || return 0
+    grep -vxF "$1" "$SLOWDNS_USERS" > "$SLOWDNS_USERS.tmp" 2>/dev/null || true
+    cat "$SLOWDNS_USERS.tmp" > "$SLOWDNS_USERS" 2>/dev/null || true
+    rm -f "$SLOWDNS_USERS.tmp"
+}
+
+# Baca file berisi satu bilangan bulat >= 0; apa pun selain itu = 0.
+read_uint_file() {
+    local v=""
+    [[ -f "$1" ]] && v="$(head -n 1 "$1" 2>/dev/null | tr -d '[:space:]')"
+    [[ "$v" =~ ^[0-9]+$ ]] && printf '%s' "$((10#$v))" || printf '0'
+}
+# Kuota byte di file -> GB (pembulatan ke atas agar kuota kecil tidak
+# tampil 0 = "Unlimited" di web).
+quota_gb_file() {
+    local bytes
+    bytes="$(read_uint_file "$1")"
+    if (( bytes > 0 )); then
+        printf '%s' "$(( (bytes + 1073741823) / 1073741824 ))"
+    else
+        printf '0'
+    fi
+}
+
+do_list() {
+    local db tag user pass quota ip d1 d2 d3 exp_iso used limitb proto exp uuid trial_exp
+    local -A seen=()
+    local -a rows=()
+    local line today
+    today="$(date +%F)"
+    # Baca SEMUA baris dulu ke memori: penghapusan di bawah menulis ulang DB,
+    # dan itu memotong loop baca bila dilakukan sambil membaca file yang sama.
+    db="$ETC/ssh/.ssh.db"
+    if [[ -f "$db" ]]; then
+        while read -r tag user pass quota ip d1 d2 d3; do
+            [[ "$tag" == "#ssh#" ]] || continue
+            exp_iso="$(date -d "$d1 ${d2%,} $d3" +%Y-%m-%d 2>/dev/null || true)"
+            if slowdns_is_marked "$user"; then
+                rows+=("slowdns|$user|$exp_iso|$quota|$ip|$pass")
+            else
+                rows+=("ssh|$user|$exp_iso|$quota|$ip|$pass")
+            fi
+        done < "$db"
+    fi
+    for proto in vless vmess trojan; do
+        db="$ETC/$proto/.$proto.db"
+        [[ -f "$db" ]] || continue
+        while read -r tag user exp uuid quota ip; do
+            [[ "$tag" == "###" ]] || continue
+            rows+=("$proto|$user|$exp|$quota|$ip|$uuid")
+        done < "$db"
+    done
+    # Shadowsocks: DB 4 field ("### user exp uuid", tanpa kuota/ip) di
+    # /etc/shadowsocks/.shadowsocks.db. Baris config memakai tag "#!#"
+    # (bukan "###"), jadi list dibaca dari DB, bukan dari config.
+    # Limit IP & kuota NYATA dibaca dari file turunan (pola addss/addhy):
+    # IP di kyt/limit/<proto>/ip/<user>, kuota byte di <proto-dir>/<user>.
+    db="$ETC/shadowsocks/.shadowsocks.db"
+    if [[ -f "$db" ]]; then
+        while read -r tag user exp uuid; do
+            [[ "$tag" == "###" ]] || continue
+            ip="$(read_uint_file "$ETC/kyt/limit/shadowsocks/ip/$user")"
+            quota="$(quota_gb_file "$ETC/shadowsocks/$user")"
+            rows+=("ss|$user|$exp|$quota|$ip|$uuid")
+        done < "$db"
+    fi
+    # Hysteria2: DB 4 field ("### user exp password").
+    db="$ETC/hysteria/.hysteria.db"
+    if [[ -f "$db" ]]; then
+        while read -r tag user exp pass; do
+            [[ "$tag" == "###" ]] || continue
+            ip="$(read_uint_file "$ETC/kyt/limit/hysteria/ip/$user")"
+            quota="$(quota_gb_file "$ETC/hysteria/$user")"
+            rows+=("hysteria|$user|$exp|$quota|$ip|$pass")
+        done < "$db"
+    fi
+    for line in "${rows[@]}"; do
+        IFS='|' read -r proto user exp_iso quota ip secret <<< "$line"
+        trial_exp="$(trial_epoch "$proto" "$user" || true)"
+        if [[ -n "$trial_exp" ]] && (( $(date +%s) >= trial_exp )); then
+            purge_expired "$proto" "$user"
+            continue
+        fi
+        if [[ -n "$exp_iso" && "$exp_iso" < "$today" ]]; then
+            purge_expired "$proto" "$user"
+            continue
+        fi
+        # Backstop: akun Trial-* dibuat sebelum perbaikan v24 (tanpa registry).
+        # Tanggal tersimpannya = besok dari hari dibuat; bila tanggal itu sudah
+        # sampai, menit trial-nya pasti sudah lama habis.
+        if [[ "$user" == Trial-* && "$exp_iso" == "$today" ]]; then
+            purge_expired "$proto" "$user"
+            continue
+        fi
+        seen["$proto|$user"]=1
+        used=""; limitb=""
+        [[ -f "$ETC/limit/$proto/$user" ]] && used="$(cat "$ETC/limit/$proto/$user")"
+        [[ -f "$ETC/$proto/$user" ]] && limitb="$(cat "$ETC/$proto/$user")"
+        # SS memakai direktori "shadowsocks" (bukan "ss") untuk file kuota
+        # dan pemakaian — samakan dengan addss/delss.
+        if [[ "$proto" == "ss" ]]; then
+            [[ -f "$ETC/limit/shadowsocks/$user" ]] && used="$(cat "$ETC/limit/shadowsocks/$user")"
+            [[ -f "$ETC/shadowsocks/$user" ]] && limitb="$(cat "$ETC/shadowsocks/$user")"
+        fi
+        printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$proto" "$user" "$exp_iso" "$quota" "$ip" "$secret" "${used:-0}" "${limitb:-0}"
+    done
+    if [[ -f "$TRIAL_REG" ]]; then
+        tmp_reg="$(mktemp)"
+        while read -r rproto ruser rexp; do
+            [[ -n "${seen["$rproto|$ruser"]:-}" ]] && printf '%s %s %s\n' "$rproto" "$ruser" "$rexp" >> "$tmp_reg"
+        done < "$TRIAL_REG"
+        cat "$tmp_reg" > "$TRIAL_REG"
+        rm -f "$tmp_reg"
+    fi
+}
+do_info() {
+    local ip pair name svc
+    printf 'domain=%s\n' "$domain"
+    ip="$(curl -s --max-time 3 ipv4.icanhazip.com 2>/dev/null || true)"
+    [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    printf 'ip=%s\n' "$ip"
+    for pair in xray:xray nginx:nginx haproxy:haproxy dropbear:dropbear onering:ns-onering portal:ns-tunneling-portal udp:udp-mini-3 slowdns:slowdns nsdns:nsdns hysteria:hysteria-server; do
+        name="${pair%%:*}"; svc="${pair##*:}"
+        if systemctl is-active --quiet "$svc" 2>/dev/null; then
+            printf 'svc_%s=ON\n' "$name"
+        else
+            printf 'svc_%s=OFF\n' "$name"
+        fi
+    done
+}
+
+do_links() {
+    local proto="$1" user="$2" line pass expd uuid exp
+    [[ "$user" =~ ^[A-Za-z_][A-Za-z0-9_-]{1,31}$ ]] || fail "Invalid username."
+    if [[ "$proto" == "slowdns" ]]; then
+        line="$(grep -E "^#ssh# ${user} " "$ETC/ssh/.ssh.db" 2>/dev/null | head -n 1 || true)"
+        [[ -n "$line" ]] || fail "Account not found." 3
+        pass="$(printf '%s' "$line" | cut -d' ' -f3)"
+        expd="$(printf '%s' "$line" | cut -d' ' -f6-)"
+        ns="$(slowdns_ns || true)"
+        pub="$(slowdns_pub || true)"
+        printf 'protocol=slowdns\ndomain=%s\nusername=%s\npassword=%s\nexpires=%s\nns=%s\npubkey=%s\ntarget=%s:22@%s:%s\n' "$domain" "$user" "$pass" "$expd" "$ns" "$pub" "$domain" "$user" "$pass"
+        _nns="$(nsdns_ns || true)"; _npub="$(nsdns_pub || true)"; [[ -n "$_nns" ]] && printf 'nsdns_ns=%s\nnsdns_pubkey=%s\nnsdns_type=hc\n' "$_nns" "$_npub"
+        return 0
+    fi
+    if [[ "$proto" == "ssh" ]]; then
+        line="$(grep -E "^#ssh# ${user} " "$ETC/ssh/.ssh.db" 2>/dev/null | head -n 1 || true)"
+        [[ -n "$line" ]] || fail "Account not found." 3
+        pass="$(printf '%s' "$line" | cut -d' ' -f3)"
+        expd="$(printf '%s' "$line" | cut -d' ' -f6-)"
+        printf 'protocol=ssh\ndomain=%s\nusername=%s\npassword=%s\nexpires=%s\n' "$domain" "$user" "$pass" "$expd"
+        _nns="$(nsdns_ns || true)"; _npub="$(nsdns_pub || true)"; [[ -n "$_nns" ]] && printf 'nsdns_ns=%s\nnsdns_pubkey=%s\nnsdns_type=hc\n' "$_nns" "$_npub"
+        return 0
+    fi
+    if [[ "$proto" == "ss" ]]; then
+        line="$(awk -v u="$user" '$1 == "###" && $2 == u {print; exit}' "$ETC/shadowsocks/.shadowsocks.db" 2>/dev/null)"
+        [[ -n "$line" ]] || fail "Account not found." 3
+        exp="$(printf '%s' "$line" | cut -d' ' -f3)"
+        uuid="$(printf '%s' "$line" | cut -d' ' -f4)"
+        printf 'protocol=%s\ndomain=%s\nusername=%s\nuuid=%s\nexpires=%s\n' "$proto" "$domain" "$user" "$uuid" "$(date -d "$exp" +'%d %b, %Y')"
+        emit_links "$proto" "$user" "$uuid"
+        return 0
+    fi
+    if [[ "$proto" == "hysteria" ]]; then
+        line="$(awk -v u="$user" '$1 == "###" && $2 == u {print; exit}' "$ETC/hysteria/.hysteria.db" 2>/dev/null)"
+        [[ -n "$line" ]] || fail "Account not found." 3
+        exp="$(printf '%s' "$line" | cut -d' ' -f3)"
+        pass="$(printf '%s' "$line" | cut -d' ' -f4)"
+        printf 'protocol=%s\ndomain=%s\nusername=%s\npassword=%s\nexpires=%s\nlink=hysteria2://%s:%s@%s:%s?sni=%s&insecure=0#%s\n' "$proto" "$domain" "$user" "$pass" "$(date -d "$exp" +'%d %b, %Y')" "$user" "$pass" "$domain" "$domain" "$user"
+        return 0
+    fi
+    case "$proto" in vless|vmess|trojan) ;; *) fail "Invalid protocol." ;; esac
+    line="$(awk -v u="$user" '$1 == "###" && $2 == u {print; exit}' "$ETC/$proto/.$proto.db" 2>/dev/null)"
+    [[ -n "$line" ]] || fail "Account not found." 3
+    exp="$(printf '%s' "$line" | cut -d' ' -f3)"
+    uuid="$(printf '%s' "$line" | cut -d' ' -f4)"
+    printf 'protocol=%s\ndomain=%s\nusername=%s\nuuid=%s\nexpires=%s\n' "$proto" "$domain" "$user" "$uuid" "$(date -d "$exp" +'%d %b, %Y')"
+    emit_links "$proto" "$user" "$uuid"
+}
+
+extend_expiry() {
+    local cur_iso="$1" add="$2" remaining cur_s today_s
+    cur_s="$(date -d "$cur_iso" +%s 2>/dev/null)" || fail "Invalid expiry date."
+    today_s="$(date -d "$(date +%F)" +%s)"
+    remaining=$(( (cur_s - today_s) / 86400 ))
+    (( remaining < 0 )) && remaining=0
+    date -d "+$(( remaining + add )) days" +%Y-%m-%d
+}
+
+do_renew() {
+    local proto="$1" user="$2" add="$3" tag config db cur new_iso new_disp
+    [[ "$proto" == "slowdns" ]] && proto="ssh"
+    [[ "$user" =~ ^[A-Za-z_][A-Za-z0-9_-]{1,31}$ ]] || fail "Invalid username."
+    [[ "$add" =~ ^[0-9]{1,3}$ ]] && (( add >= 1 && add <= 365 )) || fail "Invalid days."
+    if [[ "$proto" == "ssh" ]]; then
+        # Kunci dulu, baru baca: baca-ubah-tulis harus atomik. Kalau kunci
+        # baru diambil setelah baca `cur`, dua renew bersamaan membaca
+        # tanggal lama yang sama dan hasilnya hanya +N hari sekali.
+        mkdir -p "$ETC/ssh"
+        exec 9>"$ETC/ssh/.ssh.db.lock"
+        flock -x 9
+        guard_ssh_user "$user"
+        db="$ETC/ssh/.ssh.db"
+        cur="$(grep -E "^#ssh# ${user} " "$db" | head -n 1 | cut -d' ' -f6- || true)"
+        [[ -n "$cur" ]] || fail "Account not found." 3
+        new_iso="$(extend_expiry "$(date -d "${cur/,/}" +%Y-%m-%d)" "$add")"
+        new_disp="$(date -d "$new_iso" +'%d %b, %Y')"
+        chage -E "$new_iso" "$user" || fail "Could not extend account."
+        # Tanggal tampil ("24 Jan, 2027") menempati 3 field; bangun ulang
+        # baris dari 5 field pertama + tanggal baru agar sisa bulan/tahun
+        # lama tidak tertinggal (bug lama: {$6 = nd} menyisakan "Dec, 2026").
+        awk -v u="$user" -v nd="$new_disp" 'BEGIN{OFS=" "} $1 == "#ssh#" && $2 == u {$0 = $1 OFS $2 OFS $3 OFS $4 OFS $5 OFS nd} {print}' "$db" > "$db.tmp" && cat "$db.tmp" > "$db"
+        rm -f "$db.tmp"
+        printf 'expires=%s\nexpires_iso=%s\n' "$new_disp" "$new_iso"
+        return 0
+    fi
+    if [[ "$proto" == "hysteria" ]]; then
+        # Tanggal hanya tercatat di DB (config.yaml tidak menyimpan
+        # tanggal) — tanpa restart service (pola renewhy).
+        db="$ETC/hysteria/.hysteria.db"
+        mkdir -p "$ETC/hysteria"
+        exec 9>"$ETC/hysteria/.portal.lock"
+        flock -x 9
+        [[ -f "$db" ]] || fail "Account not found." 3
+        cur="$(awk -v u="$user" '$1 == "###" && $2 == u {print $3; exit}' "$db" 2>/dev/null || true)"
+        [[ -n "$cur" ]] || fail "Account not found." 3
+        new_iso="$(extend_expiry "$cur" "$add")"
+        awk -v u="$user" -v ne="$new_iso" 'BEGIN{OFS=" "} $1 == "###" && $2 == u {$3 = ne} {print}' "$db" > "$db.tmp" && cat "$db.tmp" > "$db"
+        rm -f "$db.tmp"
+        printf 'expires=%s\nexpires_iso=%s\n' "$(date -d "$new_iso" +'%d %b, %Y')" "$new_iso"
+        return 0
+    fi
+    case "$proto" in vless|vmess|trojan|ss) ;; *) fail "Invalid protocol." ;; esac
+    tag="$(xray_tag "$proto")"
+    config="$ETC/xray/config.json"
+    # SS: DB di /etc/shadowsocks/.shadowsocks.db (bukan /etc/ss/.ss.db).
+    if [[ "$proto" == "ss" ]]; then
+        db="$ETC/shadowsocks/.shadowsocks.db"
+    else
+        db="$ETC/$proto/.$proto.db"
+    fi
+    # Kunci dulu, baru baca (lihat do_renew SSH di atas).
+    mkdir -p "$ETC/xray"
+    exec 9>"$ETC/xray/.portal.lock"
+    flock -x 9
+    cur="$(grep -wE "^${tag} ${user}" "$config" | cut -d' ' -f3 | sort -u | head -n 1 || true)"
+    [[ -n "$cur" ]] || fail "Account not found." 3
+    new_iso="$(extend_expiry "$cur" "$add")"
+    cp -a "$config" "$config.bak-portal"
+    sed -i "/^${tag} ${user} /c\\${tag} ${user} ${new_iso}" "$config"
+    if ! xray_validate; then
+        cp -a "$config.bak-portal" "$config"
+        fail "Xray config validation failed."
+    fi
+    awk -v u="$user" -v ne="$new_iso" 'BEGIN{OFS=" "} $1 == "###" && $2 == u {$3 = ne} {print}' "$db" > "$db.tmp" && cat "$db.tmp" > "$db"
+    rm -f "$db.tmp"
+    systemctl restart xray >/dev/null 2>&1 || fail "Xray restart failed."
+    printf 'expires=%s\nexpires_iso=%s\n' "$(date -d "$new_iso" +'%d %b, %Y')" "$new_iso"
+}
+
+do_delete() {
+    local proto="$1" user="$2" tag config db exp in_db changed
+    [[ "$user" =~ ^[A-Za-z_][A-Za-z0-9_-]{1,31}$ ]] || fail "Invalid username."
+    if [[ "$proto" == "slowdns" ]]; then
+        proto="ssh"
+    fi
+    if [[ "$proto" == "ssh" ]]; then
+        db="$ETC/ssh/.ssh.db"
+        # Kunci dulu, baru baca (lihat do_renew).
+        mkdir -p "$ETC/ssh"
+        exec 9>"$ETC/ssh/.ssh.db.lock"
+        flock -x 9
+        # Guard: tolak UID<1000 & user di luar DB SSH; user Linux yang
+        # sudah hilang tapi baris DB-nya tertinggal tetap boleh dibersihkan.
+        guard_ssh_user "$user" allow-missing
+        id "$user" >/dev/null 2>&1 && userdel -f "$user" >/dev/null 2>&1 || true
+        awk -v u="$user" '!($1 == "#ssh#" && $2 == u)' "$db" > "$db.tmp" 2>/dev/null && cat "$db.tmp" > "$db" || true
+        rm -f "$db.tmp" "$ETC/kyt/limit/ssh/ip/$user" "$ETC/ssh/$user" "$ETC/limit/ssh/$user" "/var/www/html/ssh-$user.txt"
+        slowdns_unmark "$user"
+        trial_forget ssh "$user"
+        trial_forget slowdns "$user"
+        printf 'deleted=%s\n' "$user"
+        return 0
+    fi
+    if [[ "$proto" == "hysteria" ]]; then
+        local conf in_conf
+        conf="$ETC/hysteria/config.yaml"
+        db="$ETC/hysteria/.hysteria.db"
+        # Kunci dulu, baru baca (lihat do_renew).
+        mkdir -p "$ETC/hysteria"
+        exec 9>"$ETC/hysteria/.portal.lock"
+        flock -x 9
+        in_db=0
+        [[ -f "$db" ]] && grep -qE "^### ${user} " "$db" 2>/dev/null && in_db=1
+        in_conf=0
+        [[ -f "$conf" ]] && grep -qE "^    ${user}: " "$conf" 2>/dev/null && in_conf=1
+        if (( ! in_db && ! in_conf )); then
+            # Akun terkunci: config/DB aktif kosong, sisa ada di .locked.
+            if purge_locked_store hysteria "$user"; then
+                rm -f "$ETC/kyt/limit/hysteria/ip/$user" "$ETC/hysteria/$user" "$ETC/limit/hysteria/$user"
+                trial_forget hysteria "$user"
+                printf 'deleted=%s\n' "$user"
+                return 0
+            fi
+            fail "Account not found." 3
+        fi
+        if [[ -f "$conf" ]]; then
+            cp -a "$conf" "$conf.bak-portal" 2>/dev/null || true
+            sed -i "/^    ${user}: /d" "$conf" 2>/dev/null || true
+            if ! hy_config_valid "$conf"; then
+                cp -a "$conf.bak-portal" "$conf" 2>/dev/null || true
+                fail "Hysteria config validation failed."
+            fi
+        fi
+        awk -v u="$user" '!($1 == "###" && $2 == u)' "$db" > "$db.tmp" 2>/dev/null && cat "$db.tmp" > "$db" || true
+        rm -f "$db.tmp" "$ETC/kyt/limit/hysteria/ip/$user" "$ETC/hysteria/$user" "$ETC/limit/hysteria/$user"
+        purge_locked_store hysteria "$user" || true
+        trial_forget hysteria "$user"
+        systemctl restart hysteria-server >/dev/null 2>&1 || true
+        printf 'deleted=%s\n' "$user"
+        return 0
+    fi
+    case "$proto" in vless|vmess|trojan|ss) ;; *) fail "Invalid protocol." ;; esac
+    tag="$(xray_tag "$proto")"
+    config="$ETC/xray/config.json"
+    # SS: DB di /etc/shadowsocks/.shadowsocks.db (bukan /etc/ss/.ss.db).
+    if [[ "$proto" == "ss" ]]; then
+        db="$ETC/shadowsocks/.shadowsocks.db"
+    else
+        db="$ETC/$proto/.$proto.db"
+    fi
+    # Kunci dulu, baru baca (lihat do_renew).
+    mkdir -p "$ETC/xray"
+    exec 9>"$ETC/xray/.portal.lock"
+    flock -x 9
+    in_db=0
+    [[ -f "$db" ]] && grep -qE "^### ${user} " "$db" 2>/dev/null && in_db=1
+    exp=""
+    [[ -f "$config" ]] && exp="$(grep -wE "^${tag} ${user}" "$config" | cut -d' ' -f3 | sort -u | head -n 1 || true)"
+    if [[ -z "$exp" && $in_db -eq 0 ]]; then
+        # Akun terkunci: config/DB aktif kosong, sisa ada di .locked.
+        if purge_locked_store "$proto" "$user"; then
+            rm -f "$ETC/kyt/limit/$proto/ip/$user" "$ETC/$proto/$user" "$ETC/limit/$proto/$user"
+            if [[ "$proto" == "ss" ]]; then
+                rm -f "$ETC/kyt/limit/shadowsocks/ip/$user" "$ETC/shadowsocks/$user" "$ETC/limit/shadowsocks/$user" "/var/www/html/sodosokws-$user.txt" "/var/www/html/sodosokgrpc-$user.txt"
+            fi
+            trial_forget "$proto" "$user"
+            printf 'deleted=%s\n' "$user"
+            return 0
+        fi
+        fail "Account not found." 3
+    fi
+    changed=0
+    if [[ -n "$exp" ]]; then
+        cp -a "$config" "$config.bak-portal"
+        sed -i "/^${tag} ${user} ${exp}/,/^},{/d" "$config"
+        if ! xray_validate; then
+            cp -a "$config.bak-portal" "$config"
+            fail "Xray config validation failed."
+        fi
+        changed=1
+    fi
+    awk -v u="$user" '!($1 == "###" && $2 == u)' "$db" > "$db.tmp" 2>/dev/null && cat "$db.tmp" > "$db" || true
+    rm -f "$db.tmp" "$ETC/kyt/limit/$proto/ip/$user" "$ETC/$proto/$user" "$ETC/limit/$proto/$user"
+    if [[ "$proto" == "ss" ]]; then
+        # File turunan SS memakai nama "shadowsocks" (pola delss).
+        rm -f "$ETC/kyt/limit/shadowsocks/ip/$user" "$ETC/shadowsocks/$user" "$ETC/limit/shadowsocks/$user" "/var/www/html/sodosokws-$user.txt" "/var/www/html/sodosokgrpc-$user.txt"
+    fi
+    purge_locked_store "$proto" "$user" || true
+    trial_forget "$proto" "$user"
+    if (( changed )); then
+        systemctl restart xray >/dev/null 2>&1 || true
+    fi
+    printf 'deleted=%s\n' "$user"
+}
+do_reset_quota() {
+    local proto="$1" user="$2"
+    [[ "$proto" == "slowdns" ]] && proto="ssh"
+    [[ "$user" =~ ^[A-Za-z_][A-Za-z0-9_-]{1,31}$ ]] || fail "Invalid username."
+    case "$proto" in ssh|vless|vmess|trojan|ss|hysteria) ;; *) fail "Invalid protocol." ;; esac
+    # Jangan diam-diam membuat file limit untuk akun yang tidak ada.
+    if [[ "$proto" == "ssh" ]]; then
+        guard_ssh_user "$user"
+    elif [[ "$proto" == "ss" ]]; then
+        grep -qE "^### ${user} " "$ETC/shadowsocks/.shadowsocks.db" 2>/dev/null || grep -qE "^#!# ${user} " "$ETC/xray/config.json" 2>/dev/null || fail "Account not found." 3
+    elif [[ "$proto" == "hysteria" ]]; then
+        grep -qE "^### ${user} " "$ETC/hysteria/.hysteria.db" 2>/dev/null || grep -qE "^    ${user}: " "$ETC/hysteria/config.yaml" 2>/dev/null || fail "Account not found." 3
+    else
+        grep -qE "^### ${user} " "$ETC/$proto/.$proto.db" 2>/dev/null || grep -qwE "^$(xray_tag "$proto") ${user}" "$ETC/xray/config.json" 2>/dev/null || fail "Account not found." 3
+    fi
+    if [[ "$proto" == "ss" ]]; then
+        # File pemakaian SS di /etc/limit/shadowsocks/ (pola delss/do_list).
+        mkdir -p "$ETC/limit/shadowsocks"
+        printf '0\n' > "$ETC/limit/shadowsocks/$user"
+        chmod 600 "$ETC/limit/shadowsocks/$user" 2>/dev/null || true
+    else
+        mkdir -p "$ETC/limit/$proto"
+        printf '0\n' > "$ETC/limit/$proto/$user"
+        chmod 600 "$ETC/limit/$proto/$user" 2>/dev/null || true
+    fi
+    printf 'reset=%s\n' "$user"
+}
+
+do_backup() {
+    local rel="${ETC#/}" p paths=()
+    for p in ssh/.ssh.db vless/.vless.db vmess/.vmess.db trojan/.trojan.db shadowsocks/.shadowsocks.db hysteria/.hysteria.db hysteria/config.yaml xray/config.json xray/domain ns-tunneling/portal-credentials.txt.dikecualikan-v82 ns-tunneling/slowdns-users; do
+        [[ -f "/$rel/$p" ]] && paths+=("$rel/$p")
+    done
+    ((${#paths[@]} > 0)) || fail "Nothing to back up."
+    tar -czf - -C / "${paths[@]}" 2>/dev/null
+}
+
+do_trial() {
+    # Buat akun trial web (v50): username Trial-XXXX + password acak (SSH/SlowDNS),
+    # masa aktif menit. Akun dibuat lewat jalur create biasa (DB 1 hari),
+    # lalu dicatat di registri trial + dijadwalkan hapus via `at` (tunnel).
+    # Pemakaian: trial <proto> <minutes> <ip_limit> <quota_gb>
+    local proto="$1" minutes="$2" ip_limit="$3" quota_gb="$4"
+    local user password out epoch exp_disp tmp_out attempt
+    case "$proto" in
+        ssh|slowdns|vless|vmess|trojan|ss|hysteria) ;;
+        *) fail "Invalid protocol." ;;
+    esac
+    [[ "$minutes" =~ ^[0-9]+$ ]] && (( minutes >= 1 && minutes <= 1440 )) || fail "Invalid trial minutes."
+    # Batas atas: tanpa ini, angka raksasa meluber di aritmetika bash
+    # (kuota GB * 1024^3 membungkus jadi negatif) dan merusak file limit.
+    [[ "$ip_limit" =~ ^[0-9]+$ ]] && (( 10#$ip_limit <= 1000 )) || fail "Invalid IP limit."
+    [[ "$quota_gb" =~ ^[0-9]+$ ]] && (( 10#$quota_gb <= 100000 )) || fail "Invalid quota."
+    if [[ "$proto" == "slowdns" ]]; then
+        [[ -n "$(slowdns_ns || true)" && -n "$(slowdns_pub || true)" ]] || fail "SlowDNS belum dikonfigurasi. Atur NS SlowDNS lewat menu [05] SLOWDNS MENU."
+    fi
+    user=""
+    attempt=0
+    while (( attempt < 10 )); do
+        # `|| true`: tr dibunuh SIGPIPE saat head menutup pipa (set -o pipefail aktif).
+        user="Trial-$(tr -dc 'A-Z0-9' </dev/urandom | head -c4 || true)"
+        # Hysteria tidak tercatat di xray config — cek juga config.yaml + DB-nya.
+        if ! id "$user" >/dev/null 2>&1 && ! grep -wq "$user" "$ETC/xray/config.json" 2>/dev/null && ! grep -qE "^    ${user}: " "$ETC/hysteria/config.yaml" 2>/dev/null && ! grep -qE "^### ${user} " "$ETC/hysteria/.hysteria.db" 2>/dev/null; then
+            break
+        fi
+        user=""
+        attempt=$((attempt + 1))
+    done
+    [[ -n "$user" ]] || fail "Could not generate a trial username."
+    password=""
+    if [[ "$proto" == "ssh" || "$proto" == "slowdns" ]]; then
+        password="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c8 || true)"
+    fi
+    tmp_out="$(mktemp)"
+    if [[ "$proto" == "ssh" || "$proto" == "slowdns" ]]; then
+        if ! printf '%s\n' "$password" | "$0" "$proto" "$user" 1 "$ip_limit" "$quota_gb" > "$tmp_out" 2>/dev/null; then
+            rm -f "$tmp_out"
+            fail "Could not create trial account."
+        fi
+    else
+        if ! "$0" "$proto" "$user" 1 "$ip_limit" "$quota_gb" > "$tmp_out" 2>/dev/null; then
+            rm -f "$tmp_out"
+            fail "Could not create trial account."
+        fi
+    fi
+    out="$(cat "$tmp_out")"
+    rm -f "$tmp_out"
+    epoch="$(date -d "+$minutes minutes" +%s)" || fail "Could not calculate trial expiry."
+    exp_disp="$(date -d "+$minutes minutes" +'%d %b %Y, %H:%M')" || fail "Could not calculate trial expiry."
+    mkdir -p "$ETC/ns-tunneling"
+    printf '%s %s %s\n' "$proto" "$user" "$epoch" >> "$TRIAL_REG"
+    if command -v at >/dev/null 2>&1; then
+        printf '%s\n' "/usr/local/sbin/tunnel $proto $user" | at "now + $minutes minutes" >/dev/null 2>&1 || true
+    fi
+    printf '%s\n' "$out" | grep -v '^expires=' || true
+    printf 'username=%s\n' "$user"
+    printf 'expires=%s\n' "$exp_disp ($minutes menit)"
+    printf 'trial_minutes=%s\n' "$minutes"
+    if [[ -n "$password" ]]; then
+        printf 'password=%s\n' "$password"
+    fi
+}
+
+
+# ---- Lock / unlock / kill / ganti password (CLI + web memakai jalur sama) ----
+# Akun Xray/Hysteria yang dikunci: blok config + baris DB dipindah ke
+# file .<proto>.locked di folder DB-nya, config divalidasi, service
+# di-restart; unlock mengembalikan persis seperti semula. Format file
+# locked: baris "@@DB@@ <baris db>" dan "@@BLOCK@@ <anchor>\t<marker>\t<client>"
+# (hysteria: "@@BLOCK@@ userpass\t<baris yaml>").
+lock_db_path() {
+    case "$1" in
+        ss) printf '%s/shadowsocks/.shadowsocks.db' "$ETC" ;;
+        *) printf '%s/%s/.%s.db' "$ETC" "$1" "$1" ;;
+    esac
+}
+lock_store_path() {
+    case "$1" in
+        ss) printf '%s/shadowsocks/.ss.locked' "$ETC" ;;
+        *) printf '%s/%s/.%s.locked' "$ETC" "$1" "$1" ;;
+    esac
+}
+# Hapus sisa akun terkunci (.locked) untuk user ini. Return 0 bila ada
+# yang terhapus. Dipakai do_delete agar akun terkunci yang kedaluwarsa
+# benar-benar bisa dihapus (config/DB aktifnya sudah kosong saat lock).
+purge_locked_store() {
+    local proto="$1" user="$2" store
+    store="$(lock_store_path "$proto")"
+    [[ -f "$store" ]] || return 1
+    NS_PURGE_USER="$user" NS_PURGE_STORE="$store" python3 - <<'PYEOF'
+import os, sys
+user = os.environ["NS_PURGE_USER"]; store = os.environ["NS_PURGE_STORE"]
+kept = []; removed = 0
+for line in open(store, encoding="utf-8"):
+    raw = line.rstrip("\n")
+    drop = False
+    if raw.startswith("@@DB@@ "):
+        parts = raw[7:].split()
+        drop = len(parts) >= 2 and parts[0] == "###" and parts[1] == user
+    elif raw.startswith("@@BLOCK@@ "):
+        fields = raw[10:].split("\t")
+        if len(fields) == 3:
+            marker = fields[1].split()
+            drop = len(marker) >= 2 and marker[1] == user
+        elif len(fields) == 2 and fields[0] == "userpass":
+            drop = fields[1].startswith("    " + user + ": ")
+    if drop:
+        removed += 1
+    else:
+        kept.append(raw)
+if not removed:
+    sys.exit(1)
+tmp = store + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    for line in kept:
+        fh.write(line + "\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, store)
+PYEOF
+}
+
+xray_anchors() {
+    case "$1" in
+        vless) printf '#vless #vlessgrpc' ;;
+        vmess) printf '#vmess #vmessgrpc' ;;
+        trojan) printf '#trojanws #trojangrpc' ;;
+        ss) printf '#ssws #ssgrpc' ;;
+        *) printf '' ;;
+    esac
+}
+
+do_lock() {
+    local proto="$1" user="$2" tag config db store
+    [[ "$user" =~ ^[A-Za-z_][A-Za-z0-9_-]{1,31}$ ]] || fail "Invalid username."
+    if [[ "$proto" == "ssh" || "$proto" == "slowdns" ]]; then
+        guard_ssh_user "$user"
+        passwd -l "$user" >/dev/null 2>&1 || fail "Could not lock account."
+        pkill -TERM -u "$user" >/dev/null 2>&1 || true
+        printf 'locked=%s\nprotocol=%s\n' "$user" "$proto"
+        return 0
+    fi
+    if [[ "$proto" == "hysteria" ]]; then
+        local conf line
+        conf="$ETC/hysteria/config.yaml"; db="$(lock_db_path hysteria)"; store="$(lock_store_path hysteria)"
+        mkdir -p "$ETC/hysteria"
+        exec 9>"$ETC/hysteria/.portal.lock"; flock -x 9
+        line="$(awk -v u="$user" '$1 == "###" && $2 == u {print; exit}' "$db" 2>/dev/null || true)"
+        [[ -n "$line" ]] || fail "Account not found." 3
+        grep -qE "^    ${user}: " "$conf" 2>/dev/null || fail "Account not found in config." 3
+        cp -a "$conf" "$conf.bak-portal" 2>/dev/null || true
+        local block
+        block="$(grep -E "^    ${user}: " "$conf" | head -n 1)"
+        sed -i "/^    ${user}: /d" "$conf"
+        if ! hy_config_valid "$conf"; then
+            cp -a "$conf.bak-portal" "$conf" 2>/dev/null || true
+            fail "Hysteria config validation failed."
+        fi
+        {
+            printf '@@DB@@ %s\n' "$line"
+            printf '@@BLOCK@@ userpass\t%s\n' "$block"
+        } >> "$store"
+        chmod 600 "$store" 2>/dev/null || true
+        awk -v u="$user" '!($1 == "###" && $2 == u)' "$db" > "$db.tmp" && cat "$db.tmp" > "$db"
+        rm -f "$db.tmp"
+        systemctl restart hysteria-server >/dev/null 2>&1 || true
+        printf 'locked=%s\nprotocol=%s\n' "$user" "$proto"
+        return 0
+    fi
+    case "$proto" in vless|vmess|trojan|ss) ;; *) fail "Invalid protocol." ;; esac
+    tag="$(xray_tag "$proto")"; config="$ETC/xray/config.json"
+    db="$(lock_db_path "$proto")"; store="$(lock_store_path "$proto")"
+    mkdir -p "$ETC/xray" "$(dirname "$store")"
+    exec 9>"$ETC/xray/.portal.lock"; flock -x 9
+    [[ -f "$config" ]] || fail "Account not found." 3
+    cp -a "$config" "$config.bak-portal"
+    if ! NS_LOCK_TAG="$tag" NS_LOCK_USER="$user" NS_LOCK_ANCHORS="$(xray_anchors "$proto")" \
+         NS_LOCK_DB="$db" NS_LOCK_STORE="$store" NS_LOCK_CONFIG="$config" python3 - <<'PY'
+import os, sys
+tag = os.environ["NS_LOCK_TAG"]; user = os.environ["NS_LOCK_USER"]
+anchors = os.environ["NS_LOCK_ANCHORS"].split()
+db = os.environ["NS_LOCK_DB"]; store = os.environ["NS_LOCK_STORE"]
+config = os.environ["NS_LOCK_CONFIG"]
+lines = open(config, encoding="utf-8").read().splitlines()
+out = []; blocks = []; anchor = ""
+i = 0
+while i < len(lines):
+    line = lines[i]
+    stripped = line.strip()
+    if stripped in anchors:
+        anchor = stripped
+    parts = line.split()
+    if len(parts) >= 3 and parts[0] == tag and parts[1] == user:
+        if i + 1 >= len(lines):
+            sys.exit(4)
+        blocks.append((anchor, line, lines[i + 1]))
+        i += 2
+        continue
+    out.append(line); i += 1
+if not blocks:
+    sys.exit(3)
+dbline = ""
+if os.path.exists(db):
+    for line in open(db, encoding="utf-8"):
+        p = line.split()
+        if len(p) >= 2 and p[0] == "###" and p[1] == user:
+            dbline = line.rstrip("\n"); break
+with open(store, "a", encoding="utf-8") as fh:
+    if dbline:
+        fh.write("@@DB@@ " + dbline + "\n")
+    for anchor, marker, client in blocks:
+        fh.write("@@BLOCK@@ %s\t%s\t%s\n" % (anchor, marker, client))
+os.chmod(store, 0o600)
+with open(config, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(out) + "\n")
+if dbline:
+    kept = [l for l in open(db, encoding="utf-8")
+            if not (len(l.split()) >= 2 and l.split()[0] == "###" and l.split()[1] == user)]
+    with open(db, "w", encoding="utf-8") as fh:
+        fh.writelines(kept)
+PY
+    then
+        cp -a "$config.bak-portal" "$config"
+        fail "Account not found." 3
+    fi
+    if ! xray_validate; then
+        cp -a "$config.bak-portal" "$config"
+        fail "Xray config validation failed."
+    fi
+    systemctl restart xray >/dev/null 2>&1 || fail "Xray restart failed."
+    printf 'locked=%s\nprotocol=%s\n' "$user" "$proto"
+}
+
+do_unlock() {
+    local proto="$1" user="$2" tag config db store
+    [[ "$user" =~ ^[A-Za-z_][A-Za-z0-9_-]{1,31}$ ]] || fail "Invalid username."
+    if [[ "$proto" == "ssh" || "$proto" == "slowdns" ]]; then
+        guard_ssh_user "$user"
+        passwd -u "$user" >/dev/null 2>&1 || fail "Could not unlock account."
+        printf 'unlocked=%s\nprotocol=%s\n' "$user" "$proto"
+        return 0
+    fi
+    if [[ "$proto" == "hysteria" ]]; then
+        local conf dbline block
+        conf="$ETC/hysteria/config.yaml"; db="$(lock_db_path hysteria)"; store="$(lock_store_path hysteria)"
+        mkdir -p "$ETC/hysteria"
+        exec 9>"$ETC/hysteria/.portal.lock"; flock -x 9
+        [[ -f "$store" ]] || fail "Account is not locked." 3
+        dbline="$(awk -v u="$user" '$1 == "@@DB@@" && $3 == u {sub(/^@@DB@@ /, ""); print; exit}' "$store" 2>/dev/null || true)"
+        block="$(awk -F'\t' -v u="$user" '$1 == "@@BLOCK@@ userpass" && $2 ~ ("^    " u ": ") {print $2; exit}' "$store" 2>/dev/null || true)"
+        [[ -n "$dbline" && -n "$block" ]] || fail "Account is not locked." 3
+        cp -a "$conf" "$conf.bak-portal" 2>/dev/null || true
+        awk -v ins="$block" '{print} /^  userpass:$/ {print ins}' "$conf" > "$conf.tmp" && cat "$conf.tmp" > "$conf"
+        rm -f "$conf.tmp"
+        if ! hy_config_valid "$conf"; then
+            cp -a "$conf.bak-portal" "$conf" 2>/dev/null || true
+            fail "Hysteria config validation failed."
+        fi
+        printf '%s\n' "$dbline" >> "$db"
+        awk -v u="$user" -F'\t' '!($0 ~ ("^@@DB@@ ### " u " ") || ($1 == "@@BLOCK@@ userpass" && $2 ~ ("^    " u ": ")))' "$store" > "$store.tmp" && cat "$store.tmp" > "$store"
+        rm -f "$store.tmp"
+        systemctl restart hysteria-server >/dev/null 2>&1 || true
+        printf 'unlocked=%s\nprotocol=%s\n' "$user" "$proto"
+        return 0
+    fi
+    case "$proto" in vless|vmess|trojan|ss) ;; *) fail "Invalid protocol." ;; esac
+    tag="$(xray_tag "$proto")"; config="$ETC/xray/config.json"
+    db="$(lock_db_path "$proto")"; store="$(lock_store_path "$proto")"
+    mkdir -p "$ETC/xray" "$(dirname "$store")"
+    exec 9>"$ETC/xray/.portal.lock"; flock -x 9
+    [[ -f "$store" && -f "$config" ]] || fail "Account is not locked." 3
+    cp -a "$config" "$config.bak-portal"
+    if ! NS_LOCK_USER="$user" NS_LOCK_DB="$db" NS_LOCK_STORE="$store" \
+         NS_LOCK_CONFIG="$config" python3 - <<'PY'
+import os, sys
+user = os.environ["NS_LOCK_USER"]; db = os.environ["NS_LOCK_DB"]
+store = os.environ["NS_LOCK_STORE"]; config = os.environ["NS_LOCK_CONFIG"]
+dbline = ""; blocks = []; kept = []
+for line in open(store, encoding="utf-8"):
+    line = line.rstrip("\n")
+    if line.startswith("@@DB@@ "):
+        p = line[7:].split()
+        if len(p) >= 2 and p[0] == "###" and p[1] == user:
+            dbline = line[7:]; continue
+    if line.startswith("@@BLOCK@@ "):
+        fields = line[10:].split("\t")
+        if len(fields) == 3 and len(fields[1].split()) >= 2 and fields[1].split()[1] == user:
+            blocks.append(fields); continue
+    kept.append(line)
+if not blocks:
+    sys.exit(3)
+lines = open(config, encoding="utf-8").read().splitlines()
+for anchor, marker, client in blocks:
+    idx = None
+    for i, line in enumerate(lines):
+        if line.strip() == anchor:
+            idx = i; break
+    if idx is None:
+        sys.exit(4)
+    lines[idx + 1:idx + 1] = [marker, client]
+with open(config, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(lines) + "\n")
+if dbline:
+    with open(db, "a", encoding="utf-8") as fh:
+        fh.write(dbline + "\n")
+with open(store, "w", encoding="utf-8") as fh:
+    for line in kept:
+        fh.write(line + "\n")
+PY
+    then
+        cp -a "$config.bak-portal" "$config"
+        fail "Account is not locked." 3
+    fi
+    if ! xray_validate; then
+        cp -a "$config.bak-portal" "$config"
+        fail "Xray config validation failed."
+    fi
+    systemctl restart xray >/dev/null 2>&1 || fail "Xray restart failed."
+    printf 'unlocked=%s\nprotocol=%s\n' "$user" "$proto"
+}
+
+do_kill() {
+    local user="$1"
+    guard_ssh_user "$user"
+    # Putus semua sesi/proses milik user (SSH, Dropbear, WS bridge).
+    pkill -TERM -u "$user" >/dev/null 2>&1 || true
+    sleep 1
+    pkill -KILL -u "$user" >/dev/null 2>&1 || true
+    printf 'killed=%s\n' "$user"
+}
+
+do_passwd() {
+    local proto="$1" user="$2" password db
+    [[ "$user" =~ ^[A-Za-z_][A-Za-z0-9_-]{1,31}$ ]] || fail "Invalid username."
+    IFS= read -r password || true
+    [[ "$password" =~ ^[A-Za-z0-9!@#$%^\&*._+\-]{1,64}$ ]] || fail "Invalid password."
+    if [[ "$proto" == "ssh" || "$proto" == "slowdns" ]]; then
+        db="$ETC/ssh/.ssh.db"
+        mkdir -p "$ETC/ssh"
+        exec 9>"$ETC/ssh/.ssh.db.lock"; flock -x 9
+        guard_ssh_user "$user"
+        printf '%s:%s\n' "$user" "$password" | chpasswd || fail "Could not set account password."
+        if [[ -f "$db" ]]; then
+            awk -v u="$user" -v p="$password" 'BEGIN{OFS=" "} $1 == "#ssh#" && $2 == u {$3 = p} {print}' "$db" > "$db.tmp" && cat "$db.tmp" > "$db"
+            rm -f "$db.tmp"
+        fi
+        printf 'password_changed=%s\nprotocol=%s\n' "$user" "$proto"
+        return 0
+    fi
+    if [[ "$proto" == "hysteria" ]]; then
+        local conf
+        conf="$ETC/hysteria/config.yaml"; db="$(lock_db_path hysteria)"
+        mkdir -p "$ETC/hysteria"
+        exec 9>"$ETC/hysteria/.portal.lock"; flock -x 9
+        grep -qE "^    ${user}: " "$conf" 2>/dev/null || fail "Account not found." 3
+        cp -a "$conf" "$conf.bak-portal" 2>/dev/null || true
+        awk -v u="$user" -v p="$password" '$0 ~ ("^    " u ": ") {$0 = "    " u ": " p} {print}' "$conf" > "$conf.tmp" && cat "$conf.tmp" > "$conf"
+        rm -f "$conf.tmp"
+        if ! hy_config_valid "$conf"; then
+            cp -a "$conf.bak-portal" "$conf" 2>/dev/null || true
+            fail "Hysteria config validation failed."
+        fi
+        if [[ -f "$db" ]]; then
+            awk -v u="$user" -v p="$password" 'BEGIN{OFS=" "} $1 == "###" && $2 == u {$4 = p} {print}' "$db" > "$db.tmp" && cat "$db.tmp" > "$db"
+            rm -f "$db.tmp"
+        fi
+        systemctl restart hysteria-server >/dev/null 2>&1 || true
+        printf 'password_changed=%s\nprotocol=%s\n' "$user" "$proto"
+        return 0
+    fi
+    fail "Password change is only available for SSH/SlowDNS/Hysteria."
+}
+
+do_services() {
+    local pair name unit state
+    for pair in "ssh:ssh" "nginx:nginx" "haproxy:haproxy" "xray:xray" \
+                "dropbear:dropbear" "ws:ws" "slowdns:slowdns" \
+                "udp:udp-custom" "hysteria:hysteria-server" "portal:ns-tunneling-portal"; do
+        name="${pair%%:*}"; unit="${pair#*:}"
+        if systemctl is-active --quiet "$unit" 2>/dev/null; then state="on"; else state="off"; fi
+        printf 'service_%s=%s\n' "$name" "$state"
+    done
+}
+
+do_locked_list() {
+    local proto store user status
+    # SSH/SlowDNS terkunci: passwd -S status L untuk user di DB SSH.
+    if [[ -f "$ETC/ssh/.ssh.db" ]]; then
+        while read -r _tag user _rest; do
+            [[ "$_tag" == "#ssh#" && -n "${user:-}" ]] || continue
+            status="$(passwd -S "$user" 2>/dev/null | awk '{print $2}')"
+            [[ "$status" == "L" ]] && printf 'ssh|%s\n' "$user"
+        done < "$ETC/ssh/.ssh.db"
+    fi
+    for proto in vless vmess trojan ss hysteria; do
+        store="$(lock_store_path "$proto")"
+        [[ -f "$store" ]] || continue
+        awk -v p="$proto" '$1 == "@@DB@@" && $2 == "###" {print p "|" $3}' "$store" 2>/dev/null || true
+    done
+}
+
+case "${1:-}" in
+    list)   do_list; exit 0 ;;
+    info)   do_info; exit 0 ;;
+    links)  [[ "$#" -eq 3 ]] || fail "Invalid request."; do_links "$2" "$3"; exit 0 ;;
+    renew)  [[ "$#" -eq 4 ]] || fail "Invalid request."; do_renew "$2" "$3" "$4"; exit 0 ;;
+    delete) [[ "$#" -eq 3 ]] || fail "Invalid request."; do_delete "$2" "$3"; exit 0 ;;
+    reset-quota) [[ "$#" -eq 3 ]] || fail "Invalid request."; do_reset_quota "$2" "$3"; exit 0 ;;
+    backup) do_backup; exit 0 ;;
+    trial)  [[ "$#" -eq 5 ]] || fail "Invalid request."; do_trial "$2" "$3" "$4" "$5"; exit 0 ;;
+    lock)   [[ "$#" -eq 3 ]] || fail "Invalid request."; do_lock "$2" "$3"; exit 0 ;;
+    unlock) [[ "$#" -eq 3 ]] || fail "Invalid request."; do_unlock "$2" "$3"; exit 0 ;;
+    kill)   [[ "$#" -eq 2 ]] || fail "Invalid request."; do_kill "$2"; exit 0 ;;
+    passwd) [[ "$#" -eq 3 ]] || fail "Invalid request."; do_passwd "$2" "$3"; exit 0 ;;
+    services) do_services; exit 0 ;;
+    locked-list) do_locked_list; exit 0 ;;
+esac
+
+protocol="ssh"
+if [[ "$#" -eq 5 ]]; then
+    protocol="$1"
+    shift
+fi
+[[ "$#" -eq 4 ]] || fail "Invalid request."
+case "$protocol" in
+    ssh|slowdns|vless|vmess|trojan|ss|hysteria) ;;
+    *) fail "Invalid protocol." ;;
+esac
+
+username="$1"
+days="$2"
+ip_limit="$3"
+quota_gb="$4"
+
+[[ "$username" =~ ^[A-Za-z_][A-Za-z0-9_-]{1,31}$ ]] || fail "Invalid username."
+[[ "$days" =~ ^[0-9]{1,3}$ ]] && (( days >= 1 && days <= 365 )) || fail "Invalid expiry period."
+# Batas atas: tanpa ini, angka raksasa meluber di aritmetika bash
+# (kuota GB * 1024^3 membungkus jadi negatif) dan merusak file limit.
+[[ "$ip_limit" =~ ^[0-9]+$ ]] && (( 10#$ip_limit <= 1000 )) || fail "Invalid IP limit."
+[[ "$quota_gb" =~ ^[0-9]+$ ]] && (( 10#$quota_gb <= 100000 )) || fail "Invalid quota."
+
+ETC="${NS_PORTAL_ETC:-/etc}"
+domain=""
+[[ -r "$ETC/xray/domain" ]] && domain="$(cat "$ETC/xray/domain")"
+# v11 #1: Host = domain Host VPS; bila kosong, pakai IP VPS.
+if [[ -z "$domain" ]]; then
+    domain="$(curl -s --max-time 3 ipv4.icanhazip.com 2>/dev/null | tr -d '[:space:]' || true)"
+    [[ -z "$domain" ]] && domain="$(hostname -I 2>/dev/null | awk '{print $1}')"
+fi
+expires_iso="$(date -d "+${days} days" +%Y-%m-%d)" || fail "Could not calculate expiry."
+expires_display="$(date -d "+${days} days" +'%d %b, %Y')" || fail "Could not calculate expiry."
+
+# ---------------------------------------------------------------- SSH / OVPN / SlowDNS
+if [[ "$protocol" == "ssh" || "$protocol" == "slowdns" ]]; then
+    password=""
+    IFS= read -r password || true
+    [[ "$password" =~ ^[A-Za-z0-9!@#$%^\&*._+\-]{1,64}$ ]] || fail "Invalid password."
+
+    if [[ "$protocol" == "slowdns" ]]; then
+        [[ -n "$(slowdns_ns || true)" && -n "$(slowdns_pub || true)" ]] || fail "SlowDNS belum dikonfigurasi. Atur NS SlowDNS lewat menu [05] SLOWDNS MENU."
+    fi
+
+    if id "$username" >/dev/null 2>&1; then
+        fail "Username already exists." 3
+    fi
+
+    mkdir -p "$ETC/ssh" "$ETC/kyt/limit/ssh/ip"
+    db_file="$ETC/ssh/.ssh.db"
+    lock_file="$ETC/ssh/.ssh.db.lock"
+    touch "$db_file"
+    chmod 600 "$db_file"
+    exec 9>"$lock_file"
+    flock -x 9
+
+    useradd -e "$expires_iso" -s /bin/false -M "$username" || fail "Could not create account."
+    if ! printf '%s:%s\n' "$username" "$password" | chpasswd; then
+        userdel -f "$username" >/dev/null 2>&1 || true
+        fail "Could not set account password."
+    fi
+
+    if (( ip_limit > 0 )); then
+        printf '%s\n' "$ip_limit" > "$ETC/kyt/limit/ssh/ip/$username"
+        chmod 600 "$ETC/kyt/limit/ssh/ip/$username"
+    else
+        rm -f "$ETC/kyt/limit/ssh/ip/$username"
+    fi
+    if (( quota_gb > 0 )); then
+        printf '%s\n' "$((quota_gb * 1024 * 1024 * 1024))" > "$ETC/ssh/$username"
+        chmod 600 "$ETC/ssh/$username"
+    else
+        rm -f "$ETC/ssh/$username"
+    fi
+
+    tmp_db="$(mktemp "$ETC/ssh/.ssh.db.XXXXXX")"
+    if ! awk -v user="$username" '!( $1 == "#ssh#" && $2 == user )' "$db_file" > "$tmp_db"; then
+        rm -f "$tmp_db"
+        userdel -f "$username" >/dev/null 2>&1 || true
+        rm -f "$ETC/kyt/limit/ssh/ip/$username" "$ETC/ssh/$username"
+        fail "Could not update account database."
+    fi
+    printf '#ssh# %s %s %s %s %s\n' "$username" "$password" "$quota_gb" "$ip_limit" "$expires_display" >> "$tmp_db"
+    chmod 600 "$tmp_db"
+    if ! cat "$tmp_db" > "$db_file"; then
+        rm -f "$tmp_db"
+        userdel -f "$username" >/dev/null 2>&1 || true
+        rm -f "$ETC/kyt/limit/ssh/ip/$username" "$ETC/ssh/$username"
+        fail "Could not save account database."
+    fi
+    rm -f "$tmp_db"
+    if [[ "$protocol" == "slowdns" ]]; then
+        slowdns_mark "$username"
+        ns="$(slowdns_ns || true)"
+        pub="$(slowdns_pub || true)"
+        printf 'protocol=slowdns\ndomain=%s\nexpires=%s\nns=%s\npubkey=%s\ntarget=%s:22@%s:%s\n' "$domain" "$expires_display" "$ns" "$pub" "$domain" "$username" "$password"
+        _nns="$(nsdns_ns || true)"; _npub="$(nsdns_pub || true)"; [[ -n "$_nns" ]] && printf 'nsdns_ns=%s\nnsdns_pubkey=%s\nnsdns_type=hc\n' "$_nns" "$_npub"
+    else
+        printf 'protocol=ssh\ndomain=%s\nexpires=%s\n' "$domain" "$expires_display"
+        _nns="$(nsdns_ns || true)"; _npub="$(nsdns_pub || true)"; [[ -n "$_nns" ]] && printf 'nsdns_ns=%s\nnsdns_pubkey=%s\nnsdns_type=hc\n' "$_nns" "$_npub"
+    fi
+    exit 0
+fi
+
+# ------------------------------------------------- Shadowsocks (Xray WS + gRPC)
+# Pola menu addss: sisip "#!# user exp" + client JSON sesudah marker
+# #ssws dan #ssgrpc, UUID = password, method aes-128-gcm. DB 4 field.
+if [[ "$protocol" == "ss" ]]; then
+    config="$ETC/xray/config.json"
+    [[ -f "$config" ]] || fail "Xray config not found."
+    [[ -n "$domain" ]] || fail "Domain not configured."
+    grep -q '^#ssws$' "$config" || fail "Xray marker missing."
+    grep -q '^#ssgrpc$' "$config" || fail "Xray marker missing."
+    # Cek duplikat berjangkar penuh: "#!# user" tidak cocok dengan baris
+    # trojan ("#! user") maupun potongan UUID.
+    if grep -qE "^#!# ${username} " "$config"; then
+        fail "Username already exists." 3
+    fi
+    uuid="$(cat /proc/sys/kernel/random/uuid)" || fail "Could not generate UUID."
+    cipher="aes-128-gcm"
+
+    mkdir -p "$ETC/xray"
+    exec 9>"$ETC/xray/.portal.lock"
+    flock -x 9
+    # Cek ulang di bawah kunci: dua create bersamaan bisa sama-sama lolos cek di atas.
+    if grep -qE "^#!# ${username} " "$config"; then
+        fail "Username already exists." 3
+    fi
+
+    backup="$ETC/xray/config.json.bak-portal"
+    cp -a "$config" "$backup" || fail "Could not back up Xray config."
+
+    # ENVIRON (bukan awk -v): -v memproses escape sehingga \" menjadi ",
+    # dan fragment JSON ini memang butuh tanda kutip utuh. Fragment TANPA
+    # kurung tutup: baris "}" asli sesudah marker yang menutup objek baru
+    # (pola persis addss — dengan "}" tambahan, JSON jadi tidak valid).
+    SS_FIRST="#!# ${username} ${expires_iso}"
+    SS_SECOND="},{\"password\": \"${uuid}\",\"method\": \"${cipher}\",\"email\": \"${username}\""    export SS_FIRST SS_SECOND
+    insert_ss() {
+        local marker="$1"
+        local tmp_config="$config.portal.tmp"
+        awk -v marker="$marker" '
+            { print }
+            $0 == marker { print ENVIRON["SS_FIRST"]; print ENVIRON["SS_SECOND"] }
+        ' "$config" > "$tmp_config" && mv "$tmp_config" "$config"
+    }
+    if ! insert_ss '#ssws'; then
+        cp -a "$backup" "$config"
+        fail "Could not update Xray config."
+    fi
+    if ! insert_ss '#ssgrpc'; then
+        cp -a "$backup" "$config"
+        fail "Could not update Xray config."
+    fi
+
+    if ! xray_validate; then
+        cp -a "$backup" "$config"
+        fail "Xray config validation failed."
+    fi
+
+    proto_dir="$ETC/shadowsocks"
+    db_file="$proto_dir/.shadowsocks.db"
+    mkdir -p "$proto_dir" "$ETC/kyt/limit/shadowsocks/ip"
+    touch "$db_file"
+    chmod 600 "$db_file"
+    awk -v u="$username" '!($1 == "###" && $2 == u)' "$db_file" > "$db_file.tmp" && cat "$db_file.tmp" > "$db_file" || true
+    rm -f "$db_file.tmp"
+    printf '### %s %s %s\n' "$username" "$expires_iso" "$uuid" >> "$db_file"
+
+    if (( ip_limit > 0 )); then
+        printf '%s\n' "$ip_limit" > "$ETC/kyt/limit/shadowsocks/ip/$username"
+        chmod 600 "$ETC/kyt/limit/shadowsocks/ip/$username"
+    else
+        rm -f "$ETC/kyt/limit/shadowsocks/ip/$username"
+    fi
+    if (( quota_gb > 0 )); then
+        printf '%s\n' "$((quota_gb * 1024 * 1024 * 1024))" > "$proto_dir/$username"
+        chmod 600 "$proto_dir/$username"
+    else
+        rm -f "$proto_dir/$username"
+    fi
+
+    if ! systemctl restart xray >/dev/null 2>&1; then
+        cp -a "$backup" "$config"
+        awk -v u="$username" '!($1 == "###" && $2 == u)' "$db_file" > "$db_file.tmp" && cat "$db_file.tmp" > "$db_file" || true
+        rm -f "$db_file.tmp" "$ETC/kyt/limit/shadowsocks/ip/$username" "$proto_dir/$username"
+        systemctl restart xray >/dev/null 2>&1 || true
+        fail "Xray restart failed; changes rolled back."
+    fi
+
+    printf 'protocol=%s\ndomain=%s\nexpires=%s\nuuid=%s\n' "$protocol" "$domain" "$expires_display" "$uuid"
+    emit_links "$protocol" "$username" "$uuid"
+    exit 0
+fi
+
+# ------------------------------------------------- Hysteria2 (QUIC/UDP 443)
+# Pola menu addhy: sisip "    user: pass" di bawah "  userpass:" di
+# config.yaml, password acak 16 karakter huruf+angka (aman YAML + link).
+# DB 4 field ("### user exp password"); kuota hanya tercatat, tidak
+# ditegakkan server (Hysteria2 tidak punya limit native per-user).
+if [[ "$protocol" == "hysteria" ]]; then
+    [[ -n "$domain" ]] || fail "Domain not configured."
+    hy_conf="$ETC/hysteria/config.yaml"
+    hy_db="$ETC/hysteria/.hysteria.db"
+    [[ -f "$hy_conf" ]] || fail "Hysteria config not found."
+    grep -q '^  userpass:$' "$hy_conf" || fail "Hysteria userpass map missing."
+    if grep -qE "^    ${username}: " "$hy_conf"; then
+        fail "Username already exists." 3
+    fi
+    if grep -qE "^### ${username} " "$hy_db" 2>/dev/null; then
+        fail "Username already exists." 3
+    fi
+    pass="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c16 || true)"
+    [[ "${#pass}" -eq 16 ]] || fail "Could not generate password."
+
+    mkdir -p "$ETC/hysteria" "$ETC/kyt/limit/hysteria/ip"
+    exec 9>"$ETC/hysteria/.portal.lock"
+    flock -x 9
+    # Cek ulang di bawah kunci: dua create bersamaan bisa sama-sama lolos cek di atas.
+    if grep -qE "^    ${username}: " "$hy_conf" || grep -qE "^### ${username} " "$hy_db" 2>/dev/null; then
+        fail "Username already exists." 3
+    fi
+
+    backup="$hy_conf.bak-portal"
+    cp -a "$hy_conf" "$backup" || fail "Could not back up Hysteria config."
+    sed -i "/^  userpass:\$/a\\    ${username}: ${pass}" "$hy_conf"
+    if ! hy_config_valid "$hy_conf" || ! grep -q "^    ${username}: ${pass}$" "$hy_conf"; then
+        cp -a "$backup" "$hy_conf"
+        fail "Hysteria config validation failed."
+    fi
+
+    if ! systemctl restart hysteria-server >/dev/null 2>&1; then
+        cp -a "$backup" "$hy_conf"
+        systemctl restart hysteria-server >/dev/null 2>&1 || true
+        fail "Hysteria restart failed; changes rolled back."
+    fi
+
+    touch "$hy_db"
+    chmod 600 "$hy_db"
+    awk -v u="$username" '!($1 == "###" && $2 == u)' "$hy_db" > "$hy_db.tmp" && cat "$hy_db.tmp" > "$hy_db" || true
+    rm -f "$hy_db.tmp"
+    printf '### %s %s %s\n' "$username" "$expires_iso" "$pass" >> "$hy_db"
+
+    if (( ip_limit > 0 )); then
+        printf '%s\n' "$ip_limit" > "$ETC/kyt/limit/hysteria/ip/$username"
+        chmod 600 "$ETC/kyt/limit/hysteria/ip/$username"
+    else
+        rm -f "$ETC/kyt/limit/hysteria/ip/$username"
+    fi
+    if (( quota_gb > 0 )); then
+        printf '%s\n' "$((quota_gb * 1024 * 1024 * 1024))" > "$ETC/hysteria/$username"
+        chmod 600 "$ETC/hysteria/$username"
+    else
+        rm -f "$ETC/hysteria/$username"
+    fi
+
+    printf 'protocol=%s\ndomain=%s\nexpires=%s\npassword=%s\nlink=hysteria2://%s:%s@%s:%s?sni=%s&insecure=0#%s\n' "$protocol" "$domain" "$expires_display" "$pass" "$username" "$pass" "$domain" "$domain" "$username"
+    exit 0
+fi
+
+# ------------------------------------------------- Xray (VLess / VMess / Trojan)
+config="$ETC/xray/config.json"
+[[ -f "$config" ]] || fail "Xray config not found."
+[[ -n "$domain" ]] || fail "Domain not configured."
+
+case "$protocol" in
+    vless)
+        marker1='#vless'; marker2='#vlessgrpc'; tag='#&'
+        ;;
+    vmess)
+        marker1='#vmess'; marker2='#vmessgrpc'; tag='###'
+        ;;
+    trojan)
+        marker1='#trojanws'; marker2='#trojangrpc'; tag='#!'
+        ;;
+esac
+# Cek duplikat hanya pada baris marker protokol ini. grep -w tanpa anchor
+# sebelumnya bisa cocok di potongan UUID atau kata lain di config
+# (mis. username "e29b" cocok di dalam UUID), lalu gagal tanpa alasan.
+if grep -qE "^${tag} ${username} " "$config"; then
+    fail "Username already exists." 3
+fi
+grep -q "^${marker1}\$" "$config" || fail "Xray marker missing."
+grep -q "^${marker2}\$" "$config" || fail "Xray marker missing."
+
+uuid="$(cat /proc/sys/kernel/random/uuid)" || fail "Could not generate UUID."
+case "$protocol" in
+    vless)
+        fragment='},{"id": "'"$uuid"'","email": "'"$username"'"'
+        ;;
+    vmess)
+        fragment='},{"id": "'"$uuid"'","alterId": 0,"email": "'"$username"'"'
+        ;;
+    trojan)
+        fragment='},{"password": "'"$uuid"'","email": "'"$username"'"'
+        ;;
+esac
+
+mkdir -p "$ETC/xray"
+exec 9>"$ETC/xray/.portal.lock"
+flock -x 9
+# Cek ulang di bawah kunci: dua create bersamaan bisa sama-sama lolos cek di atas.
+if grep -qE "^${tag} ${username} " "$config"; then
+    fail "Username already exists." 3
+fi
+
+backup="$ETC/xray/config.json.bak-portal"
+cp -a "$config" "$backup" || fail "Could not back up Xray config."
+
+insert_client() {
+    local marker="$1"
+    local tmp_config="$config.portal.tmp"
+    awk -v marker="$marker" -v first="${tag} ${username} ${expires_iso}" -v second="$fragment" '
+        { print }
+        $0 == marker { print first; print second }
+    ' "$config" > "$tmp_config" && mv "$tmp_config" "$config"
+}
+if ! insert_client "$marker1"; then
+    cp -a "$backup" "$config"
+    fail "Could not update Xray config."
+fi
+if ! insert_client "$marker2"; then
+    cp -a "$backup" "$config"
+    fail "Could not update Xray config."
+fi
+
+# Validate: strip whole-line comments (the account markers) and parse JSON.
+if ! python3 - "$config" <<'PY'
+import json, sys
+lines = []
+with open(sys.argv[1], encoding="utf-8") as handle:
+    for line in handle:
+        if line.lstrip().startswith("#"):
+            continue
+        lines.append(line)
+json.loads("".join(lines))
+PY
+then
+    cp -a "$backup" "$config"
+    fail "Xray config validation failed."
+fi
+
+proto_dir="$ETC/$protocol"
+db_file="$proto_dir/.$protocol.db"
+mkdir -p "$proto_dir" "$ETC/kyt/limit/$protocol/ip"
+touch "$db_file"
+chmod 600 "$db_file"
+if grep -q "^###" "$db_file" && grep -wq "$username" "$db_file"; then
+    awk -v u="$username" '!($1 == "###" && $2 == u)' "$db_file" > "$db_file.tmp" && cat "$db_file.tmp" > "$db_file" || true
+    rm -f "$db_file.tmp"
+fi
+printf '### %s %s %s %s %s\n' "$username" "$expires_iso" "$uuid" "$quota_gb" "$ip_limit" >> "$db_file"
+
+if (( ip_limit > 0 )); then
+    printf '%s\n' "$ip_limit" > "$ETC/kyt/limit/$protocol/ip/$username"
+    chmod 600 "$ETC/kyt/limit/$protocol/ip/$username"
+else
+    rm -f "$ETC/kyt/limit/$protocol/ip/$username"
+fi
+if (( quota_gb > 0 )); then
+    printf '%s\n' "$((quota_gb * 1024 * 1024 * 1024))" > "$proto_dir/$username"
+    chmod 600 "$proto_dir/$username"
+else
+    rm -f "$proto_dir/$username"
+fi
+
+if ! systemctl restart xray >/dev/null 2>&1; then
+    cp -a "$backup" "$config"
+    awk -v u="$username" '!($1 == "###" && $2 == u)' "$db_file" > "$db_file.tmp" && cat "$db_file.tmp" > "$db_file" || true
+    rm -f "$db_file.tmp"
+    rm -f "$ETC/kyt/limit/$protocol/ip/$username" "$proto_dir/$username"
+    systemctl restart xray >/dev/null 2>&1 || true
+    fail "Xray restart failed; changes rolled back."
+fi
+
+printf 'protocol=%s\ndomain=%s\nexpires=%s\nuuid=%s\n' "$protocol" "$domain" "$expires_display" "$uuid"
+emit_links "$protocol" "$username" "$uuid"

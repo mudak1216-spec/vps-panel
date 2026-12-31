@@ -1,0 +1,379 @@
+#!/bin/bash
+# NS TUNNELING VIP -- cek-browsing: diagnosa jalur browsing 1FTunnel (HANYA BACA).
+#
+# Memeriksa tiap hop yang dilalui trafik browsing dari HP lewat panel, lalu
+# mencetak PASS/FAIL/SKIP yang jelas per hop. Script ini TIDAK mengubah
+# apa pun (tidak menulis file, tidak mengubah aturan, tidak me-restart
+# service) -- aman dijalankan kapan saja, termasuk saat HP sedang konek.
+#
+# Cara pakai (di VPS, sebagai root):
+#   bash /usr/local/sbin/cek-browsing
+#   atau, bila diinstal lewat update v10:  cek-browsing
+#
+# Hop yang diperiksa (v58.5 merged: SATU dnstt :5300 + REDIRECT, tanpa
+# dispatcher/dnstt kedua):
+#   1. Keenam service (slowdns, slowdns-hc, ns-dnsfwd, udp-mini-1/2/3)
+#      aktif.
+#   2. DNS lewat ns-dnsfwd (127.0.0.1:53 -> google.com).
+#   3. DNS lewat UDPGW (frame BadVPN ke 127.0.0.1:7100/7200/7300 -> google.com).
+#   4. TCP lewat mux/Dropbear (banner SSH 127.0.0.1:10053, HTTP nginx,
+#      dan direct-tcpip ke google.com:80 bila ada kunci SSH).
+#   5. Outbound VPS (curl ke Google; UDP DNS langsung ke 8.8.8.8/1.1.1.1).
+#   6. Aturan iptables (RETURN sebelum REDIRECT; tanpa NOTRACK port 53)
+#      dan pendengar port 53 (konflik bind dispatcher vs ns-dnsfwd).
+#
+# Keluar: 0 bila tidak ada FAIL, 1 bila ada FAIL. Ringkasan + langkah
+# berikut dicetak di akhir.
+set -u
+PASS=0; FAIL=0; SKIP=0
+say_pass() { echo "PASS: $*"; PASS=$((PASS+1)); }
+say_fail() { echo "FAIL: $*"; FAIL=$((FAIL+1)); }
+say_skip() { echo "SKIP: $*"; SKIP=$((SKIP+1)); }
+say_info() { echo "INFO: $*"; }
+
+echo "=== cek-browsing: diagnosa jalur browsing 1FTunnel (hanya baca) ==="
+echo "Host: $(hostname 2>/dev/null || echo '?')  $(date '+%Y-%m-%d %H:%M %Z' 2>/dev/null || true)"
+echo "IP: $(hostname -I 2>/dev/null | awk '{print $1}')"
+echo "Tunnel domain: $(head -n1 /etc/slowdns/nsdomain 2>/dev/null | tr -d '[:space:]')"
+echo "NS HC: $(head -n1 /etc/slowdns/hc-domain 2>/dev/null | tr -d '[:space:]')"
+echo "NS Xray: $(head -n1 /etc/slowdns/xray-domain 2>/dev/null | tr -d '[:space:]')"
+echo ""
+
+# ---------- Hop 1: service ----------
+echo "--- Hop 1: status service ---"
+all_ok=1
+for svc in slowdns slowdns-hc ns-dnsfwd udp-mini-1 udp-mini-2 udp-mini-3; do
+    st="$(systemctl is-active "$svc" 2>/dev/null || echo '?')"
+    if [[ "$st" == "active" ]]; then
+        echo "  $svc: active"
+    else
+        echo "  $svc: $st  <-- TIDAK AKTIF"
+        all_ok=0
+    fi
+done
+for svc in slowdns-mux slowdns; do
+    echo "  $svc: $(systemctl is-active "$svc" 2>/dev/null || echo '?') (info)"
+done
+if [[ "$all_ok" == "1" ]]; then say_pass "Hop 1: keenam service aktif"; else say_fail "Hop 1: ada service tidak aktif (lihat di atas)"; fi
+echo ""
+
+# ---------- Helper Python: klien DNS + BadVPN + mux ----------
+PYHELPER="$(mktemp /tmp/cek-browsing-py.XXXXXX)"
+trap 'rm -f -- "$PYHELPER"' EXIT
+cat > "$PYHELPER" <<'PYEOF'
+"""Helper cek-browsing: query DNS mentah, frame BadVPN, dan tes mux.
+Dipakai: dns <server> <port> <nama> [timeout]  -> cetak OK/FAIL + jawaban
+        udpgw <port> <nama> [timeout]          -> cetak OK/FAIL (frame BadVPN)
+        muxssh                                -> cetak OK/FAIL (banner Dropbear)
+        muxhttp                               -> cetak OK/FAIL (respons nginx)
+"""
+import socket
+import struct
+import sys
+
+
+def dns_query(txid, name):
+    q = struct.pack(">H", txid) + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+    for lab in name.split("."):
+        q += bytes([len(lab)]) + lab.encode()
+    q += b"\x00\x00\x01\x00\x01"
+    return q
+
+
+def dns_answer_ok(data, txid):
+    if not data or len(data) < 12:
+        return False
+    if data[0:2] != struct.pack(">H", txid):
+        return False
+    if not (data[2] & 0x80):  # bit QR
+        return False
+    ancount = struct.unpack(">H", data[6:8])[0]
+    return ancount >= 1
+
+
+def do_dns(server, port, name, timeout):
+    q = dns_query(0x4242, name)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((server, port))
+        s.send(q)
+        data = s.recv(65535)
+    except OSError as e:
+        print("FAIL: %s" % e)
+        return 1
+    finally:
+        s.close()
+    if dns_answer_ok(data, 0x4242):
+        print("OK")
+        return 0
+    print("FAIL: balasan bukan jawaban DNS yang valid")
+    return 1
+
+
+def frame(ip, port, data):
+    return struct.pack(">H", 1 + 4 + 2 + len(data)) + b"\x00" \
+        + socket.inet_aton(ip) + struct.pack(">H", port) + data
+
+
+def read_frame(conn, timeout):
+    conn.settimeout(timeout)
+    try:
+        hdr = b""
+        while len(hdr) < 2:
+            chunk = conn.recv(2 - len(hdr))
+            if not chunk:
+                return None
+            hdr += chunk
+        (n,) = struct.unpack(">H", hdr)
+        body = b""
+        while len(body) < n:
+            chunk = conn.recv(n - len(body))
+            if not chunk:
+                return None
+            body += chunk
+    except socket.timeout:
+        return "TIMEOUT"
+    return body
+
+
+def do_udpgw(port, name, timeout):
+    q = dns_query(0x4242, name)
+    conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    conn.settimeout(timeout + 2)
+    try:
+        conn.connect(("127.0.0.1", port))
+        conn.sendall(frame("8.8.8.8", 53, q))
+        body = read_frame(conn, timeout)
+    except OSError as e:
+        print("FAIL: %s" % e)
+        return 1
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+    if body is None:
+        print("FAIL: koneksi UDPGW ditutup server (sesi mati?)")
+        return 1
+    if body == "TIMEOUT":
+        print("FAIL: tidak ada balasan DNS dari UDPGW dalam %ds" % timeout)
+        return 1
+    # balasan: [flags 1B][addr 4B][port 2B][data DNS]
+    if len(body) < 7:
+        print("FAIL: frame balasan terlalu pendek")
+        return 1
+    data = body[7:]
+    if dns_answer_ok(data, 0x4242):
+        print("OK")
+        return 0
+    print("FAIL: balasan bukan jawaban DNS yang valid")
+    return 1
+
+
+def do_muxssh():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(4)
+    try:
+        s.connect(("127.0.0.1", 10053))
+        s.sendall(b"SSH-2.0-cek-browsing\r\n")
+        data = s.recv(300)
+    except OSError as e:
+        print("FAIL: %s" % e)
+        return 1
+    finally:
+        s.close()
+    if data.startswith(b"SSH-2.0-"):
+        print("OK: %s" % data.split(b"\r\n")[0].decode("ascii", "replace"))
+        return 0
+    print("FAIL: bukan banner SSH (%r)" % data[:60])
+    return 1
+
+
+def do_muxhttp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(4)
+    try:
+        s.connect(("127.0.0.1", 10053))
+        s.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        data = b""
+        try:
+            while len(data) < 300:
+                chunk = s.recv(300 - len(data))
+                if not chunk:
+                    break
+                data += chunk
+        except socket.timeout:
+            pass
+    except OSError as e:
+        print("FAIL: %s" % e)
+        return 1
+    finally:
+        s.close()
+    if data.startswith(b"HTTP/"):
+        print("OK: %s" % data.split(b"\r\n")[0].decode("ascii", "replace"))
+        return 0
+    print("FAIL: bukan respons HTTP (%r)" % data[:60])
+    return 1
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "dns":
+        return do_dns(sys.argv[2], int(sys.argv[3]), sys.argv[4],
+                      float(sys.argv[5]) if len(sys.argv) > 5 else 4)
+    if cmd == "udpgw":
+        return do_udpgw(int(sys.argv[2]), sys.argv[3],
+                        float(sys.argv[4]) if len(sys.argv) > 4 else 5)
+    if cmd == "muxssh":
+        return do_muxssh()
+    if cmd == "muxhttp":
+        return do_muxhttp()
+    print("FAIL: perintah tidak dikenal")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PYEOF
+python3 -m py_compile "$PYHELPER" || { echo "FAIL: helper Python tidak valid"; exit 1; }
+
+# ---------- Hop 2: DNS via ns-dnsfwd ----------
+echo "--- Hop 2: DNS lewat ns-dnsfwd (127.0.0.1:53 -> google.com) ---"
+out="$(python3 "$PYHELPER" dns 127.0.0.1 53 www.google.com 4 2>&1)"
+if [[ "$out" == "OK" ]]; then say_pass "Hop 2: ns-dnsfwd menjawab google.com"; else say_fail "Hop 2: ns-dnsfwd TIDAK menjawab ($out) -- periksa journalctl -u ns-dnsfwd dan egress UDP ke 8.8.8.8/1.1.1.1"; fi
+echo ""
+
+# ---------- Hop 3: DNS via UDPGW ----------
+echo "--- Hop 3: DNS lewat UDPGW (frame BadVPN -> google.com) ---"
+for port in 7100 7200 7300; do
+    out="$(python3 "$PYHELPER" udpgw "$port" www.google.com 5 2>&1)"
+    if [[ "$out" == "OK" ]]; then
+        echo "  UDPGW :$port: OK"
+    else
+        echo "  UDPGW :$port: $out"
+    fi
+done
+if python3 "$PYHELPER" udpgw 7100 www.google.com 5 >/dev/null 2>&1; then
+    say_pass "Hop 3: UDPGW 7100 menjawab DNS google.com"
+else
+    say_fail "Hop 3: UDPGW 7100 TIDAK menjawab DNS -- cek journalctl -u udp-mini-1 (cari 'ns-udpgw dead'/'ns-udpgw DNS') dan Hop 5b"
+fi
+echo ""
+
+# ---------- Hop 4: TCP via mux/Dropbear ----------
+echo "--- Hop 4: TCP lewat mux/Dropbear ---"
+out="$(python3 "$PYHELPER" muxssh 2>&1)"
+if [[ "$out" == OK* ]]; then say_pass "Hop 4a: mux -> Dropbear hidup ($out)"; else say_fail "Hop 4a: mux -> Dropbear GAGAL ($out) -- periksa slowdns-mux + Dropbear :109"; fi
+out="$(python3 "$PYHELPER" muxhttp 2>&1)"
+if [[ "$out" == OK* ]]; then say_pass "Hop 4b: mux -> nginx/Xray hidup ($out)"; else say_fail "Hop 4b: mux -> nginx GAGAL ($out) -- periksa nginx :1010"; fi
+# 4c: direct-tcpip lewat SSH (butuh kunci; SKIP bila autentikasi tidak tersedia)
+if command -v ssh >/dev/null 2>&1 && command -v nc >/dev/null 2>&1; then
+    out="$(printf 'GET / HTTP/1.0\r\nHost: www.google.com\r\n\r\n' | timeout 10 ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=5 -o ProxyCommand="nc -q0 127.0.0.1 10053" -p 109 -W www.google.com:80 root@127.0.0.1 2>&1 | head -c 300)"
+    if echo "$out" | grep -q "HTTP/"; then
+        say_pass "Hop 4c: SSH direct-tcpip ke www.google.com:80 jalan (respons HTTP diterima)"
+    elif echo "$out" | grep -qi "permission denied\|no mutual signature\|host key verification failed\|no hostkey"; then
+        say_skip "Hop 4c: tidak ada kunci SSH untuk tes direct-tcpip (bukan kegagalan -- Hop 4a sudah membuktikan mux->Dropbear hidup)"
+    else
+        say_fail "Hop 4c: SSH direct-tcpip ke www.google.com:80 GAGAL -- ${out:-tidak ada output} (cek Dropbear forwarding + egress TCP)"
+    fi
+else
+    say_skip "Hop 4c: ssh/nc tidak tersedia (bukan kegagalan -- Hop 4a sudah membuktikan mux->Dropbear hidup)"
+fi
+echo ""
+
+# ---------- Hop 5: outbound VPS ----------
+echo "--- Hop 5: outbound VPS ---"
+if command -v curl >/dev/null 2>&1; then
+    code="$(curl -s -o /dev/null -w "%{http_code}" --max-time 8 https://www.google.com/ 2>/dev/null || echo 000)"
+    if [[ "$code" == 2* || "$code" == 3* ]]; then
+        say_pass "Hop 5a: curl VPS ke https://www.google.com/ -> HTTP $code"
+    else
+        say_fail "Hop 5a: curl VPS ke Google -> HTTP $code (outbound TCP VPS bermasalah?)"
+    fi
+else
+    say_skip "Hop 5a: curl tidak tersedia"
+fi
+out="$(python3 "$PYHELPER" dns 8.8.8.8 53 www.google.com 4 2>&1)"
+if [[ "$out" == "OK" ]]; then say_pass "Hop 5b: UDP DNS langsung ke 8.8.8.8:53 jalan (target rewrite UDPGW terjangkau)"; else say_fail "Hop 5b: UDP DNS langsung ke 8.8.8.8:53 GAGAL ($out) -- egress UDP VPS ke 8.8.8.8 diblokir? Ini mematikan DNS lewat UDPGW"; fi
+out="$(python3 "$PYHELPER" dns 1.1.1.1 53 www.google.com 4 2>&1)"
+if [[ "$out" == "OK" ]]; then say_pass "Hop 5c: UDP DNS langsung ke 1.1.1.1:53 jalan (upstream cadangan terjangkau)"; else say_fail "Hop 5c: UDP DNS langsung ke 1.1.1.1:53 GAGAL ($out) -- egress UDP VPS ke 1.1.1.1 juga diblokir?"; fi
+echo ""
+
+# ---------- Hop 6: iptables + pendengar :53 ----------
+echo "--- Hop 6: aturan iptables + pendengar port 53 ---"
+if command -v iptables >/dev/null 2>&1; then
+    nat_out="$(iptables -t nat -S OUTPUT 2>/dev/null | grep -- '--dport 53' || true)"
+    if [[ -z "$nat_out" ]]; then
+        say_info "Hop 6a: tidak ada aturan OUTPUT dport 53"
+    else
+        echo "$nat_out" | sed 's/^/  /'
+        # v76: OUTPUT UDP 53 REDIRECT ke ns-dnsfwd DIHAPUS (menangkap
+        # query lokal/probe); yang dipertahankan hanya TCP 53.
+        if echo "$nat_out" | grep -q -- '-p udp.*-j REDIRECT'; then
+            say_fail "Hop 6a: OUTPUT UDP 53 REDIRECT lama masih ada -- jalankan /usr/local/sbin/ns-dns53-apply (v76 menghapusnya)"
+        elif echo "$nat_out" | grep -q -- '-p tcp.*-j REDIRECT'; then
+            say_pass "Hop 6a: OUTPUT UDP 53 bersih, TCP 53 tetap ke ns-dnsfwd (v76)"
+        else
+            say_info "Hop 6a: tidak ada REDIRECT OUTPUT dport 53"
+        fi
+    fi
+    raw_notrack="$(iptables -t raw -S 2>/dev/null | grep -i "notrack" | grep -E -- '--dport 53|--sport 53' || true)"
+    if [[ -z "$raw_notrack" ]]; then
+        say_pass "Hop 6b: tidak ada NOTRACK port 53 (DNAT bisa bekerja)"
+    else
+        echo "$raw_notrack" | sed 's/^/  /'
+        say_fail "Hop 6b: masih ada NOTRACK port 53 -- DNAT tidak pernah terpakai! Jalankan /usr/local/sbin/ns-dns53-apply"
+    fi
+else
+    say_skip "Hop 6a/6b: iptables tidak tersedia"
+fi
+if command -v ss >/dev/null 2>&1; then
+    echo "  Pendengar UDP :53:"
+    ss -unlp 2>/dev/null | grep -E ':53[[:space:]]' | sed 's/^/  /' || echo "  (tidak ada)"
+    # v58.5 merged: tidak ada yang bind PUBIP:53 langsung -- paket ditangkap
+    # DNAT :53 -> 127.0.0.1:5300. Yang harus ada: pendengar UDP :5300 (dnstt).
+    if [[ -f /etc/slowdns/merged ]]; then
+        owners5300="$(ss -unlpH 2>/dev/null | awk '$4 ~ /:5300$/ {print $6}' | sort -u)"
+        if [[ -n "$owners5300" ]]; then
+            say_pass "Hop 6c: UDP :5300 didengar dnstt merged (${owners5300})"
+        else
+            say_fail "Hop 6c: TIDAK ADA yang mendengar UDP :5300 -- dnstt merged tidak jalan? Periksa systemctl status slowdns"
+        fi
+    else
+        # konflik: dua proses berbeda mendengar UDP di PUBIP:53
+        pubip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+        if [[ -n "$pubip" ]]; then
+            # ss -unlpH: $4 = Local Address:Port, $6 = Process. Cari pemilik UDP PUBIP:53.
+            owners="$(ss -unlpH 2>/dev/null | awk -v ip="$pubip" '$4 ~ ("^" ip ":53$") {print $6}' | sort -u)"
+            n_owners="$(echo "$owners" | grep -c . || true)"
+            if [[ "$n_owners" -gt 1 ]]; then
+                echo "$owners" | sed 's/^/  /'
+                say_fail "Hop 6c: KONFLIK bind PUBIP:53 -- $n_owners proses mendengar UDP $pubip:53 (dispatcher vs ns-dnsfwd). Yang terakhir start merebut port; terowongan bisa mati mendadak. Perbaiki: ns-dnsfwd hanya boleh bind 127.0.0.1 (lihat v10)."
+            elif [[ "$n_owners" -eq 0 ]]; then
+                say_fail "Hop 6c: TIDAK ADA yang mendengar UDP $pubip:53 -- dispatcher tidak bind? Terowongan SlowDNS tidak bisa masuk."
+            else
+                say_pass "Hop 6c: PUBIP:53 hanya dimiliki satu proses (${owners})"
+            fi
+        else
+            say_skip "Hop 6c: IP publik tidak terdeteksi"
+        fi
+    fi
+else
+    say_skip "Hop 6c: ss tidak tersedia"
+fi
+echo ""
+
+# ---------- Ringkasan ----------
+echo "=== Ringkasan: PASS=$PASS FAIL=$FAIL SKIP=$SKIP ==="
+if [[ "$FAIL" -eq 0 ]]; then
+    echo "Semua hop yang bisa dites LULUS. Bila browsing HP tetap gagal,"
+    echo "penyebabnya BUKAN di script panel -- lanjut ke tes HP: konek 1FTunnel"
+    echo "lalu buka http://1.1.1.1 vs https://www.google.com, dan tes QUIC-mati"
+    echo "di Chrome. Bila 1.1.1.1 terbuka tapi google.com tidak -> DNS HP;"
+    echo "bila keduanya tidak terbuka -> TCP/transport terowongan (dnstt/KCP/MTU)."
+else
+    echo "Ada hop yang GAGAL -- perbaiki dari hop pertama yang FAIL di atas,"
+    echo "lalu jalankan ulang script ini sampai semua PASS."
+fi
+exit "$([[ "$FAIL" -eq 0 ]] && echo 0 || echo 1)"

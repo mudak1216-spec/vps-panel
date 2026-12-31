@@ -1,0 +1,902 @@
+#!/usr/bin/env bash
+# NS TUNNELING VIP -- installer SlowDNS MERGED (v58.5).
+#
+# Menggantikan DUA jalur lama sekaligus:
+#   - SlowDNS lama (dnstt lama, bind IP-publik:53, kunci /etc/slowdns/server.key)
+#   - SlowDNS 1FTunnel v11 (dnstt-1ftunnel loopback :5300 + dispatcher UDP :53
+#     + prompt tunnel domain manual + turunan nsx.<parent>/slow.<parent>)
+# dengan SATU dnstt sc-fast25 (struktur standalone v9.9 yang TERBUKTI di HP):
+#   - bind -udp :5300 SEMUA interface (BUKAN 127.0.0.1 -- REDIRECT PREROUTING
+#     mengubah tujuan paket ke IP publik VPS, bind loopback terbukti rusak
+#     2026-12-06); port 53 dialihkan via DNAT :53 -> 127.0.0.1:5300 (v76, aturan
+#     ns-slowdns-rules-apply; ns-dns53-apply panel dilewati bila marker
+#     merged ada -- lihat media/ns-dns53-apply).
+#   - SATU kunci dnstt = kunci SlowDNS LAMA (/etc/slowdns/server.key) yang
+#     dipakai ulang, supaya akun yang sudah dibuat (mis. "tes") tetap jalan
+#     TANPA ganti pubkey. Kunci HC relay TETAP terpisah
+#     (/etc/slowdns-hc/server.key), seperti standalone: yang tampil ada DUA
+#     pubkey -- pubkey dnstt (NS 1FTunnel + NS Xray) dan pubkey HC.
+#   - 3 jalur dalam satu proses: SSH (ns-xxxx -> mux 127.0.0.1:10053),
+#     HC (slow-xxxx -> relay 127.0.0.1:15353), Xray (nsx-xxxx -> WS
+#     loopback panel 10001/10002/10003 -- Xray panel dipakai ulang, TIDAK
+#     ada core Xray kedua).
+#   - Upstream SSH = mux 127.0.0.1:10053 (panel; BUKAN 127.0.0.1:22 seperti
+#     standalone -- akun panel lewat Dropbear :109 via mux).
+#   - UDPGW panel (ns-udpgw 7100/7200/7300) dipertahankan, tidak disentuh.
+#
+# Skema domain (4 nama random, TANPA turunan nsx.<parent>/slow.<parent>):
+#   Host VPS    : <random>.zona            (/etc/xray/domain)
+#   NS tunnel   : ns-xxxx.zona             (/etc/slowdns/nsdomain, /etc/xray/dns)
+#   NS HC       : slow-xxxx.zona           (/etc/slowdns/hc-domain)
+#   NS Xray     : nsx-xxxx.zona            (/etc/slowdns/xray-domain)
+#
+# Prioritas nilai domain saat install: argumen > env > file domain yang
+# sudah ada > gagal dengan pesan jelas (TIDAK menebak diam-diam).
+#   Env: NS_MERGED_TUNNEL, NS_MERGED_HC, NS_MERGED_XRAY
+#   (setup.sh yang membaca kontrak NS Installer /root/ns-installer-domains
+#   dan stdin, lalu mengekspor env ini -- lihat MERGE_NOTES.md).
+#
+# Sub-perintah:
+#   install [tunnel [hc [xray]]]  pasang/upgrade SlowDNS merged (default)
+#   render-units                  render ulang unit dari file domain
+#   auto-point [--offer]          pointing DNS 4 domain ke Host (Cloudflare)
+#   status                        ringkasan service + domain + pubkey
+#   help
+#
+# Idempotent: kunci, akun, dan domain yang sudah ada dipertahankan.
+# Kredensial Cloudflare ditanya saat jalan dan TIDAK PERNAH disimpan
+# (keputusan panel v58.5 -- berbeda dari standalone yang menyimpan ke
+# cf.env 600; lihat MERGE_NOTES.md).
+set -Eeuo pipefail
+
+# v58.5-fix: payload (binary + template + SHA256SUMS) tinggal di lib dir
+# /usr/local/lib/ns-tunneling/slowdns-merged, BUKAN di sebelah script saat
+# script sudah terpasang di /usr/local/sbin. Tanpa ini, installer yang
+# dijalankan sebagai ns-slowdns-setup gagal "Binary ... tidak ada di
+# /usr/local/sbin" (ditemukan sim-test fake-root 2026-12-08).
+LIB_DIR="${NS_MERGED_LIB_DIR:-}"
+if [[ -z "$LIB_DIR" ]]; then
+    LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+fi
+if [[ ! -f "$LIB_DIR/SHA256SUMS" ]]; then
+    LIB_DIR="/usr/local/lib/ns-tunneling/slowdns-merged"
+fi
+
+# --- Path (panel) ----------------------------------------------------------
+SLOWDNS_DIR="/etc/slowdns"
+HC_DIR="/etc/slowdns-hc"
+HOST_FILE="/etc/xray/domain"
+NS_FILE="$SLOWDNS_DIR/nsdomain"          # NS tunnel (ns-xxxx) -- peran lama dipertahankan
+NS_FILE2="/etc/xray/dns"                 # NS tunnel (kompat create-account)
+NS_FILE3="/root/nsdomain"                # NS tunnel (kompat)
+HC_FILE="$SLOWDNS_DIR/hc-domain"         # NS HC (slow-xxxx)
+XRAY_FILE="$SLOWDNS_DIR/xray-domain"     # NS Xray (nsx-xxxx)
+MERGED_MARKER="$SLOWDNS_DIR/merged"
+KEY_FILE="$SLOWDNS_DIR/server.key"       # kunci dnstt (kunci LAMA dipakai ulang)
+PUB_FILE="$SLOWDNS_DIR/server.pub"
+HC_KEY_FILE="$HC_DIR/server.key"         # kunci HC relay (terpisah)
+HC_PUB_FILE="$HC_DIR/server.pub"
+BIN_DNSTT="/usr/local/bin/dnstt-slowdns"
+BIN_HC="/usr/local/bin/slowdns-hc"
+UNIT_DNSTT="/etc/systemd/system/slowdns.service"
+UNIT_HC="/etc/systemd/system/slowdns-hc.service"
+UNIT_RULES="/etc/systemd/system/slowdns-rules.service"
+RULES_APPLY="/usr/local/sbin/ns-slowdns-rules-apply"
+MUX_UNIT="/etc/systemd/system/slowdns-mux.service"
+XRAY_CONFIG="/etc/xray/config.json"
+CF_API_BASE="https://api.cloudflare.com/client/v4"
+
+fail() { printf 'SlowDNS merged: %s\n' "$1" >&2; exit "${2:-1}"; }
+say()  { printf '%s\n' "$*"; }
+warn() { printf 'PERINGATAN: %s\n' "$*" >&2; }
+
+[[ "${EUID}" -eq 0 ]] || fail 'Jalankan sebagai root.'
+command -v systemctl >/dev/null 2>&1 || fail 'systemctl tidak ditemukan.'
+command -v ss >/dev/null 2>&1 || fail 'ss (iproute2) tidak ditemukan.'
+command -v curl >/dev/null 2>&1 || fail 'curl tidak ditemukan.'
+
+read_first_line() { [[ -s "$1" ]] && head -n 1 "$1" | tr -d '[:space:]' || echo ""; }
+valid_domain() {
+    [[ "$1" =~ ^[A-Za-z0-9.-]+$ && "$1" == *.* && "$1" != .* && "$1" != *. && "$1" != *..* ]]
+}
+trim_ws() { printf '%s' "$1" | tr -d '[:space:]'; }
+stdin_is_interactive() { [[ -t 0 || -p /dev/stdin || -f /dev/stdin ]]; }
+
+# --- Nama random (port dari standalone v9.9) -------------------------------
+random_suffix() {
+    local len="${1:-4}" set="${2:-alnum}" out=""
+    local alpha="abcdefghijklmnopqrstuvwxyz0123456789"
+    [[ "$set" == "alpha" ]] && alpha="abcdefghijklmnopqrstuvwxyz"
+    if [[ -r /dev/urandom ]]; then
+        out="$(tr -dc "$alpha" < /dev/urandom | head -c "$len" || true)"
+    fi
+    while (( ${#out} < len )); do
+        out+="${alpha:$(( RANDOM % ${#alpha} )):1}"
+    done
+    printf '%s' "$out"
+}
+random_host_label() {
+    printf '%s%s' "$(random_suffix 2 alpha)" "$(random_suffix 2)"
+}
+re_randomize() {
+    local name="$1" kind="${2:-ssh}" first rest base
+    if [[ "$kind" == "host" ]]; then
+        if [[ "$name" == *.* ]]; then
+            printf '%s.%s' "$(random_host_label)" "${name#*.}"
+        else
+            printf '%s' "$(random_host_label)"
+        fi
+        return 0
+    fi
+    first="${name%%.*}"
+    if [[ "$name" == *.* ]]; then rest="${name#*.}"; else rest=""; fi
+    if [[ "$first" =~ ^(.*)-[a-z0-9]{4}$ ]]; then
+        base="${BASH_REMATCH[1]}"
+    else
+        base="$first"
+    fi
+    if [[ -n "$rest" ]]; then
+        printf '%s-%s.%s' "$base" "$(random_suffix)" "$rest"
+    else
+        printf '%s-%s' "$base" "$(random_suffix)"
+    fi
+}
+derive_zone() { # zona = Host tanpa label pertama (bukan 2 label terakhir)
+    local h="$1"
+    [[ "$h" == *.* ]] && printf '%s' "${h#*.}" || printf '%s' "$h"
+}
+
+# --- Domain: baca / tulis ---------------------------------------------------
+dom_tunnel() { read_first_line "$NS_FILE"; }
+dom_hc()     { read_first_line "$HC_FILE"; }
+dom_xray()   { read_first_line "$XRAY_FILE"; }
+dom_nsdns()  { read_first_line "/etc/nsdns/nsdomain"; }
+pub_nsdns()  { read_first_line "/etc/nsdns/server.pub"; }
+dom_host()   { read_first_line "$HOST_FILE"; }
+pub_dnstt()  { read_first_line "$PUB_FILE"; }
+pub_hc()     { read_first_line "$HC_PUB_FILE"; }
+
+write_domain_files() { # $1=host $2=tunnel $3=hc $4=xray
+    local host="$1" tun="$2" hc="$3" xray="$4"
+    mkdir -p "$SLOWDNS_DIR" /etc/xray /root
+    printf '%s\n' "$host" > "$HOST_FILE"
+    printf '%s\n' "$host" > /root/domain
+    printf '%s\n' "$tun" > "$NS_FILE"
+    printf '%s\n' "$tun" > "$NS_FILE2"
+    printf '%s\n' "$tun" > "$NS_FILE3"
+    printf '%s\n' "$hc" > "$HC_FILE"
+    printf '%s\n' "$xray" > "$XRAY_FILE"
+    chmod 0644 "$HOST_FILE" "$NS_FILE" "$NS_FILE2" "$HC_FILE" "$XRAY_FILE" 2>/dev/null || true
+    chmod 0600 "$NS_FILE3" 2>/dev/null || true
+    printf 'v58.5-merged %s\n' "$(date +%Y-%m-%d)" > "$MERGED_MARKER"
+    chmod 0644 "$MERGED_MARKER" 2>/dev/null || true
+}
+
+# --- Kunci ------------------------------------------------------------------
+ensure_dnstt_key() {
+    # Kunci dnstt = kunci SlowDNS LAMA bila sudah ada (akun lama tetap jalan
+    # tanpa ganti pubkey). Hanya generate bila belum ada.
+    id -u dnstt >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin dnstt
+    install -d -o root -g dnstt -m 0750 "$SLOWDNS_DIR"
+    if [[ -s "$KEY_FILE" && -s "$PUB_FILE" ]]; then
+        chown dnstt:dnstt "$KEY_FILE"; chmod 0600 "$KEY_FILE"
+        chmod 0644 "$PUB_FILE"
+        say 'Kunci dnstt lama dipakai ulang (tidak dibuat baru).'
+    else
+        local wd
+        wd="$(mktemp -d /tmp/ns-merged-key.XXXXXX)"
+        trap 'rm -rf -- "$wd"' EXIT
+        (cd "$wd" && "$BIN_DNSTT" -gen-key -privkey-file server.key -pubkey-file server.pub) \
+            || fail 'Gagal membuat kunci dnstt.'
+        install -o dnstt -g dnstt -m 0600 "$wd/server.key" "$KEY_FILE"
+        install -o root -g root -m 0644 "$wd/server.pub" "$PUB_FILE"
+        trap - EXIT; rm -rf -- "$wd"
+        say 'Kunci dnstt baru dibuat.'
+    fi
+}
+ensure_hc_key() {
+    # Kunci HC relay TERPISAH (seperti standalone). Bila sudah ada (v11),
+    # dipakai ulang; bila belum, generate sekali.
+    install -d -o root -g dnstt -m 0750 "$HC_DIR"
+    if [[ -s "$HC_KEY_FILE" && -s "$HC_PUB_FILE" ]]; then
+        chown dnstt:dnstt "$HC_KEY_FILE"; chmod 0600 "$HC_KEY_FILE"
+        chmod 0644 "$HC_PUB_FILE"
+        say 'Kunci HC relay lama dipakai ulang (tidak dibuat baru).'
+    else
+        local wd
+        wd="$(mktemp -d /tmp/ns-merged-hckey.XXXXXX)"
+        trap 'rm -rf -- "$wd"' EXIT
+        (cd "$wd" && "$BIN_HC" -gen-key -privkey-file server.key -pubkey-file server.pub) \
+            || fail 'Gagal membuat kunci HC relay.'
+        install -o dnstt -g dnstt -m 0600 "$wd/server.key" "$HC_KEY_FILE"
+        install -o root -g root -m 0644 "$wd/server.pub" "$HC_PUB_FILE"
+        trap - EXIT; rm -rf -- "$wd"
+        say 'Kunci HC relay baru dibuat.'
+    fi
+}
+
+# --- Unit -------------------------------------------------------------------
+render_units() {
+    local tun hc xray
+    tun="$(dom_tunnel)"; hc="$(dom_hc)"; xray="$(dom_xray)"
+    [[ -n "$tun" && -n "$hc" && -n "$xray" ]] \
+        || fail 'File domain belum lengkap (nsdomain/hc-domain/xray-domain). Jalankan install dulu.'
+    for t in slowdns.service slowdns-hc.service slowdns-rules.service; do
+        [[ -f "$LIB_DIR/$t" ]] || fail "Template unit $t tidak ditemukan di $LIB_DIR."
+    done
+    sed -e "s/__SSH_DOMAIN__/${tun}/g" \
+        -e "s/__HC_DOMAIN__/${hc}/g" \
+        -e "s/__XRAY_DOMAIN__/${xray}/g" \
+        "$LIB_DIR/slowdns.service" > /tmp/slowdns.service.tmp
+    grep -q '__[A-Z_]*__' /tmp/slowdns.service.tmp \
+        && fail 'Template slowdns.service masih berisi placeholder sesudah substitusi.'
+    install -o root -g root -m 0644 /tmp/slowdns.service.tmp "$UNIT_DNSTT"
+    rm -f /tmp/slowdns.service.tmp
+    sed -e "s/__HC_DOMAIN__/${hc}/g" \
+        "$LIB_DIR/slowdns-hc.service" > /tmp/slowdns-hc.service.tmp
+    grep -q '__[A-Z_]*__' /tmp/slowdns-hc.service.tmp \
+        && fail 'Template slowdns-hc.service masih berisi placeholder sesudah substitusi.'
+    install -o root -g root -m 0644 /tmp/slowdns-hc.service.tmp "$UNIT_HC"
+    rm -f /tmp/slowdns-hc.service.tmp
+    install -o root -g root -m 0644 "$LIB_DIR/slowdns-rules.service" "$UNIT_RULES"
+    install -o root -g root -m 0755 "$LIB_DIR/ns-slowdns-rules-apply" "$RULES_APPLY"
+    # v76: probe nyata bila payload media tersedia di pohon panel/stage.
+    for _probe_cand in "$LIB_DIR/../panel-vip/media/ns-slowdns-probe" \
+                       "$(dirname "$LIB_DIR")/panel-vip/media/ns-slowdns-probe" \
+                       /usr/local/lib/ns-tunneling/panel-vip/media/ns-slowdns-probe; do
+        if [[ -f "$_probe_cand" ]]; then
+            install -o root -g root -m 0755 "$_probe_cand" /usr/local/sbin/ns-slowdns-probe
+            break
+        fi
+    done
+    install_demux_now
+    systemctl daemon-reload
+    say 'Unit dirender ulang dari file domain.'
+}
+
+wait_listen() { # $1=port $2=pola (mis. 5300, "*:5300"). CATATAN: ss
+    # mencetak listener UDP wildcard sebagai "*:5300", BUKAN "0.0.0.0:5300"
+    # (terbukti di VPS Linode 2026-12-08: pola "0.0.0.0:5300" tidak pernah
+    # cocok walau service jalan; pakai pola yang cocok dengan format ss asli).
+    local i ss_out
+    for i in 1 2 3 4 5; do
+        ss_out="$(ss -H -uln "sport = :$1" 2>/dev/null || true)"
+        if echo "$ss_out" | grep -q "$2"; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+wait_listen_tcp() { # $1=port $2=pola
+    local i ss_out
+    for i in 1 2 3 4 5; do
+        ss_out="$(ss -H -ltn "sport = :$1" 2>/dev/null || true)"
+        if echo "$ss_out" | grep -q "$2"; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+
+# v81: demux UDP53 dipasang+enable TANPA SYARAT (terpisah dari NSDNS).
+# Akar blackhole p9kp v80: demux hanya dipasang install-nsdns.sh
+# sesudah cek material; material tidak ada di paket fresh, demux
+# tidak pernah terpasang, rules-apply DNAT UDP53 -> :5353 kosong.
+install_demux_now() {
+    local arch cand src_bin="" src_unit=""
+    case "$(uname -m)" in
+        x86_64|amd64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *) fail "Arsitektur $(uname -m) tidak punya binary ns-dns-demux." ;;
+    esac
+    for cand in "$LIB_DIR/../media" "$LIB_DIR/media" \
+                /usr/local/lib/ns-tunneling/media \
+                /usr/local/lib/ns-tunneling/panel-vip/media \
+                "$(dirname "$LIB_DIR")/panel-vip/media"; do
+        if [[ -s "$cand/ns-dns-demux-linux-$arch" && -s "$cand/ns-dns-demux.service" ]]; then
+            src_bin="$cand/ns-dns-demux-linux-$arch"
+            src_unit="$cand/ns-dns-demux.service"
+            break
+        fi
+    done
+    if [[ -n "$src_bin" ]]; then
+        install -o root -g root -m 0755 "$src_bin" /usr/local/sbin/ns-dns-demux
+        install -o root -g root -m 0644 "$src_unit" /etc/systemd/system/ns-dns-demux.service
+    elif [[ ! -x /usr/local/sbin/ns-dns-demux || ! -f /etc/systemd/system/ns-dns-demux.service ]]; then
+        fail 'Payload ns-dns-demux tidak ditemukan (media/ns-dns-demux-linux-* + .service); demux tidak bisa dipasang, DNAT UDP53 dibatalkan supaya tidak blackhole.'
+    fi
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable ns-dns-demux.service >/dev/null 2>&1 || true
+    systemctl restart ns-dns-demux.service >/dev/null 2>&1 \
+        || systemctl start ns-dns-demux.service >/dev/null 2>&1 || true
+    systemctl disable --now ns-dns-apex.service >/dev/null 2>&1 || true
+    wait_listen 5353 '5353' || fail 'ns-dns-demux tidak mendengarkan UDP :5353; periksa journalctl -u ns-dns-demux.service. DNAT UDP53 dibatalkan supaya tidak blackhole.'
+    say 'SLOWDNS_DEMUX_OK=1 (ns-dns-demux aktif + listen UDP :5353, dipasang tanpa syarat)'
+}
+
+print_info() {
+    local host tun hc xray pub hpub
+    host="$(dom_host)"; tun="$(dom_tunnel)"; hc="$(dom_hc)"; xray="$(dom_xray)"
+    pub="$(pub_dnstt)"; hpub="$(pub_hc)"
+    say ''
+    say 'SELESAI -- SlowDNS merged aktif (satu dnstt :5300, 3 jalur).'
+    say "  Host VPS      : $host"
+    say "  NS 1FTunnel   : $tun  -> SSH (mux 127.0.0.1:10053)"
+    say "  NS HC         : $hc  -> relay HC (127.0.0.1:15353)"
+    say "  NS Xray       : $xray  -> Xray WS (127.0.0.1:10001-10003)"
+    [[ -n "$(dom_nsdns)" ]] && say "  NS NSDNS      : $(dom_nsdns)  -> NSDNS HC (127.0.0.1:10053, UDP :15354)"
+    say "  PubKey dnstt  : $pub"
+    [[ -n "$(pub_nsdns)" ]] && say "  PubKey NSDNS  : $(pub_nsdns)"
+    say "  PubKey HC     : $hpub"
+    say "  Dispatcher    : ns-dns-demux :5353 (satu DNAT :53 -> 127.0.0.1:5353, routing per QNAME)"
+    say ''
+    say 'Record DNS yang dibutuhkan (di Cloudflare, A harus DNS-only):'
+    say "  A   $host  -> $(hostname -I 2>/dev/null | awk '{print $1}')"
+    say "  NS  $tun  -> $host"
+    say "  NS  $hc  -> $host"
+    say "  NS  $xray  -> $host"
+    [[ -n "$(dom_nsdns)" ]] && say "  NS  $(dom_nsdns)  -> $host"
+    say '  (Otomatis: ns-slowdns-setup auto-point -- butuh kredensial Cloudflare.)'
+    say ''
+    say 'Isi di aplikasi 1FTunnel (>= 0.7.22), Metode koneksi SlowDNS:'
+    say "  NS         : $tun"
+    say "  Public key : $pub"
+    say '  Resolver   : otomatis'
+    say '  Tipe       : Otomatis'
+    say '  Host/port/username/password: akun SSH seperti biasa (menu [05]).'
+    say ''
+    say 'Isi di HTTP Custom (mode SLOWDNS, Automatic):'
+    say "  NS         : $hc"
+    say "  Public key : $hpub"
+    say ''
+    say 'Akun (buat/trial/hapus/perpanjang) tetap lewat menu [05] SLOWDNS MENU.'
+}
+
+# --- Install ----------------------------------------------------------------
+do_install() {
+    local tun="${1:-}" hc="${2:-}" xray="${3:-}"
+    # Prioritas: argumen > env > file domain yang sudah ada.
+    [[ -z "$tun"  ]] && tun="${NS_MERGED_TUNNEL:-}"
+    [[ -z "$hc"   ]] && hc="${NS_MERGED_HC:-}"
+    [[ -z "$xray" ]] && xray="${NS_MERGED_XRAY:-}"
+    [[ -z "$tun"  ]] && tun="$(dom_tunnel)"
+    [[ -z "$hc"   ]] && hc="$(dom_hc)"
+    [[ -z "$xray" ]] && xray="$(dom_xray)"
+    [[ -n "$tun" && -n "$hc" && -n "$xray" ]] \
+        || fail 'Domain terowongan belum lengkap (tunnel/HC/Xray). Beri argumen, env NS_MERGED_*, atau isi dulu lewat menu [05] opsi 10.'
+    valid_domain "$tun"  || fail "NS tunnel tidak valid: $tun"
+    valid_domain "$hc"   || fail "NS HC tidak valid: $hc"
+    valid_domain "$xray" || fail "NS Xray tidak valid: $xray"
+    local host
+    host="$(dom_host)"
+    [[ -n "$host" ]] || fail 'Host VPS kosong (/etc/xray/domain). Isi dulu lewat menu PASANG DOMAIN.'
+
+    # Prasyarat panel: mux + Xray panel harus sudah ada.
+    [[ -f "$MUX_UNIT" ]] || fail 'Multiplexer SlowDNS belum terpasang (slowdns-mux.service tidak ada). Jalankan setup.sh panel dulu.'
+    [[ -f "$XRAY_CONFIG" ]] || fail 'Config Xray panel tidak ditemukan (/etc/xray/config.json). Jalankan setup.sh panel dulu.'
+    local xray_ok=0
+    if grep -q '10001' "$XRAY_CONFIG" && grep -q '/vless' "$XRAY_CONFIG" \
+        && grep -q '10002' "$XRAY_CONFIG" && grep -q '/vmess' "$XRAY_CONFIG" \
+        && grep -q '10003' "$XRAY_CONFIG" && grep -q '/trojan-ws' "$XRAY_CONFIG"; then
+        xray_ok=1
+    fi
+    [[ "$xray_ok" == "1" ]] || fail 'Inbound Xray WS panel (10001/vless, 10002/vmess, 10003/trojan-ws) tidak ditemukan di /etc/xray/config.json.'
+
+    # Verifikasi hash binary SEBELUM deploy (tangkap output dulu baru grep
+    # -- pola "sha256sum -c | grep -q" + pipefail bisa gagal palsu SIGPIPE).
+    local arch bin_name sums_out
+    arch="$(uname -m)"
+    case "$arch" in
+        x86_64)  bin_name="dnstt-server-linux-amd64" ;;
+        aarch64) bin_name="dnstt-server-linux-arm64" ;;
+        *) fail "Arsitektur $arch tidak didukung (hanya x86_64 / aarch64)." ;;
+    esac
+    [[ -f "$LIB_DIR/$bin_name" ]] || fail "Binary $bin_name tidak ada di $LIB_DIR."
+    [[ -f "$LIB_DIR/SHA256SUMS" ]] || fail "SHA256SUMS tidak ada di $LIB_DIR."
+    [[ -f "$LIB_DIR/slowdns-hc" ]] || fail "Binary slowdns-hc tidak ada di $LIB_DIR."
+    sums_out="$(cd "$LIB_DIR" && sha256sum -c SHA256SUMS 2>&1 || true)"
+    echo "$sums_out" | grep -q "^$bin_name: OK$" \
+        || fail "Verifikasi sha256 $bin_name GAGAL. Jangan pakai binary ini."
+    echo "$sums_out" | grep -q "^slowdns-hc: OK$" \
+        || fail "Verifikasi sha256 slowdns-hc GAGAL. Jangan pakai binary ini."
+    say "sha256 $bin_name + slowdns-hc OK."
+
+    # Deploy binary (nama baru dnstt-slowdns -- jangan tertukar dengan
+    # dnstt lama /etc/slowdns/dnstt-server atau dnstt-1ftunnel).
+    install -o root -g root -m 0755 "$LIB_DIR/$bin_name" "$BIN_DNSTT"
+    install -o root -g root -m 0755 "$LIB_DIR/slowdns-hc" "$BIN_HC"
+    # Smoke test: kedua binary bisa -gen-key.
+    local wd
+    wd="$(mktemp -d /tmp/ns-merged-smoke.XXXXXX)"
+    (cd "$wd" && "$BIN_DNSTT" -gen-key -privkey-file k -pubkey-file p) >/dev/null 2>&1 \
+        || { rm -rf -- "$wd"; fail 'Smoke test dnstt-slowdns -gen-key gagal.'; }
+    (cd "$wd" && "$BIN_HC" -gen-key -privkey-file k2 -pubkey-file p2) >/dev/null 2>&1 \
+        || { rm -rf -- "$wd"; fail 'Smoke test slowdns-hc -gen-key gagal.'; }
+    rm -rf -- "$wd"
+
+    ensure_dnstt_key
+    ensure_hc_key
+    write_domain_files "$host" "$tun" "$hc" "$xray"
+    render_units
+
+    # Matikan jalur lama bila masih jalan (supaya :53/:5300 bebas). File
+    # lama TIDAK dihapus di sini -- itu tugas updater (update-slowdns-merged.sh).
+    for svc in dnstt-1ftunnel slowdns-dispatch; do
+        if systemctl is-active --quiet "$svc" 2>/dev/null; then
+            systemctl stop "$svc" 2>/dev/null || true
+            say "Service lama $svc dihentikan."
+        fi
+        systemctl disable "$svc" 2>/dev/null || true
+    done
+
+    # v81: demux dulu (tanpa syarat), baru aturan iptables
+    # (satu DNAT :53 -> demux 127.0.0.1:5353; rules-apply juga
+    # menolak DNAT bila demux tidak listen).
+    install_demux_now
+    "$RULES_APPLY" apply || fail 'Gagal memasang aturan iptables SlowDNS.'
+    systemctl enable slowdns-rules.service >/dev/null 2>&1 || true
+
+    # Restart berurutan + verifikasi.
+    systemctl enable slowdns-mux.service >/dev/null 2>&1 || true
+    if ! systemctl is-active --quiet slowdns-mux.service; then
+        systemctl start slowdns-mux.service || fail 'slowdns-mux tidak bisa start; periksa journalctl -u slowdns-mux.service.'
+    fi
+    wait_listen_tcp 10053 "127.0.0.1:10053" || fail 'Multiplexer tidak mendengarkan di 127.0.0.1:10053.'
+    systemctl enable slowdns.service >/dev/null 2>&1 || true
+    systemctl restart slowdns.service || fail 'SlowDNS merged gagal start; periksa journalctl -u slowdns.service.'
+    wait_listen 5300 '\(\*\|0\.0\.0\.0\):5300' || fail 'SlowDNS merged tidak mendengarkan di *:5300 (harus semua interface, bukan 127.0.0.1).'
+    systemctl enable slowdns-hc.service >/dev/null 2>&1 || true
+    systemctl restart slowdns-hc.service || fail 'slowdns-hc gagal start; periksa journalctl -u slowdns-hc.service.'
+    wait_listen 15353 "127.0.0.1:15353" || fail 'slowdns-hc tidak mendengarkan di 127.0.0.1:15353.'
+    for svc in slowdns slowdns-hc slowdns-mux; do
+        systemctl is-active --quiet "$svc" || fail "Service $svc tidak aktif setelah restart."
+    done
+    # Xray panel harus tetap jalan (rute -xray-route menunjuk ke sana).
+    systemctl is-active --quiet xray || warn 'Service xray TIDAK aktif -- jalur Xray tidak akan jalan sampai xray diperbaiki.'
+    print_info
+}
+
+do_status() {
+    local host tun hc xray pub hpub
+    host="$(dom_host)"; tun="$(dom_tunnel)"; hc="$(dom_hc)"; xray="$(dom_xray)"
+    pub="$(pub_dnstt)"; hpub="$(pub_hc)"
+    say "Host VPS    : ${host:-'-'}"
+    say "NS 1FTunnel : ${tun:-'-'}"
+    say "NS HC       : ${hc:-'-'}"
+    say "NS Xray     : ${xray:-'-'}"
+    say "NS NSDNS    : $(dom_nsdns)"
+    say "PubKey dnstt: ${pub:-'-'}"
+    say "PubKey NSDNS: $(pub_nsdns)"
+    say "PubKey HC   : ${hpub:-'-'}"
+    say "Merged      : $([[ -f "$MERGED_MARKER" ]] && echo 'ya (v58.5)' || echo 'belum')"
+    for svc in slowdns slowdns-hc slowdns-mux xray nsdns ns-dns-demux; do
+        if systemctl is-active --quiet "$svc" 2>/dev/null; then say "  $svc: aktif"; else say "  $svc: TIDAK aktif"; fi
+    done
+    say 'Listener UDP:'
+    ss -H -uln "sport = :5300" 2>/dev/null | sed 's/^/  /' || true
+    ss -H -uln "sport = :15353" 2>/dev/null | sed 's/^/  /' || true
+    say 'Aturan DNAT :53 -> demux 127.0.0.1:5353 (v81):'
+    { iptables -t nat -S SLOWDNS_MERGED 2>/dev/null | grep -E 'dport 53.*DNAT.*127.0.0.1:5353' || true; } | sed 's/^/  /'
+    ss -H -uln "sport = :5353" 2>/dev/null | sed 's/^/  demux /' || true
+    iptables -t nat -S PREROUTING 2>/dev/null | grep -q 'SLOWDNS_MERGED' || say '  (tidak ada jump PREROUTING -> SLOWDNS_MERGED)'
+    if [[ -x /usr/local/sbin/ns-slowdns-probe ]]; then
+        say 'Probe nyata SlowDNS/NSDNS (backend + resolver publik):'
+        /usr/local/sbin/ns-slowdns-probe || say '  [GAGAL] probe SlowDNS/NSDNS gagal (lihat baris PROBE_OK di atas)'
+    fi
+}
+
+# --- Cloudflare (port dari standalone v9.9; kredensial TIDAK disimpan) ------
+CF_AUTH_MODE="${CF_AUTH_MODE:-}"
+CF_EMAIL="${CF_EMAIL:-${CLOUDFLARE_EMAIL:-}}"
+CF_API_KEY="${CF_API_KEY:-${CLOUDFLARE_API_KEY:-}}"
+CF_API_TOKEN="${CF_API_TOKEN:-${CLOUDFLARE_API_TOKEN:-}}"
+# Mode boleh tidak dikirim NS Installer: simpulkan dari kredensial yang ada
+# (token saja = mode token; email+key = mode key). Tanpa ini cf_have_creds
+# menolak kredensial env yang sebenarnya lengkap.
+if [[ -z "$CF_AUTH_MODE" ]]; then
+    if [[ -n "$CF_API_TOKEN" ]]; then CF_AUTH_MODE="token"
+    elif [[ -n "$CF_EMAIL" && -n "$CF_API_KEY" ]]; then CF_AUTH_MODE="key"; fi
+fi
+CF_ZONE_ID=""
+CF_ZONE_ID_FOUND=""; CF_ZONE_NAME_FOUND=""; CF_ZONE_TRIED=""; CF_LAST_ERROR=""
+
+cf_api() {
+    local method="$1" path="$2" data="${3:-}"
+    local -a hdr=( -H "Content-Type: application/json" )
+    if [[ "$CF_AUTH_MODE" == "key" ]]; then
+        hdr+=( -H "X-Auth-Email: $CF_EMAIL" -H "X-Auth-Key: $CF_API_KEY" )
+    else
+        hdr+=( -H "Authorization: Bearer $CF_API_TOKEN" )
+    fi
+    if [[ -n "$data" ]]; then
+        curl -sS --max-time 30 --retry 1 -X "$method" "${hdr[@]}" --data "$data" "$CF_API_BASE$path"
+    else
+        curl -sS --max-time 30 --retry 1 -X "$method" "${hdr[@]}" "$CF_API_BASE$path"
+    fi
+}
+cf_json_id() {
+    local body="$1" out=""
+    if command -v jq >/dev/null 2>&1; then
+        out="$(jq -r '.result[0].id // empty' <<<"$body" 2>/dev/null || true)"
+    fi
+    if [[ -z "$out" ]]; then
+        out="$(grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$body" | head -n1 | sed -E 's/.*"id"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/' || true)"
+    fi
+    printf '%s' "$out"
+}
+cf_json_success() {
+    local body="$1"
+    if command -v jq >/dev/null 2>&1 && jq -e '.success == true' <<<"$body" >/dev/null 2>&1; then
+        return 0
+    fi
+    grep -qE '"success"[[:space:]]*:[[:space:]]*true' <<<"$body"
+}
+cf_json_errors() {
+    local body="$1" out=""
+    if command -v jq >/dev/null 2>&1; then
+        out="$(jq -r '(.errors // [])[] | .message // empty' <<<"$body" 2>/dev/null || true)"
+    fi
+    if [[ -z "$out" ]]; then
+        out="$(grep -oE '"message"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$body" | sed -E 's/.*"message"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/' || true)"
+    fi
+    printf '%s' "$out"
+}
+cf_json_content() {
+    local body="$1" out=""
+    if command -v jq >/dev/null 2>&1; then
+        out="$(jq -r '.result[0].content // empty' <<<"$body" 2>/dev/null || true)"
+    fi
+    if [[ -z "$out" ]]; then
+        out="$(grep -oE '"content"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$body" | head -n1 | sed -E 's/.*"content"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/' || true)"
+    fi
+    printf '%s' "$out"
+}
+cf_json_zone_names() {
+    local body="$1" out=""
+    if command -v jq >/dev/null 2>&1; then
+        out="$(jq -r '.result[]? | .name // empty' <<<"$body" 2>/dev/null || true)"
+    fi
+    if [[ -z "$out" ]]; then
+        out="$(grep -oE '"name"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$body" | sed -E 's/.*"name"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/' || true)"
+    fi
+    if [[ -n "$out" ]]; then
+        printf '%s\n' "$out" | LC_ALL=C sort -u
+    fi
+    return 0
+}
+cf_zone_lookup() {
+    CF_LAST_ERROR=""; CF_ZONE_ID_FOUND=""; CF_ZONE_NAME_FOUND=""; CF_ZONE_TRIED=""
+    local host zone body zid
+    host="$(dom_host)"
+    [[ -n "$host" ]] || return 1
+    zone="${host#*.}"
+    while [[ -n "$zone" && "$zone" == *.* ]]; do
+        CF_ZONE_TRIED="${CF_ZONE_TRIED:+$CF_ZONE_TRIED, }$zone"
+        body="$(cf_api GET "/zones?name=$zone&status=active" || true)"
+        if [[ -z "$body" ]]; then
+            CF_LAST_ERROR="tidak ada jawaban dari API (kemungkinan timeout jaringan)"
+        else
+            CF_LAST_ERROR="$(cf_json_errors "$body" | head -n1 || true)"
+        fi
+        zid="$(cf_json_id "$body" || true)"
+        if [[ -n "$zid" ]]; then
+            CF_ZONE_ID_FOUND="$zid"
+            CF_ZONE_NAME_FOUND="$zone"
+            CF_ZONE_ID="$zid"
+            CF_ZONE_NAME="$zone"
+            return 0
+        fi
+        zone="${zone#*.}"
+    done
+    return 1
+}
+cf_list_zones() {
+    local body=""
+    body="$(cf_api GET "/zones?status=active&per_page=50" || true)"
+    if [[ -z "$body" ]]; then
+        CF_LAST_ERROR="tidak ada jawaban dari API (kemungkinan timeout jaringan)"
+        return 2
+    fi
+    if ! cf_json_success "$body"; then
+        CF_LAST_ERROR="$(cf_json_errors "$body" | head -n1 || true)"
+        return 1
+    fi
+    cf_json_zone_names "$body"
+    return 0
+}
+cf_upsert_record() {
+    local type="$1" name="$2" content="$3"
+    local attempt=0 id="" data="" body=""
+    # Tanpa zone ID URL jadi /zones//dns_records -> 404 beruntun.
+    [[ -n "${CF_ZONE_ID:-}" ]] || CF_ZONE_ID="${CF_ZONE_ID_FOUND:-}"
+    if [[ -z "${CF_ZONE_ID:-}" ]]; then
+        CF_LAST_ERROR="zone ID Cloudflare kosong (lookup zona belum jalan/gagal)"
+        return 1
+    fi
+    while (( attempt < 3 )); do
+        attempt=$((attempt+1))
+        body="$(cf_api GET "/zones/$CF_ZONE_ID/dns_records?type=$type&name=$name&per_page=100" || true)"
+        # Semua record sejenis+senama diperbarui, bukan hanya yang
+        # pertama: record A duplikat berisi IP lama membuat validasi
+        # sertifikat/resolusi kadang pergi ke IP lama.
+        id="$(grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$body" | sed -E 's/.*"id"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/' || true)"
+        if [[ "$type" == "NS" ]]; then
+            data="{\"type\":\"NS\",\"name\":\"$name\",\"content\":\"$content\",\"ttl\":1}"
+        else
+            data="{\"type\":\"A\",\"name\":\"$name\",\"content\":\"$content\",\"ttl\":1,\"proxied\":false}"
+        fi
+        if [[ -n "$id" ]]; then
+            local _all_ok=1 _one_id
+            while IFS= read -r _one_id; do
+                [[ -n "$_one_id" ]] || continue
+                body="$(cf_api PUT "/zones/$CF_ZONE_ID/dns_records/$_one_id" "$data" || true)"
+                cf_json_success "$body" || _all_ok=0
+            done <<< "$id"
+            [[ "$_all_ok" == "1" ]] && return 0
+        else
+            body="$(cf_api POST "/zones/$CF_ZONE_ID/dns_records" "$data" || true)"
+            if cf_json_success "$body"; then
+                return 0
+            fi
+        fi
+        CF_LAST_ERROR="$(cf_json_errors "$body" | head -n1 || true)"
+        sleep "${CF_RETRY_SLEEP:-2}"
+    done
+    return 1
+}
+cf_record_content() {
+    local type="$1" name="$2" body=""
+    body="$(cf_api GET "/zones/$CF_ZONE_ID/dns_records?type=$type&name=$name" || true)"
+    cf_json_content "$body"
+}
+cf_resolve_domain() {
+    local name="$1" ip="$2" host="$3" kind="$4" attempt=0
+    local a_content ns_content
+    while :; do
+        a_content="$(cf_record_content A "$name" || true)"
+        ns_content="$(cf_record_content NS "$name" || true)"
+        if [[ ( -z "$a_content" || "$a_content" == "$ip" ) && ( -z "$ns_content" || "$ns_content" == "$host" ) ]]; then
+            printf '%s' "$name"
+            return 0
+        fi
+        attempt=$((attempt+1))
+        (( attempt > 10 )) && return 1
+        name="$(re_randomize "$name" "$kind")"
+    done
+}
+cf_resolve_host() {
+    local host="$1" ip="$2" attempt=0
+    local a_content
+    while :; do
+        a_content="$(cf_record_content A "$host" || true)"
+        if [[ -z "$a_content" || "$a_content" == "$ip" ]]; then
+            printf '%s' "$host"
+            return 0
+        fi
+        attempt=$((attempt+1))
+        (( attempt > 10 )) && return 1
+        host="$(re_randomize "$host" host)"
+    done
+}
+cf_prompt_creds() {
+    local mode="" em="" key="" tok=""
+    printf '  Mode autentikasi [1=API Token (disarankan), 2=Email + Global API Key]: '
+    read -r -t 60 mode || true
+    echo ""
+    mode="$(trim_ws "$mode")"
+    case "$mode" in
+        1|"")
+            printf '  API Token Cloudflare: '
+            read -r -s -t 60 tok || true
+            echo ""
+            tok="$(trim_ws "$tok")"
+            [[ -n "$tok" ]] || return 1
+            CF_AUTH_MODE="token"; CF_API_TOKEN="$tok"
+            ;;
+        2)
+            printf '  Email Cloudflare: '
+            read -r -t 60 em || true
+            echo ""
+            printf '  Global API Key: '
+            read -r -s -t 60 key || true
+            echo ""
+            em="$(trim_ws "$em")"; key="$(trim_ws "$key")"
+            [[ -n "$em" && -n "$key" ]] || return 1
+            CF_AUTH_MODE="key"; CF_EMAIL="$em"; CF_API_KEY="$key"
+            ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+cf_have_creds() {
+    if [[ "$CF_AUTH_MODE" == "token" && -n "$CF_API_TOKEN" ]]; then return 0; fi
+    if [[ "$CF_AUTH_MODE" == "key" && -n "$CF_EMAIL" && -n "$CF_API_KEY" ]]; then return 0; fi
+    return 1
+}
+# Pilih zona untuk nama random: daftar zona akun -> 1 zona pakai itu,
+# >1 zona pilih bernomor, gagal jaringan -> ketik manual (default zona
+# turunan Host). Mengembalikan 0 + CF_ZONE_ID/CF_ZONE_NAME terisi.
+pick_zone_for_random() {
+    local zones="" n=0 z choice
+    zones="$(cf_list_zones 2>/dev/null || true)"
+    local rc=$?
+    if [[ "$rc" == "2" ]]; then
+        say 'Daftar zona gagal (jaringan). Ketik zona manual.'
+        z="$(derive_zone "$(dom_host)")"
+        printf '  Zona Cloudflare [%s]: ' "$z"
+        read -r -t 60 choice || true
+        echo ""
+        choice="$(trim_ws "$choice")"
+        [[ -n "$choice" ]] && z="$choice"
+        [[ -n "$z" ]] || return 1
+        CF_ZONE_NAME="$z"
+        if ! cf_zone_lookup_for "$z"; then
+            say "Zona $z tidak ditemukan di akun Cloudflare."
+            return 1
+        fi
+        return 0
+    fi
+    if [[ "$rc" != "0" ]]; then
+        say "Kredensial Cloudflare tidak valid: ${CF_LAST_ERROR:-tidak ada pesan}."
+        return 1
+    fi
+    n="$(printf '%s\n' "$zones" | grep -c . || true)"
+    if [[ "$n" == "0" ]]; then
+        say 'Akun Cloudflare tidak punya zona aktif.'
+        return 1
+    fi
+    if [[ "$n" == "1" ]]; then
+        CF_ZONE_NAME="$(printf '%s\n' "$zones" | head -n1)"
+        say "Zona dipakai: $CF_ZONE_NAME"
+        cf_zone_lookup_for "$CF_ZONE_NAME" || return 1
+        return 0
+    fi
+    say 'Pilih zona:'
+    local i=1
+    while IFS= read -r z; do
+        [[ -n "$z" ]] && { say "  $i) $z"; i=$((i+1)); }
+    done <<< "$zones"
+    printf '  Pilihan [1]: '
+    read -r -t 60 choice || true
+    echo ""
+    choice="$(trim_ws "$choice")"
+    [[ -z "$choice" ]] && choice=1
+    CF_ZONE_NAME="$(printf '%s\n' "$zones" | sed -n "${choice}p")"
+    [[ -n "$CF_ZONE_NAME" ]] || { say 'Pilihan tidak valid.'; return 1; }
+    cf_zone_lookup_for "$CF_ZONE_NAME" || return 1
+    return 0
+}
+cf_zone_lookup_for() { # $1=nama zona -> isi CF_ZONE_ID
+    local zone="$1" body zid
+    body="$(cf_api GET "/zones?name=$zone&status=active" || true)"
+    [[ -n "$body" ]] || { CF_LAST_ERROR="tidak ada jawaban dari API"; return 1; }
+    if ! cf_json_success "$body"; then
+        CF_LAST_ERROR="$(cf_json_errors "$body" | head -n1 || true)"
+        return 1
+    fi
+    zid="$(cf_json_id "$body" || true)"
+    [[ -n "$zid" ]] || return 1
+    CF_ZONE_ID="$zid"
+    return 0
+}
+pub_ip() {
+    local ip
+    ip="$(curl -4 -fsS https://ipv4.icanhazip.com 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ ! "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    fi
+    printf '%s' "$ip"
+}
+do_autopoint() {
+    local offer="${1:-0}"
+    if [[ "$offer" == "1" ]]; then
+        local pick=""
+        say 'Pointing DNS (Cloudflare) untuk domain SlowDNS (+ NSDNS bila terpasang):'
+        say '  1) Manual (atur record sendiri di Cloudflare)'
+        say '  2) Auto-pointing (buat record otomatis)'
+        printf '  Pilihan [1]: '
+        read -r -t 30 pick || true
+        echo ""
+        pick="$(trim_ws "$pick")"
+        if [[ "$pick" != "2" ]]; then
+            say 'Pointing dilewati (Manual). Atur record DNS sendiri:'
+            say "  A   $(dom_host) -> $(pub_ip)"
+            say "  NS  $(dom_tunnel) -> $(dom_host)"
+            say "  NS  $(dom_hc) -> $(dom_host)"
+            say "  NS  $(dom_xray) -> $(dom_host)"
+            [[ -n "$(dom_nsdns)" ]] && say "  NS  $(dom_nsdns) -> $(dom_host)"
+            say '  (Pola NS -> Host VPS, BUKAN self-NS -- self-NS terbukti SERVFAIL.)'
+            return 0
+        fi
+    fi
+    local host tun hc xray ip
+    host="$(dom_host)"; tun="$(dom_tunnel)"; hc="$(dom_hc)"; xray="$(dom_xray)"
+    [[ -n "$host" && -n "$tun" && -n "$hc" && -n "$xray" ]] \
+        || fail 'File domain belum lengkap. Jalankan install dulu.'
+    if ! cf_have_creds; then
+        if ! stdin_is_interactive; then
+            fail 'Kredensial Cloudflare belum ada. Jalankan interaktif atau set env CF_AUTH_MODE + CF_API_TOKEN / CF_EMAIL + CF_API_KEY.'
+        fi
+        say 'Masukkan kredensial Cloudflare MILIKMU (tidak disimpan).'
+        cf_prompt_creds || fail 'Kredensial Cloudflare tidak valid / kosong.'
+    fi
+    ip="$(pub_ip)"
+    [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Tidak bisa menentukan IP publik VPS.'
+    # Validasi kredensial lewat lookup zona (sebelum record apa pun diubah).
+    CF_ZONE_ID=""
+    if ! cf_zone_lookup; then
+        say "Kredensial tidak bisa melihat zona (dicari: ${CF_ZONE_TRIED:-?})."
+        [[ -n "$CF_LAST_ERROR" ]] && say "Pesan API: $CF_LAST_ERROR"
+        fail 'Periksa kredensial dan nama zona Cloudflare.'
+    fi
+    say "Kredensial valid -- zona: $CF_ZONE_NAME_FOUND."
+    # Nama random: bila bentrok dengan record milik orang/IP lain, acak ulang
+    # (maks 10x). Tanpa SLOWDNS_RANDOM_DOMAINS=1, upsert biasa di tempat.
+    if [[ "${SLOWDNS_RANDOM_DOMAINS:-0}" == "1" ]]; then
+        local zone
+        zone="$CF_ZONE_NAME_FOUND"
+        if ! pick_zone_for_random; then
+            fail 'Pemilihan zona gagal. Pointing dibatalkan.'
+        fi
+        zone="$CF_ZONE_NAME"
+        # Pastikan keempat nama berada di bawah zona terpilih; bila tidak,
+        # generate ulang di bawah zona itu.
+        local new_host new_tun new_hc new_xray
+        new_host="$(cf_resolve_host "$host" "$ip" || true)"
+        new_tun="$(cf_resolve_domain "$tun" "$ip" "$host" ssh || true)"
+        new_hc="$(cf_resolve_domain "$hc" "$ip" "$host" hc || true)"
+        new_xray="$(cf_resolve_domain "$xray" "$ip" "$host" xray || true)"
+        if [[ -z "$new_host" || -z "$new_tun" || -z "$new_hc" || -z "$new_xray" ]]; then
+            fail 'Nama random masih bentrok setelah 10x percobaan. Pointing dibatalkan.'
+        fi
+        if [[ "$new_host" != "$host" || "$new_tun" != "$tun" || "$new_hc" != "$hc" || "$new_xray" != "$xray" ]]; then
+            say "Nama bentrok -- dipakai nama baru: $new_host / $new_tun / $new_hc / $new_xray"
+            host="$new_host"; tun="$new_tun"; hc="$new_hc"; xray="$new_xray"
+            write_domain_files "$host" "$tun" "$hc" "$xray"
+            render_units
+            systemctl restart slowdns.service slowdns-hc.service 2>/dev/null || true
+        fi
+    fi
+    # 7 record: A Host + (A + NS) x 3 domain terowongan. Pola NS -> Host VPS.
+    local ok=0 fail_n=0
+    if cf_upsert_record A "$host" "$ip"; then ok=$((ok+1)); say "  A   $host -> $ip"; else fail_n=$((fail_n+1)); say "  GAGAL A $host${CF_LAST_ERROR:+ — $CF_LAST_ERROR}"; fi
+    for d in "$tun" "$hc" "$xray"; do
+        if cf_upsert_record A "$d" "$ip"; then ok=$((ok+1)); say "  A   $d -> $ip"; else fail_n=$((fail_n+1)); say "  GAGAL A $d${CF_LAST_ERROR:+ — $CF_LAST_ERROR}"; fi
+        if cf_upsert_record NS "$d" "$host"; then ok=$((ok+1)); say "  NS  $d -> $host"; else fail_n=$((fail_n+1)); say "  GAGAL NS $d${CF_LAST_ERROR:+ — $CF_LAST_ERROR}"; fi
+    done
+    # NSDNS (SlowDNS sendiri, label nsinject-): record NS saja ke Host,
+    # tanpa record A di nama delegasi (pola install-nsdns.sh). Ikut
+    # di-pointing di sini supaya menu auto-point / NS Installer mencakup
+    # NSDNS end-to-end, bukan hanya 3 jalur merged.
+    local nsdns_dom
+    nsdns_dom="$(dom_nsdns)"
+    if [[ -n "$nsdns_dom" ]]; then
+        if cf_upsert_record NS "$nsdns_dom" "$host"; then ok=$((ok+1)); say "  NS  $nsdns_dom -> $host"; else fail_n=$((fail_n+1)); say "  GAGAL NS $nsdns_dom${CF_LAST_ERROR:+ — $CF_LAST_ERROR}"; fi
+    fi
+    say "Pointing selesai: $ok berhasil, $fail_n gagal."
+    [[ "$fail_n" == "0" ]] || fail 'Sebagian record gagal dibuat. Periksa pesan di atas, lalu ulangi auto-point.'
+    say 'Tunggu propagasi DNS 1-5 menit sebelum tes dari HP.'
+}
+
+# --- Main -------------------------------------------------------------------
+usage() {
+    say 'Pakai: ns-slowdns-setup <install|render-units|auto-point|status|help> [argumen]'
+    say '  install [tunnel [hc [xray]]]  pasang/upgrade SlowDNS merged'
+    say '  render-units                  render ulang unit dari file domain'
+    say '  auto-point [--offer]          pointing DNS via Cloudflare (termasuk NSDNS)'
+    say '  status                        ringkasan service + domain'
+}
+cmd="${1:-install}"
+case "$cmd" in
+    install)      shift; do_install "$@" ;;
+    render-units) render_units ;;
+    auto-point)
+        shift
+        if [[ "${1:-}" == "--offer" ]]; then do_autopoint 1; else do_autopoint 0; fi
+        ;;
+    status)       do_status ;;
+    help|--help|-h) usage ;;
+    *)
+        # Argumen pertama berupa domain = install langsung (kompat v11:
+        # ns-1ftunnel-slowdns-setup <tunnel-domain>).
+        do_install "$@"
+        ;;
+esac

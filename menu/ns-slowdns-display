@@ -1,0 +1,173 @@
+#!/bin/bash
+# ns-slowdns-display -- helper tampilan akun SlowDNS MERGED (v58.5).
+# Dipakai bersama oleh addssh, addslowdns, trialslowdns, cekakun,
+# addvless, addws, addtr: satu format untuk semua pembuatan akun.
+#
+# Format: teks polos ramah salin-tempel (helper acct_* ui-theme),
+# tanpa kotak garis supaya rapi ditempel ke WhatsApp/catatan:
+#   seksi akun (dicetak script pemanggil, gaya acct_kv masing-masing)
+#   [SLOWDNS]  (NS 1FTunnel + NS HC / NS Xray + pubkey)
+#   [PORTS & SPEC]    (port ASLI panel -- terverifikasi, lihat bawah)
+#   [LINK & INFO] / [MASA AKTIF] (dicetak script pemanggil / footer)
+# Nilai panjang (pubkey) utuh di baris sendiri, tidak di-wrap.
+#
+# Dua pubkey yang tampil: pubkey dnstt (dipakai NS 1FTunnel DAN NS Xray --
+# kunci dnstt tunggal) dan pubkey HC relay (kunci terpisah, seperti
+# standalone). JANGAN tampilkan seolah-olah NS Xray punya kunci berbeda.
+#
+# Domain + pubkey dibaca dari file hasil merge (BUKAN hardcode):
+#   Host      : /etc/xray/domain
+#   NS tunnel : /etc/slowdns/nsdomain (fallback v11: /etc/dnstt-1ftunnel/tunnel-domain)
+#   NS HC     : /etc/slowdns/hc-domain (fallback v11: /etc/dnstt-1ftunnel/hc-domain)
+#   NS Xray   : /etc/slowdns/xray-domain (fallback v11: /etc/dnstt-1ftunnel/xray-domain)
+#   Pub dnstt : /etc/slowdns/server.pub (fallback v11: /etc/dnstt-1ftunnel/server.pub)
+#   Pub HC    : /etc/slowdns-hc/server.pub
+# Bila SlowDNS belum terpasang, variabel kosong dan fungsi pencetak tidak
+# mencetak apa-apa (return 0) -- script pemanggil tetap jalan.
+#
+# Port di bawah TERVERIFIKASI dari script panel (bukan salinan contoh):
+#   OpenSSH 22 (sshd); Dropbear 109, 143 (unit dropbear setup.sh: -p 143 -p 109);
+#   WS TLS 443, WS Non-TLS 80 (nginx); SlowDNS 53 UDP; UDPGW 7100/7200/7300
+#   (unit udp-mini-1/2/3). Port WS alternatif (8080/8880/2082) yang diklaim
+#   addssh lama TIDAK dicantumkan -- belum terverifikasi di merge ini.
+[[ -n "${NSD_LOADED:-}" ]] && return 0 2>/dev/null || true
+NSD_LOADED=1
+
+# Tampilan memakai helper ui-theme yang sama dengan layar akun.
+if ! type ui_group >/dev/null 2>&1; then
+    for _nsd_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+        [[ -f "$_nsd_p" ]] && { . "$_nsd_p"; break; }
+    done
+    unset _nsd_p
+fi
+# Fallback polos bila ui-theme tetap tidak ada (instalasi lama).
+if ! type ui_group >/dev/null 2>&1; then
+    : "${GR:=\033[38;5;245m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+    : "${GD:=\033[38;5;114m}"; : "${NC:=\033[0m}"
+    ui_group() { printf '%b▶ %s%b\n' "$GD" "$1" "$NC"; }
+    ui_end() { :; }
+    ui_center() { printf ' %s\n' "$1"; }
+    ui_grad_text() { printf '%s' "$1"; }
+    ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GR" "$1" "$GR" "${3:-$WH}" "$2" "$NC"; }
+fi
+
+# Keluaran akun polos ramah salin-tempel (WhatsApp/catatan): tanpa kotak
+# garis, tanpa padding label, nilai panjang utuh di baris sendiri.
+# Fallback bila ui-theme lama belum punya helper acct_*.
+if ! type acct_kv >/dev/null 2>&1; then
+acct_title() { printf '%s\n------------------------------\n' "$1"; }
+acct_section() { printf '\n[%s]\n' "$1"; }
+acct_end() { printf '%s\n' '------------------------------'; }
+acct_center() { printf '%s\n' "$1"; }
+acct_row() { printf '%s\n' "$1"; }
+acct_kv() {
+    local _label="$1" _value="${2:-}"
+    case "$_label" in
+        *Link*|*PubKey*|*"Pub Key"*|Payload*|UUID|id|Key|Format*)
+            printf '%s:\n%s\n' "$_label" "${_value:--}"; return ;;
+    esac
+    if (( ${#_value} > 44 )); then
+        printf '%s:\n%s\n' "$_label" "$_value"
+    else
+        printf '%s: %s\n' "$_label" "${_value:--}"
+    fi
+}
+fi
+
+nsd_first_line() { [[ -s "$1" ]] && head -n 1 "$1" | tr -d '[:space:]' || echo ""; }
+
+nsd_load() {
+    NSD_HOST="$(nsd_first_line /etc/xray/domain)"
+    NSD_TUNNEL="$(nsd_first_line /etc/slowdns/nsdomain)"
+    [[ -z "$NSD_TUNNEL" ]] && NSD_TUNNEL="$(nsd_first_line /etc/dnstt-1ftunnel/tunnel-domain)"
+    [[ -z "$NSD_TUNNEL" ]] && NSD_TUNNEL="$(nsd_first_line /etc/slowdns/nsdomain-1ftunnel)"
+    NSD_HC="$(nsd_first_line /etc/slowdns/hc-domain)"
+    [[ -z "$NSD_HC" ]] && NSD_HC="$(nsd_first_line /etc/dnstt-1ftunnel/hc-domain)"
+    NSD_XRAY="$(nsd_first_line /etc/slowdns/xray-domain)"
+    [[ -z "$NSD_XRAY" ]] && NSD_XRAY="$(nsd_first_line /etc/dnstt-1ftunnel/xray-domain)"
+    NSD_PUB="$(nsd_first_line /etc/slowdns/server.pub)"
+    [[ -z "$NSD_PUB" ]] && NSD_PUB="$(nsd_first_line /etc/dnstt-1ftunnel/server.pub)"
+    NSD_HC_PUB="$(nsd_first_line /etc/slowdns-hc/server.pub)"
+    NSD_NSDNS="$(nsd_first_line /etc/nsdns/nsdomain)"
+    NSD_NSDNS_PUB="$(nsd_first_line /etc/nsdns/server.pub)"
+    NSD_TUNNEL="${NSD_TUNNEL:-}"; NSD_HC="${NSD_HC:-}"; NSD_XRAY="${NSD_XRAY:-}"
+    NSD_PUB="${NSD_PUB:-}"; NSD_HC_PUB="${NSD_HC_PUB:-}"; NSD_HOST="${NSD_HOST:-}"
+    NSD_NSDNS="${NSD_NSDNS:-}"; NSD_NSDNS_PUB="${NSD_NSDNS_PUB:-}"
+}
+
+nsd_dns_tag() {
+    local u="${1:-}" t
+    t="$(printf '%s' "$u" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')"
+    while [[ "$t" == -* ]]; do t="${t#-}"; done
+    while [[ "$t" == *- ]]; do t="${t%-}"; done
+    if [[ -z "$t" ]]; then
+        t="$(tr -dc 'a-z0-9' </dev/urandom | head -c6 || true)"
+        [[ -z "$t" ]] && t="dns$(date +%s | tail -c4)"
+    fi
+    printf '%s' "$t"
+}
+nsd_url_encode() {
+    local str="$1" out="" c hex i
+    for (( i=0; i<${#str}; i++ )); do
+        c="${str:i:1}"
+        case "$c" in
+            [a-zA-Z0-9.~_-]) out+="$c" ;;
+            *) printf -v hex '%%%02X' "'$c"; out+="$hex" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+nsd_ssh_link() { # $1=user $2=pass -- ssh:// + slowdns (NS tunnel + pubkey dnstt)
+    local user="$1" pass="$2"
+    [[ -n "$NSD_TUNNEL" && -n "$NSD_PUB" && -n "$NSD_HOST" ]] || return 0
+    printf 'ssh://%s:%s@%s:22?slowdns=%s&slowdnskey=%s#%s\n' \
+        "$(nsd_url_encode "$user")" "$(nsd_url_encode "$pass")" "$NSD_HOST" \
+        "$(nsd_url_encode "$NSD_TUNNEL")" "$(nsd_url_encode "$NSD_PUB")" "$(nsd_url_encode "$user")"
+}
+
+# Seksi SlowDNS. $1 = primary: tunnel (default, akun SSH/SlowDNS --
+# hanya NS 1FTunnel + NS HC, NS Xray TIDAK ditampilkan) atau xray
+# (akun Xray -- hanya NS Xray, NS 1FTunnel/HC tidak ditampilkan).
+nsd_show_3path() {
+    local primary="${1:-tunnel}"
+    if [[ "$primary" == "xray" ]]; then
+        [[ -n "$NSD_XRAY" ]] || return 0
+    else
+        [[ -n "$NSD_TUNNEL" || -n "$NSD_HC" || -n "${NSD_NSDNS:-}" ]] || return 0
+    fi
+    acct_section "SLOWDNS"
+    if [[ "$primary" == "xray" ]]; then
+        acct_kv "NS Xray" "$NSD_XRAY" "$CY"; acct_kv "PubKey" "${NSD_PUB:--}"
+        # NS 1FTunnel/HC sengaja tidak ditampilkan di akun Xray.
+    else
+        [[ -n "$NSD_TUNNEL" ]] && { acct_kv "NS 1FTunnel" "$NSD_TUNNEL" "$CY"; acct_kv "PubKey" "${NSD_PUB:--}"; }
+        [[ -n "$NSD_HC" ]] && { acct_kv "NS HTTP Custom" "$NSD_HC" "$CY"; acct_kv "PubKey HC" "${NSD_HC_PUB:--}"; }
+        [[ -n "${NSD_NSDNS:-}" ]] && { acct_kv "NS NS Inject" "$NSD_NSDNS" "$CY"; acct_kv "PubKey NSDNS" "${NSD_NSDNS_PUB:--}"; acct_kv "Tipe NSDNS" "HC"; }
+        # NS Xray sengaja tidak ditampilkan di akun SSH/SlowDNS;
+        # hanya tampil saat membuat akun Xray (primary=xray).
+    fi
+acct_end
+}
+
+nsd_show_ports() {
+    acct_section "PORTS & SPEC"
+    acct_kv "OpenSSH" "22"
+    acct_kv "Dropbear" "109, 143"
+    acct_kv "WS TLS" "443"
+    acct_kv "WS Non-TLS" "80"
+    acct_kv "SlowDNS" "53 (UDP)"
+    acct_kv "UDPGW" "7100, 7200, 7300"
+acct_end
+}
+
+
+# Footer masa aktif. $1=masa aktif ("30 Hari") $2=dibuat $3=berakhir.
+nsd_show_footer() {
+    local aktif="${1:-}" dibuat="${2:-}" berakhir="${3:-}"
+    acct_section "MASA AKTIF"
+    [[ -n "$aktif" ]] && acct_kv "Masa Aktif" "$aktif"
+    [[ -n "$dibuat" ]] && acct_kv "Dibuat Pada" "$dibuat"
+    [[ -n "$berakhir" ]] && acct_kv "Berakhir" "$berakhir"
+    acct_center "NS TUNNELING VIP"
+acct_end
+}

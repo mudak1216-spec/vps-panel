@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# update-v64.sh -- Update panel NS TUNNELING VIP yang SUDAH terinstal ke
+# v64: NSDNS (SlowDNS sendiri) end-to-end dengan auto-pointing + backend multiplexer.
+#
+# v64: perbaikan auto-pointing Cloudflare 404 beruntun + GAGAL A.
+# Penyebab: cf_zone_lookup hanya mengisi CF_ZONE_ID_FOUND, sedangkan
+# cf_upsert_record memakai CF_ZONE_ID yang masih kosong, sehingga URL
+# menjadi /zones//dns_records (404). Sekarang zone ID disalin, upsert
+# menolak zone kosong, dan pesan error API ditampilkan (bukan spam
+# curl 404). Termasuk perbaikan v63 (mux otomatis + NSDNS_POINTED).
+#
+# Dijalankan DI VPS sebagai root dari hasil ekstrak zip update / zip panel:
+#   bash update-v64.sh
+#   SLOWDNS_NSDNS_DOMAIN=nsinject-ab12.zona bash update-v64.sh
+#
+# Kontrak NS Installer (env, semua opsional):
+#   SLOWDNS_NSDNS_DOMAIN  nama NSDNS yang di-pointing APK
+#                         (alias NSDNS_DOMAIN / NS_INSTALLER_NS_NSDNS;
+#                         kosong = nama lama / kontrak / acak otomatis)
+#   CF_API_TOKEN          kredensial Cloudflare untuk pointing server
+#                         (atau CF_EMAIL + CF_API_KEY; alias CLOUDFLARE_*;
+#                         CF_AUTH_MODE=token|key opsional)
+#   SLOWDNS_NSDNS_SKIP=1  lewati pemasangan NSDNS (file lain tetap update)
+#
+# Yang dilakukan (TANPA instal ulang, TANPA hapus akun, TANPA reboot):
+#   1. Cek payload lengkap dulu; payload kurang = berhenti sebelum
+#      mengubah apa pun. Satu update saja yang boleh jalan (flock).
+#   2. Backup file lama ke /root/ns-update-v64-backup-<waktu>-<unik>/
+#      (0700) untuk rollback manual.
+#   3. Pasang script menu terbaru (termasuk display akun NSDNS dan
+#      menu [05] opsi 21), web portal (tampilan NS/pubkey NSDNS),
+#      helper SlowDNS merged (auto-point kini mencakup record NS
+#      NSDNS), cf-lib, dan rules-apply terbaru.
+#   4. Stage payload NSDNS ke /usr/local/lib/ns-tunneling/panel-vip
+#      (0700) lalu jalankan install-nsdns.sh: service nsdns :15354,
+#      routing label nsinject-, auto-pointing Cloudflare bila
+#      kredensial env/terminal tersedia. Akun SSH/SlowDNS lama
+#      langsung bisa dipakai; pubkey NSDNS tidak berubah.
+#   5. Tulis nama NSDNS final ke kontrak /root/ns-installer-domains
+#      (NS_NSDNS=...), matikan App Lock SlowDNS, restart portal,
+#      verifikasi service kunci.
+# Database akun, domain lama, dan kunci SlowDNS merged TIDAK disentuh.
+# Keluaran mesin di akhir: NSDNS_NS= / NSDNS_PUBKEY= / NSDNS_POINTED=
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+PAYLOAD=""
+if [[ -d "$SCRIPT_DIR/menu" ]]; then PAYLOAD="$SCRIPT_DIR"
+elif [[ -d "$SCRIPT_DIR/vip/menu" ]]; then PAYLOAD="$SCRIPT_DIR/vip"
+else
+    echo "[ERROR] Folder menu tidak ditemukan di $SCRIPT_DIR" >&2
+    exit 1
+fi
+ROOT="${NS_UPDATE_ROOT:-}"
+SBIN="$ROOT/usr/local/sbin"
+LIB_MERGED="$ROOT/usr/local/lib/ns-tunneling/slowdns-merged"
+STAGE_DIR="$ROOT/usr/local/lib/ns-tunneling/panel-vip"
+FAILED=""
+ok()   { printf '[OK] %s\n' "$1"; }
+warn() { printf '[PERINGATAN] %s\n' "$1" >&2; }
+fail_add() { FAILED="$FAILED $1"; warn "$1 gagal"; }
+
+if [[ -z "$ROOT" && "$(id -u)" != "0" ]]; then
+    echo "[ERROR] Jalankan sebagai root." >&2; exit 1
+fi
+
+# --- 1) Payload wajib lengkap SEBELUM mengubah apa pun -------------------
+MISSING=""
+for _req in install-nsdns.sh \
+            nsdns/nsdns-server nsdns/server-material.json \
+            nsdns/server-noise.key nsdns/server-pubkey.txt nsdns/nsdns.service \
+            slowdns/multiplexer.py slowdns/slowdns-mux.service \
+            slowdns-merged/cf-lib.sh slowdns-merged/ns-slowdns-rules-apply \
+            slowdns-merged/install-slowdns-merged \
+            menu/ns-slowdns-display menu/m-slowdns menu/pasangdomain \
+            web-portal/app.py web-portal/create-account; do
+    [[ -s "$PAYLOAD/$_req" ]] || MISSING="$MISSING $_req"
+done
+_menu_count=0
+for _f in "$PAYLOAD"/menu/*; do [[ -f "$_f" ]] && _menu_count=$((_menu_count + 1)); done
+[[ "$_menu_count" -gt 0 ]] || MISSING="$MISSING menu/*(kosong)"
+if [[ -n "$MISSING" ]]; then
+    echo "[ERROR] Payload update tidak lengkap, kurang:$MISSING" >&2
+    echo "[ERROR] Ekstrak ulang zip update v64 secara utuh lalu jalankan lagi. Tidak ada yang diubah." >&2
+    exit 1
+fi
+# root.key TIDAK BOLEH ada di payload update (material server yang
+# terpasang hanya server-material.json + server-noise.key, sama
+# seperti zip panel v61).
+if find "$PAYLOAD" -name 'root.key' -print -quit 2>/dev/null | grep -q .; then
+    echo "[ERROR] Payload mengandung root.key; update dibatalkan demi keamanan." >&2
+    exit 1
+fi
+
+# --- 2) flock + backup ----------------------------------------------------
+mkdir -p "$ROOT/run/lock" "$SBIN" || { echo "[ERROR] Gagal membuat folder kerja." >&2; exit 1; }
+exec 9>"$ROOT/run/lock/ns-update-v64.lock" || { echo "[ERROR] Gagal membuat lock update." >&2; exit 1; }
+if ! flock -n 9; then
+    echo "[ERROR] Update v64 lain sedang berjalan; tunggu sampai selesai." >&2
+    exit 1
+fi
+TS="$(date +%Y%m%d-%H%M%S)"
+BACKUP_DIR=""
+for _try in 1 2 3 4 5 6 7 8 9 10; do
+    _cand="$ROOT/root/ns-update-v64-backup-$TS-$$-$RANDOM"
+    if mkdir -p "$ROOT/root" 2>/dev/null && mkdir "$_cand" 2>/dev/null; then
+        BACKUP_DIR="$_cand"; break
+    fi
+done
+[[ -n "$BACKUP_DIR" ]] || { echo "[ERROR] Gagal membuat folder backup unik." >&2; exit 1; }
+chmod 0700 "$BACKUP_DIR" 2>/dev/null || true
+echo "== NS TUNNELING VIP: Update ke v64 (NSDNS auto-pointing) =="
+echo "Payload : $PAYLOAD"
+echo "Backup  : $BACKUP_DIR"
+for f in "$SBIN"/*; do
+    [[ -f "$f" ]] || continue
+    cp -a "$f" "$BACKUP_DIR/" 2>/dev/null || fail_add "backup $(basename "$f")"
+done
+for f in "$ROOT/usr/local/lib/ns-tunneling-portal/app.py" \
+         "$LIB_MERGED/cf-lib.sh" "$LIB_MERGED/ns-slowdns-rules-apply" \
+         "$LIB_MERGED/install-slowdns-merged" \
+         "$ROOT/opt/nsdns/nsdns-server" \
+         "$ROOT/etc/systemd/system/nsdns.service" \
+         "$ROOT/etc/nsdns/nsdomain" "$ROOT/etc/nsdns/server.pub" \
+         "$ROOT/root/ns-installer-domains"; do
+    [[ -f "$f" ]] || continue
+    cp -a "$f" "$BACKUP_DIR/$(basename "$f").lama" 2>/dev/null || fail_add "backup $f"
+done
+ok "Backup file lama selesai"
+
+STAGE="$(mktemp -d)" || { echo "[ERROR] Gagal membuat staging." >&2; exit 1; }
+trap 'rm -rf "$STAGE"' EXIT
+install_staged() { # $1=src $2=dst $3=mode $4=label
+    local src="$1" dst="$2" mode="$3" label="$4" tmp
+    tmp="$STAGE/$(basename "$dst").$$.$RANDOM"
+    mkdir -p "$(dirname "$dst")" 2>/dev/null || { fail_add "$label (mkdir)"; return 1; }
+    if cp -f "$src" "$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$dst"; then
+        ok "$label terpasang"
+        return 0
+    fi
+    rm -f "$tmp"
+    fail_add "$label"
+    return 1
+}
+
+# --- 3) Menu + portal + helper merged -------------------------------------
+count=0
+for src in "$PAYLOAD"/menu/*; do
+    [[ -f "$src" ]] || continue
+    name="$(basename "$src")"
+    tmp="$STAGE/$name"
+    if cp -f "$src" "$tmp" && chmod 0755 "$tmp" && mv -f "$tmp" "$SBIN/$name"; then
+        count=$((count + 1))
+    else
+        fail_add "menu/$name"
+    fi
+done
+ok "Script menu terpasang: $count file"
+install_staged "$PAYLOAD/web-portal/app.py" \
+    "$ROOT/usr/local/lib/ns-tunneling-portal/app.py" 0755 "Web portal app.py" || true
+install_staged "$PAYLOAD/web-portal/create-account" \
+    "$SBIN/ns-tunneling-create-user" 0750 "Helper portal create-account" || true
+mkdir -p "$LIB_MERGED" || fail_add "mkdir $LIB_MERGED"
+install_staged "$PAYLOAD/slowdns-merged/cf-lib.sh" "$LIB_MERGED/cf-lib.sh" 0644 "cf-lib.sh" || true
+install_staged "$PAYLOAD/slowdns-merged/ns-slowdns-rules-apply" "$LIB_MERGED/ns-slowdns-rules-apply" 0755 "ns-slowdns-rules-apply (lib)" || true
+install_staged "$PAYLOAD/slowdns-merged/ns-slowdns-rules-apply" "$SBIN/ns-slowdns-rules-apply" 0755 "ns-slowdns-rules-apply" || true
+install_staged "$PAYLOAD/slowdns-merged/install-slowdns-merged" "$LIB_MERGED/install-slowdns-merged" 0755 "install-slowdns-merged (lib)" || true
+install_staged "$PAYLOAD/slowdns-merged/install-slowdns-merged" "$SBIN/ns-slowdns-setup" 0750 "ns-slowdns-setup" || true
+
+# --- 4) Stage payload NSDNS + pasang --------------------------------------
+mkdir -p "$STAGE_DIR/nsdns" "$STAGE_DIR/slowdns-merged" "$STAGE_DIR/menu" "$STAGE_DIR/slowdns" \
+    || fail_add "mkdir staging NSDNS"
+chmod 0700 "$STAGE_DIR" 2>/dev/null || true
+install_staged "$PAYLOAD/install-nsdns.sh" "$STAGE_DIR/install-nsdns.sh" 0750 "install-nsdns.sh (staging)" || true
+install_staged "$PAYLOAD/install-nsdns.sh" "$SBIN/ns-nsdns-setup" 0750 "ns-nsdns-setup" || true
+for f in nsdns-server server-material.json server-noise.key server-pubkey.txt nsdns.service; do
+    _mode=0600; [[ "$f" == "nsdns-server" ]] && _mode=0755
+    install_staged "$PAYLOAD/nsdns/$f" "$STAGE_DIR/nsdns/$f" "$_mode" "nsdns/$f (staging)" || true
+done
+install_staged "$PAYLOAD/slowdns-merged/cf-lib.sh" "$STAGE_DIR/slowdns-merged/cf-lib.sh" 0644 "cf-lib.sh (staging NSDNS)" || true
+install_staged "$PAYLOAD/slowdns-merged/ns-slowdns-rules-apply" "$STAGE_DIR/slowdns-merged/ns-slowdns-rules-apply" 0755 "rules-apply (staging NSDNS)" || true
+install_staged "$PAYLOAD/menu/ns-slowdns-display" "$STAGE_DIR/menu/ns-slowdns-display" 0755 "ns-slowdns-display (staging NSDNS)" || true
+if [[ -s "$PAYLOAD/slowdns/multiplexer.py" && -s "$PAYLOAD/slowdns/slowdns-mux.service" ]]; then
+    install_staged "$PAYLOAD/slowdns/multiplexer.py" "$STAGE_DIR/slowdns/multiplexer.py" 0644 "multiplexer.py (staging NSDNS)" || true
+    install_staged "$PAYLOAD/slowdns/slowdns-mux.service" "$STAGE_DIR/slowdns/slowdns-mux.service" 0644 "slowdns-mux.service (staging NSDNS)" || true
+fi
+
+NSDNS_SKIPPED=0
+NSDNS_POINTED=""
+if [[ "${SLOWDNS_NSDNS_SKIP:-${NSDNS_SKIP:-0}}" == "1" ]]; then
+    NSDNS_SKIPPED=1
+    warn "NSDNS dilewati (SLOWDNS_NSDNS_SKIP=1). Pasang nanti: menu [05] opsi 21."
+elif [[ -n "$ROOT" ]]; then
+    echo "-- Mode uji (NS_UPDATE_ROOT): pemasangan service NSDNS dilewati --"
+    NSDNS_SKIPPED=1
+else
+    # Nama NSDNS: env NS Installer > kontrak NS_NSDNS > nama lama/acak
+    # (dua terakhir ditangani install-nsdns.sh sendiri).
+    NSDNS_ARG="${SLOWDNS_NSDNS_DOMAIN:-${NSDNS_DOMAIN:-${NS_INSTALLER_NS_NSDNS:-}}}"
+    if [[ -z "$NSDNS_ARG" && -s /root/ns-installer-domains ]]; then
+        NSDNS_ARG="$(grep '^NS_NSDNS=' /root/ns-installer-domains | head -n1 | cut -d= -f2- | tr -d '[:space:]')"
+    fi
+    # slowdns-mux yang belum ada BUKAN kegagalan: install-nsdns.sh
+    # memasang + menjalankan multiplexer dari payload (VPS yang
+    # SlowDNS merged-nya belum dikonfigurasi belum punya service ini).
+    if [[ ! -f /etc/systemd/system/slowdns-mux.service ]]; then
+        echo "slowdns-mux belum ada di VPS ini; akan dipasang dari payload oleh install-nsdns.sh."
+    fi
+    echo "Memasang NSDNS${NSDNS_ARG:+ ($NSDNS_ARG)}..."
+    if [[ -n "$NSDNS_ARG" ]]; then
+        bash "$STAGE_DIR/install-nsdns.sh" "$NSDNS_ARG" | tee /root/install-nsdns.log
+    else
+        bash "$STAGE_DIR/install-nsdns.sh" | tee /root/install-nsdns.log
+    fi
+    _rc="${PIPESTATUS[0]}"
+    NSDNS_POINTED="$(grep '^NSDNS_POINTED=' /root/install-nsdns.log 2>/dev/null | tail -n1 | cut -d= -f2)"
+    if [[ "$_rc" -ne 0 ]]; then
+        fail_add "install-nsdns.sh (exit $_rc, lihat /root/install-nsdns.log)"
+    else
+        ok "NSDNS terpasang (auto-pointed=${NSDNS_POINTED:-?})"
+    fi
+fi
+
+# Kontrak NS Installer: nama NSDNS final selalu tercatat.
+if [[ -z "$ROOT" && -s /etc/nsdns/nsdomain ]]; then
+    _final="$(head -n1 /etc/nsdns/nsdomain | tr -d '[:space:]')"
+    _contract=/root/ns-installer-domains
+    if [[ -f "$_contract" ]]; then
+        if grep -q '^NS_NSDNS=' "$_contract"; then
+            sed -i "s|^NS_NSDNS=.*|NS_NSDNS=$_final|" "$_contract" || fail_add "kontrak NS_NSDNS"
+        else
+            printf 'NS_NSDNS=%s\n' "$_final" >> "$_contract" || fail_add "kontrak NS_NSDNS"
+        fi
+    elif [[ -s /etc/xray/domain ]]; then
+        { printf 'HOST=%s\n' "$(head -n1 /etc/xray/domain | tr -d '[:space:]')"
+          printf 'NS_NSDNS=%s\n' "$_final"; } > "$_contract" || fail_add "kontrak NS_NSDNS"
+    fi
+    [[ -f "$_contract" ]] && chmod 0600 "$_contract"
+fi
+
+# --- 5) App Lock mati + restart + verifikasi -------------------------------
+APPLOCK_OFF=0
+_SLOWDNS_UNIT="$ROOT/etc/systemd/system/slowdns.service"
+if [[ -f "$_SLOWDNS_UNIT" ]] && grep -q '^Environment=SLOWDNS_APP_LOCK=on' "$_SLOWDNS_UNIT"; then
+    if sed -i 's/^Environment=SLOWDNS_APP_LOCK=on/#Environment=SLOWDNS_APP_LOCK=on/' "$_SLOWDNS_UNIT"; then
+        ok "App Lock SlowDNS dimatikan (klien NS Tunnel Pro/Inject Pro boleh konek)"
+        APPLOCK_OFF=1
+    else
+        fail_add "mematikan App Lock SlowDNS"
+    fi
+fi
+if [[ -z "$ROOT" ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || fail_add "systemctl daemon-reload"
+    if systemctl list-unit-files ns-tunneling-portal.service >/dev/null 2>&1; then
+        systemctl restart ns-tunneling-portal >/dev/null 2>&1 \
+            || fail_add "restart ns-tunneling-portal"
+    fi
+    if [[ "$APPLOCK_OFF" == "1" ]]; then
+        systemctl restart slowdns >/dev/null 2>&1 \
+            || fail_add "restart slowdns (sesudah App Lock dimatikan)"
+    fi
+    echo "-- Status service kunci --"
+    KEY_SVCS=""
+    systemctl list-unit-files ns-tunneling-portal.service >/dev/null 2>&1 \
+        && KEY_SVCS="$KEY_SVCS ns-tunneling-portal"
+    if [[ -s /etc/slowdns/nsdomain ]]; then
+        KEY_SVCS="$KEY_SVCS slowdns slowdns-hc"
+    else
+        echo "  slowdns/slowdns-hc     : dilewati (NS merged belum dikonfigurasi)"
+    fi
+    if [[ "$NSDNS_SKIPPED" != "1" ]]; then
+        KEY_SVCS="$KEY_SVCS slowdns-mux nsdns"
+    else
+        echo "  nsdns                  : dilewati"
+    fi
+    for svc in $KEY_SVCS; do
+        _st="$(systemctl is-active "$svc" 2>/dev/null || echo tidak-ada)"
+        printf '  %-22s : %s\n' "$svc" "$_st"
+        [[ "$_st" == "active" ]] || fail_add "service $svc tidak aktif ($_st)"
+    done
+elif [[ -n "$ROOT" ]]; then
+    echo "-- Mode uji (NS_UPDATE_ROOT): restart/verifikasi service dilewati --"
+fi
+
+echo ""
+if [[ -z "$ROOT" && -s /etc/nsdns/nsdomain ]]; then
+    printf 'NSDNS_NS=%s\n' "$(head -n1 /etc/nsdns/nsdomain | tr -d '[:space:]')"
+    [[ -s /etc/nsdns/server.pub ]] && printf 'NSDNS_PUBKEY=%s\n' "$(head -n1 /etc/nsdns/server.pub | tr -d '[:space:]')"
+    printf 'NSDNS_POINTED=%s\n' "${NSDNS_POINTED:-0}"
+    echo "Akun SlowDNS/SSH lama langsung bisa memakai NS NSDNS di atas (tipe HC)."
+    if [[ "${NSDNS_POINTED:-0}" != "1" && "$NSDNS_SKIPPED" != "1" ]]; then
+        echo "Delegasi NS NSDNS belum terkonfirmasi ter-pointing dari server:"
+        echo "  bila NS Installer sudah membuat record NS-nya, tidak ada yang perlu dilakukan;"
+        echo "  bila belum, jalankan menu [05] opsi 15 (auto-pointing) atau buat record NS manual."
+    fi
+fi
+if [[ -n "$FAILED" ]]; then
+    echo "[SELESAI DENGAN PERINGATAN] Gagal:$FAILED"
+    echo "File lama ada di $BACKUP_DIR untuk rollback manual."
+    exit 1
+fi
+echo "[SUKSES] Update v64 selesai. Akun & konfigurasi lama tidak disentuh."
+echo "Backup lama: $BACKUP_DIR"

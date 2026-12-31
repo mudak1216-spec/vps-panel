@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""ns-slowdns-probe (panel v81) - probe DNS NYATA SlowDNS + NSDNS.
+
+v79 (19 Des 2026, ns-xmc7 + nsinject-9hyz): delegasi benar dan poll
+di bawah delegasi NOERROR, tetapi APEX delegasi NXDOMAIN (dnstt) /
+dibuang (NSDNS) sehingga resolver operator memvonis delegasi mati.
+Juga routing nsinject- peka huruf: query 0x20 huruf-campur nyasar
+ke dnstt -> NXDOMAIN. Probe v79 karena itu WAJIB, per mode:
+  (a) backend poll frame VALID langsung: SlowDNS TXT poll dnstt
+      127.0.0.1:5300 dan NSDNS type61 poll 127.0.0.1:15354,
+      keduanya wajib NOERROR;
+  (b) backend apex lewat demux 127.0.0.1:5353 qtype NS dengan
+      QNAME huruf-campur, wajib NOERROR;
+  (b2) v80 tuple sama ke demux dari SATU socket: apex -> poll
+      SlowDNS -> poll NSDNS -> apex, semua wajib NOERROR (bukti
+      routing per paket, bukan pinning backend pertama);
+  (c) publik lewat resolver 8.8.8.8 + 1.1.1.1: apex qtype NS wajib
+      NOERROR di minimal satu resolver (NXDOMAIN apex TIDAK lagi
+      diterima sebagai path-ok), dan poll frame valid (domain
+      huruf-campur untuk membuktikan routing case-insensitive)
+      wajib NOERROR di minimal satu resolver. SERVFAIL/timeout
+      satu resolver tidak menggagalkan bila resolver lain NOERROR;
+      detail semua percobaan dicatat, tidak ada fallback TXT yang
+      menimpa hasil type61.
+Poll frame valid = clientID 8 byte + opcode 0xe8 + 8 byte pad,
+base32 lowercase (format dnstt/NSDNS), clientID acak anti-cache.
+
+Keluaran mesin (selalu di akhir, urutan tetap):
+  SLOWDNS_PROBE_OK=1|0
+  NSDNS_PROBE_OK=1|0
+  SLOWDNS_RULES_OK=1|0
+  SLOWDNS_DEMUX_OK=1|0 (v81: demux listen :5353 + tuple apex/poll
+  NOERROR; apex+poll publik wajib NOERROR seperti v79/v80)
+ditambah baris detail SLOWDNS_PROBE=/NSDNS_PROBE= dan counter paket
+`iptables -t nat -L SLOWDNS_MERGED -v -n` sebelum baris akhir.
+Mode yang tidak terkonfigurasi (file nsdomain kosong/tidak ada)
+dilaporkan skipped dan dihitung OK (tidak menggagalkan instalasi
+tanpa SlowDNS). Exit 0 hanya bila semua yang terkonfigurasi OK.
+
+Domain dibaca dari /etc/slowdns/nsdomain + /etc/nsdns/nsdomain.
+Override untuk pengujian (env): NS_PROBE_SLOWDNS_DOMAIN,
+NS_PROBE_NSDNS_DOMAIN, NS_PROBE_SLOWDNS_FILE, NS_PROBE_NSDNS_FILE,
+NS_PROBE_BACKEND_HOST, NS_PROBE_SLOWDNS_PORT, NS_PROBE_NSDNS_PORT,
+NS_PROBE_RESOLVERS (koma), NS_PROBE_TIMEOUT (detik),
+NS_PROBE_SKIP_PUBLIC=1, NS_PROBE_SKIP_RULES=1, NS_PROBE_APEX_PORT,
+NS_IPTABLES.
+Hanya stdlib python3; tidak ada kredensial yang dibaca/dikirim.
+"""
+import base64
+import os
+import secrets
+import socket
+import struct
+import subprocess
+import sys
+
+RCODE_NAMES = {0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN",
+               4: "NOTIMP", 5: "REFUSED"}
+QTYPE_TXT = 16
+QTYPE_61 = 61  # OPENPGPKEY, tipe record dnstt/NSDNS HC
+QTYPE_NS = 2
+
+
+def env(name, default=""):
+    return os.environ.get(name, default).strip()
+
+
+def read_domain(env_name, file_env, default_file):
+    direct = env(env_name)
+    if direct:
+        return direct.rstrip(".").lower()
+    path = env(file_env, default_file)
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                name = line.strip().rstrip(".").lower()
+                if name:
+                    return name
+    except OSError:
+        pass
+    return ""
+
+
+def build_query(qid, qname, qtype):
+    labels = b""
+    for part in qname.rstrip(".").split("."):
+        raw = part.encode("ascii", "ignore")[:63]
+        if raw:
+            labels += bytes([len(raw)]) + raw
+    labels += b"\x00"
+    # RD=1: resolver publik wajib rekursi; backend authoritative
+    # mengabaikan bit ini.
+    return struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0) + labels \
+        + struct.pack(">HH", qtype, 1)
+
+
+def nsdns_poll_qname(domain):
+    """QNAME poll frame NSDNS valid: [clientID 8][0xe8][pad 8],
+    base32 lowercase label di depan domain (format wire.Frame).
+    clientID+pad acak tiap panggilan: anti-cache resolver publik."""
+    frame = secrets.token_bytes(8) + bytes([0xE8]) + secrets.token_bytes(8)
+    encoded = base64.b32encode(frame).decode("ascii").rstrip("=").lower()
+    labels = [encoded[i:i + 63] for i in range(0, len(encoded), 63)]
+    return ".".join(labels + [domain])
+
+
+def mixed_case(name):
+    """Huruf-campur deterministik (simulasi 0x20 resolver)."""
+    return "".join(c.upper() if i % 2 else c for i, c in enumerate(name))
+
+
+def dns_query_sock(sock, qname, qtype, timeout):
+    qid = secrets.randbelow(65536)
+    packet = build_query(qid, qname, qtype)
+    try:
+        sock.settimeout(timeout)
+        sock.send(packet)
+        while True:
+            data = sock.recv(65535)
+            if len(data) < 12:
+                continue
+            rid, flags = struct.unpack(">HH", data[:4])
+            if rid != qid or not (flags & 0x8000):
+                continue
+            return flags & 0x000F, RCODE_NAMES.get(flags & 0x000F,
+                                                   "RCODE%d" % (flags & 0x000F))
+    except socket.timeout:
+        return None, "timeout"
+    except OSError as exc:
+        return None, "error:%s" % exc.__class__.__name__
+
+
+def dns_query(host, port, qname, qtype, timeout):
+    """Kirim satu query UDP. Kembalikan (rcode|None, keterangan)."""
+    qid = secrets.randbelow(65536)
+    packet = build_query(qid, qname, qtype)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        sock.send(packet)
+        while True:
+            data = sock.recv(65535)
+            if len(data) < 12:
+                continue
+            rid, flags = struct.unpack(">HH", data[:4])
+            if rid != qid or not (flags & 0x8000):
+                continue  # bukan balasan query ini; tunggu berikutnya
+            return flags & 0x000F, RCODE_NAMES.get(flags & 0x000F,
+                                                   "RCODE%d" % (flags & 0x000F))
+    except socket.timeout:
+        return None, "timeout"
+    except OSError as exc:
+        return None, "error:%s" % exc.__class__.__name__
+    finally:
+        sock.close()
+
+
+def public_check(label, kind, resolvers, timeout, make_query):
+    """Cek publik satu jenis (APEX/POLL): wajib NOERROR >=1 resolver.
+
+    make_query() -> (qname, qtype) baru tiap percobaan (poll clientID
+    acak anti-cache). NXDOMAIN/SERVFAIL/timeout dicatat apa adanya
+    dan TIDAK dihitung path-ok (v79). Kembalikan True bila lulus.
+    """
+    ok_any = False
+    for resolver in resolvers:
+        details = []
+        state = "fail"
+        for _attempt in range(2):
+            qname, qtype = make_query()
+            rcode, note = dns_query(resolver, 53, qname, qtype, timeout)
+            details.append("type%d %s" % (qtype, note))
+            if rcode == 0:
+                state = "path-ok"
+                break
+        print("%s_PROBE_PUBLIC_%s=%s %s %s" % (
+            label, kind, resolver, state, ", ".join(details)))
+        if state == "path-ok":
+            ok_any = True
+            break
+    return ok_any
+
+
+def public_tuple_check(label, domain, poll_qtype, resolvers, timeout):
+    """v80 publik: SATU socket ke satu resolver: apex lalu poll.
+    Wajib NOERROR keduanya di minimal satu resolver yang sama."""
+    for resolver in resolvers:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect((resolver, 53))
+            r1, n1 = dns_query_sock(sock, domain, QTYPE_NS, timeout)
+            r2, n2 = dns_query_sock(
+                sock, nsdns_poll_qname(mixed_case(domain)), poll_qtype, timeout)
+        except OSError as exc:
+            r1 = r2 = None
+            n1 = n2 = "error:%s" % exc.__class__.__name__
+        finally:
+            sock.close()
+        ok = r1 == 0 and r2 == 0
+        print("%s_PROBE_PUBLIC_TUPLE=%s %s apex=%s poll=%s" % (
+            label, resolver, "path-ok" if ok else "fail", n1, n2))
+        if ok:
+            return True
+    return False
+
+
+def probe_mode(label, domain, backend_host, backend_port, poll_qtype,
+               apex_port, resolvers, timeout, skip_public):
+    """Probe satu mode v79. Kembalikan (ok, status_string)."""
+    if not domain:
+        print("%s_PROBE=skipped (domain tidak terkonfigurasi)" % label)
+        return True, "skipped"
+    print("%s_PROBE_DOMAIN=%s" % (label, domain))
+
+    # (a) backend poll frame valid: wajib NOERROR (kedua mode).
+    rcode, note = dns_query(backend_host, backend_port,
+                            nsdns_poll_qname(domain), poll_qtype, timeout)
+    backend_ok = rcode == 0
+    print("%s_PROBE_BACKEND=%s:%d %s" % (
+        label, backend_host, backend_port,
+        ("ok rcode=" + note) if backend_ok else ("FAIL " + note)))
+
+    # (b) backend apex responder, QNAME huruf-campur: wajib NOERROR.
+    rcode, note = dns_query(backend_host, apex_port,
+                            mixed_case(domain), QTYPE_NS, timeout)
+    apex_backend_ok = rcode == 0
+    print("%s_PROBE_APEX_BACKEND=%s:%d %s" % (
+        label, backend_host, apex_port,
+        ("ok rcode=" + note) if apex_backend_ok else ("FAIL " + note)))
+
+    # (c) publik: apex NOERROR + poll NOERROR (domain huruf-campur).
+    if skip_public:
+        print("%s_PROBE_PUBLIC=skipped (NS_PROBE_SKIP_PUBLIC=1)" % label)
+        apex_ok = poll_ok = True
+        public_state = "skipped"
+    else:
+        apex_ok = public_check(
+            label, "APEX", resolvers, timeout,
+            lambda: (domain, QTYPE_NS))
+        poll_ok = public_check(
+            label, "POLL", resolvers, timeout,
+            lambda: (nsdns_poll_qname(mixed_case(domain)), poll_qtype))
+        tuple_ok = public_tuple_check(label, domain, poll_qtype,
+                                      resolvers, timeout)
+        public_state = "path-ok" if (apex_ok and poll_ok and tuple_ok) else "fail"
+
+    if skip_public:
+        tuple_ok = True
+    ok = backend_ok and apex_backend_ok and apex_ok and poll_ok and tuple_ok
+    if not backend_ok:
+        status = "fail-backend"
+    elif not apex_backend_ok:
+        status = "fail-apex-backend"
+    elif public_state == "skipped":
+        status = "backend-ok-public-skipped"
+    elif not apex_ok:
+        status = "fail-apex"
+    elif not poll_ok:
+        status = "fail-public-poll"
+    elif not tuple_ok:
+        status = "fail-public-tuple"
+    else:
+        status = "path-ok"
+    print("%s_PROBE=%s" % (label, status))
+    return ok, status
+
+
+def demux_tuple_check(backend_host, demux_port, slow_domain, nsdns_domain,
+                      timeout):
+    """v80: satu socket (satu tuple) ke demux: apex -> poll standar
+    -> poll NSDNS -> apex. Semua terkonfigurasi wajib NOERROR."""
+    if not slow_domain and not nsdns_domain:
+        print("SLOWDNS_DEMUX=skipped (tidak ada domain)")
+        return True
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    steps = []
+    ok = True
+    try:
+        sock.connect((backend_host, demux_port))
+        plan = []
+        if slow_domain:
+            plan += [("apex-slow", mixed_case(slow_domain), QTYPE_NS),
+                     ("poll-slow", nsdns_poll_qname(slow_domain), QTYPE_TXT)]
+        if nsdns_domain:
+            plan += [("poll-nsdns", nsdns_poll_qname(nsdns_domain), QTYPE_61),
+                     ("apex-nsdns", mixed_case(nsdns_domain), QTYPE_NS)]
+        if slow_domain:
+            plan += [("poll-slow-2", nsdns_poll_qname(slow_domain), QTYPE_TXT)]
+        for name, qname, qtype in plan:
+            rcode, note = dns_query_sock(sock, qname, qtype, timeout)
+            steps.append("%s=%s" % (name, note))
+            if rcode != 0:
+                ok = False
+    except OSError as exc:
+        ok = False
+        steps.append("error:%s" % exc.__class__.__name__)
+    finally:
+        sock.close()
+    print("SLOWDNS_DEMUX_TUPLE=%s %s" % ("ok" if ok else "FAIL", " ".join(steps)))
+    return ok
+
+
+def run_iptables(args):
+    binary = env("NS_IPTABLES", "iptables")
+    try:
+        proc = subprocess.run([binary] + args, capture_output=True,
+                              text=True, timeout=15)
+        return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, ""
+
+
+def check_rules(slowdns_domain, nsdns_domain):
+    """SLOWDNS_RULES_OK dari isi chain + jump + counter paket."""
+    if env("NS_PROBE_SKIP_RULES") == "1":
+        print("SLOWDNS_RULES=skipped (NS_PROBE_SKIP_RULES=1, hanya pengujian)")
+        return True
+    rc_jump, prerouting = run_iptables(["-t", "nat", "-S", "PREROUTING"])
+    rc_chain, chain = run_iptables(["-t", "nat", "-S", "SLOWDNS_MERGED"])
+    ok = rc_jump == 0 and rc_chain == 0
+    if ok and (slowdns_domain or nsdns_domain):
+        ok = "SLOWDNS_MERGED" in prerouting
+    if ok and (slowdns_domain or nsdns_domain):
+        # v80: tepat satu tujuan DNAT demux :5353; DNAT langsung ke
+        # backend lama (5354/15354/5300) = pinning, wajib tidak ada.
+        ok = "DNAT" in chain and "127.0.0.1:5353" in chain
+        for old in ("127.0.0.1:5354", "127.0.0.1:15354", "127.0.0.1:5300"):
+            if old in chain:
+                ok = False
+    # Counter paket: bukti query benar-benar melewati chain (naik
+    # sesudah probe publik bila jalur masuk hidup).
+    rc_cnt, counters = run_iptables(
+        ["-t", "nat", "-L", "SLOWDNS_MERGED", "-v", "-n"])
+    print("SLOWDNS_RULES_COUNTERS_BEGIN")
+    if rc_cnt == 0 and counters.strip():
+        for line in counters.rstrip().splitlines():
+            print("  " + line)
+    else:
+        print("  (chain SLOWDNS_MERGED tidak terbaca)")
+        if slowdns_domain or nsdns_domain:
+            ok = False
+    print("SLOWDNS_RULES_COUNTERS_END")
+    return ok
+
+
+def main():
+    timeout = 4.0
+    try:
+        timeout = max(0.5, float(env("NS_PROBE_TIMEOUT", "4")))
+    except ValueError:
+        pass
+    backend_host = env("NS_PROBE_BACKEND_HOST", "127.0.0.1")
+    slow_port = int(env("NS_PROBE_SLOWDNS_PORT", "5300") or "5300")
+    nsdns_port = int(env("NS_PROBE_NSDNS_PORT", "15354") or "15354")
+    apex_port = int(env("NS_PROBE_DEMUX_PORT", env("NS_PROBE_APEX_PORT", "5353")) or "5353")
+    resolvers = [r.strip() for r in
+                 env("NS_PROBE_RESOLVERS", "8.8.8.8,1.1.1.1").split(",")
+                 if r.strip()]
+    skip_public = env("NS_PROBE_SKIP_PUBLIC") == "1"
+
+    slow_domain = read_domain("NS_PROBE_SLOWDNS_DOMAIN",
+                              "NS_PROBE_SLOWDNS_FILE", "/etc/slowdns/nsdomain")
+    nsdns_domain = read_domain("NS_PROBE_NSDNS_DOMAIN",
+                               "NS_PROBE_NSDNS_FILE", "/etc/nsdns/nsdomain")
+
+    # v79: kedua mode diprobe poll frame valid (standar TXT,
+    # NSDNS type61) + apex NS, backend dan publik, wajib NOERROR.
+    slow_ok, _ = probe_mode("SLOWDNS", slow_domain, backend_host, slow_port,
+                            QTYPE_TXT, apex_port, resolvers, timeout,
+                            skip_public)
+    nsdns_ok, _ = probe_mode("NSDNS", nsdns_domain, backend_host, nsdns_port,
+                             QTYPE_61, apex_port, resolvers, timeout,
+                             skip_public)
+    demux_ok = demux_tuple_check(backend_host, apex_port, slow_domain,
+                                 nsdns_domain, timeout)
+    # v81: demux listen eksplisit (socket UDP :5353 di /proc/net/udp),
+    # bukan hanya tuple query yang kebetulan dijawab backend lain.
+    if slow_domain or nsdns_domain:
+        listen_ok = False
+        want = "%04X" % apex_port
+        for proc_path in ("/proc/net/udp", "/proc/net/udp6"):
+            try:
+                with open(proc_path, "r", encoding="ascii",
+                          errors="ignore") as fh:
+                    lines = fh.read().splitlines()[1:]
+            except OSError:
+                continue
+            for line in lines:
+                fields = line.split()
+                if len(fields) > 3 \
+                        and fields[1].rsplit(":", 1)[-1] == want \
+                        and fields[3] == "07":
+                    listen_ok = True
+        print("SLOWDNS_DEMUX_LISTEN=%d (UDP :%d)" % (1 if listen_ok else 0,
+                                                     apex_port))
+        demux_ok = demux_ok and listen_ok
+    rules_ok = check_rules(slow_domain, nsdns_domain)
+
+    print("SLOWDNS_PROBE_OK=%d" % (1 if slow_ok else 0))
+    print("NSDNS_PROBE_OK=%d" % (1 if nsdns_ok else 0))
+    print("SLOWDNS_RULES_OK=%d" % (1 if rules_ok else 0))
+    print("SLOWDNS_DEMUX_OK=%d" % (1 if demux_ok else 0))
+    return 0 if (slow_ok and nsdns_ok and rules_ok and demux_ok) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

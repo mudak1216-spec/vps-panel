@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# NS TUNNELING VIP — Restore backup terenkripsi (menu/backup).
+# Memulihkan SEMUA isi arsip yang ada di whitelist yang sama dengan
+# daftar backup: passwd/group/shadow/gshadow/crontab, kyt, xray, html,
+# etc-ssh/vless/vmess/trojan/shadowsocks/hysteria/kyt/limit/slowdns/
+# slowdns-hc/ns-tunneling, dan kontrak ns-installer-domains.
+# Pengaman: entry symlink ditolak, kondisi saat ini dibackup dulu,
+# konfirmasi eksplisit, flock, lalu restart + verifikasi service.
+# NS_RESTORE_ROOT hanya untuk uji sandbox (prefix semua path tujuan).
+set -Eeuo pipefail
+umask 077
+
+R='\033[1;31m'
+G='\033[1;32m'
+Y='\033[1;33m'
+NC='\033[0m'
+fail() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1" >&2; exit "${2:-1}"; }
+
+ROOT="${NS_RESTORE_ROOT:-}"
+command -v unzip >/dev/null 2>&1 || fail 'unzip tidak tersedia.'
+mkdir -p "$ROOT/root" "$ROOT/run/lock"
+WORKDIR="$(mktemp -d "$ROOT/root/ns-tunneling-restore.XXXXXX")"
+cleanup() { rm -rf -- "$WORKDIR"; }
+trap cleanup EXIT
+DOWNLOAD="$WORKDIR/backup.download"
+
+printf 'Silakan masukkan tautan backup terenkripsi.\n'
+read -rp 'Tautan file: ' URL || fail 'Input tertutup.'
+[[ -n "$URL" ]] || fail 'Tautan tidak boleh kosong.'
+DOWNLOAD_URL="$URL"
+if [[ "$URL" == *drive.google.com* ]]; then
+    if [[ "$URL" =~ [\?\&]id=([^\&]+) ]]; then
+        DOWNLOAD_URL="https://drive.google.com/uc?export=download&id=${BASH_REMATCH[1]}"
+    elif [[ "$URL" =~ /file/d/([^/]+) ]]; then
+        DOWNLOAD_URL="https://drive.google.com/uc?export=download&id=${BASH_REMATCH[1]}"
+    fi
+fi
+if [[ "$DOWNLOAD_URL" == file://* ]]; then
+    cp -f "${DOWNLOAD_URL#file://}" "$DOWNLOAD" || fail 'Berkas backup lokal tidak bisa dibaca.'
+elif command -v wget >/dev/null 2>&1; then
+    case "$DOWNLOAD_URL" in https://*) ;; *) fail "URL restore harus HTTPS.";; esac; wget -q -O "$DOWNLOAD" -- "$DOWNLOAD_URL" || curl -fLsS -- "$DOWNLOAD_URL" -o "$DOWNLOAD"
+else
+    curl -fLsS -- "$DOWNLOAD_URL" -o "$DOWNLOAD"
+fi
+[[ -s "$DOWNLOAD" ]] || fail 'Berkas backup tidak berhasil diunduh.'
+
+MAGIC="$(head -n1 "$DOWNLOAD" 2>/dev/null || true)"
+ZIP_FILE="$WORKDIR/backup.zip"
+if [[ "$MAGIC" == 'NS-TUNNELING-BACKUP-V1' ]]; then
+    EXPECTED_HMAC="$(sed -n '2p' "$DOWNLOAD")"
+    [[ "$EXPECTED_HMAC" =~ ^[[:xdigit:]]{64}$ ]] || fail 'Header atau tanda tangan backup tidak valid.'
+    CIPHER_FILE="$WORKDIR/backup.cipher"
+    tail -n +3 "$DOWNLOAD" >"$CIPHER_FILE"
+    [[ -s "$CIPHER_FILE" ]] || fail 'Isi terenkripsi backup kosong.'
+
+    KEY_FILE="$ROOT/root/.ns-tunneling-backup-key"
+    if [[ ! -s "$KEY_FILE" ]]; then
+        printf 'Kunci pemulihan tidak ditemukan di VPS ini.\n'
+        read -rsp 'Masukkan kunci pemulihan backup: ' BACKUP_KEY || fail 'Input tertutup.'
+        printf '\n'
+        [[ "$BACKUP_KEY" =~ ^[[:xdigit:]]{64}$ ]] || fail 'Kunci harus berupa 64 karakter heksadesimal.'
+        KEY_FILE="$WORKDIR/recovery-key"
+        printf '%s\n' "$BACKUP_KEY" >"$KEY_FILE"
+        unset BACKUP_KEY
+    else
+        printf 'Menggunakan kunci lokal %s.\n' "$KEY_FILE"
+        read -rp 'Gunakan kunci lokal? [Y/n]: ' USE_LOCAL || fail 'Input tertutup.'
+        if [[ "$USE_LOCAL" =~ ^[Nn]$ ]]; then
+            read -rsp 'Masukkan kunci pemulihan backup: ' BACKUP_KEY || fail 'Input tertutup.'
+            printf '\n'
+            [[ "$BACKUP_KEY" =~ ^[[:xdigit:]]{64}$ ]] || fail 'Kunci harus berupa 64 karakter heksadesimal.'
+            KEY_FILE="$WORKDIR/recovery-key"
+            printf '%s\n' "$BACKUP_KEY" >"$KEY_FILE"
+            unset BACKUP_KEY
+        fi
+    fi
+    chmod 0600 "$KEY_FILE"
+    HMAC_KEY="$(openssl dgst -sha256 -hmac 'NS-TUNNELING backup HMAC key derivation v1' "$KEY_FILE" | awk '{print $NF}')"
+    ACTUAL_HMAC="$(openssl dgst -sha256 -mac HMAC -macopt "hexkey:${HMAC_KEY}" "$CIPHER_FILE" | awk '{print $NF}')"
+    [[ "${ACTUAL_HMAC,,}" == "${EXPECTED_HMAC,,}" ]] || fail 'Verifikasi integritas gagal. Periksa kunci pemulihan atau gunakan file backup yang benar.'
+    openssl enc -d -aes-256-cbc -pbkdf2 -iter 250000 -md sha256 \
+        -in "$CIPHER_FILE" -out "$ZIP_FILE" -pass "file:$KEY_FILE" \
+        || fail 'Dekripsi gagal; kunci pemulihan mungkin salah.'
+else
+    # Compatibility with ZIP backups created by earlier releases. These archives
+    # were not encrypted, so warn before restoring but keep the old restore path.
+    unzip -tq "$DOWNLOAD" >/dev/null 2>&1 || fail 'Format arsip tidak dikenal atau unduhan bukan file ZIP.'
+    printf '%bPeringatan: ini backup ZIP lama tanpa enkripsi.%b\n' "$Y" "$NC"
+    read -rp 'Lanjutkan restore backup lama? [y/N]: ' CONFIRM_LEGACY || fail 'Input tertutup.'
+    [[ "$CONFIRM_LEGACY" =~ ^[Yy]$ ]] || fail 'Restore dibatalkan.'
+    cp "$DOWNLOAD" "$ZIP_FILE"
+fi
+
+# Whitelist tujuan: nama di arsip -> path tujuan (sama persis daftar
+# menu/backup). Entry di luar whitelist ditolak, bukan dilewati diam-diam.
+declare -A DEST=(
+    [passwd]="$ROOT/etc/passwd"
+    [group]="$ROOT/etc/group"
+    [shadow]="$ROOT/etc/shadow"
+    [gshadow]="$ROOT/etc/gshadow"
+    [crontab]="$ROOT/etc/crontab"
+    [kyt]="$ROOT/var/lib/kyt"
+    [xray]="$ROOT/etc/xray"
+    [html]="$ROOT/var/www/html"
+    [etc-ssh]="$ROOT/etc/ssh"
+    [etc-vless]="$ROOT/etc/vless"
+    [etc-vmess]="$ROOT/etc/vmess"
+    [etc-trojan]="$ROOT/etc/trojan"
+    [etc-shadowsocks]="$ROOT/etc/shadowsocks"
+    [etc-hysteria]="$ROOT/etc/hysteria"
+    [etc-kyt]="$ROOT/etc/kyt"
+    [etc-limit]="$ROOT/etc/limit"
+    [etc-slowdns]="$ROOT/etc/slowdns"
+    [etc-slowdns-hc]="$ROOT/etc/slowdns-hc"
+    [etc-ns-tunneling]="$ROOT/etc/ns-tunneling"
+    [ns-installer-domains]="$ROOT/root/ns-installer-domains"
+)
+
+# Tolak path absolut/traversal, entry di luar whitelist, dan symlink
+# SEBELUM ekstrak (symlink di arsip bisa menunjuk keluar folder kerja
+# lalu tertimpa cp berikutnya).
+while IFS= read -r ENTRY; do
+    [[ "$ENTRY" == backup/* && "$ENTRY" != *'../'* && "$ENTRY" != /* && "$ENTRY" != *'\'* ]] \
+        || fail "Arsip berisi jalur file yang tidak diizinkan: $ENTRY"
+    _top="${ENTRY#backup/}"; _top="${_top%%/*}"
+    [[ -z "$_top" || -n "${DEST[$_top]:-}" ]] \
+        || fail "Arsip berisi entry di luar whitelist restore: $_top"
+done < <(unzip -Z1 "$ZIP_FILE")
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "$ZIP_FILE" <<'PY' || fail 'Arsip berisi entry symlink; restore ditolak.'
+import stat, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    for info in z.infolist():
+        mode = (info.external_attr >> 16) & 0xFFFF
+        if stat.S_ISLNK(mode):
+            print("symlink:", info.filename, file=sys.stderr)
+            sys.exit(1)
+PY
+fi
+EXTRACT_DIR="$WORKDIR/extracted"
+mkdir -m 0700 "$EXTRACT_DIR"
+unzip -q -o "$ZIP_FILE" -d "$EXTRACT_DIR"
+# Cadangan kedua bila python3 tidak ada: symlink hasil ekstrak ditolak.
+if [[ -n "$(find "$EXTRACT_DIR" -type l -print -quit 2>/dev/null)" ]]; then
+    fail 'Arsip berisi entry symlink; restore ditolak.'
+fi
+DATA_DIR="$EXTRACT_DIR/backup"
+for required in passwd group shadow gshadow crontab; do
+    [[ -f "$DATA_DIR/$required" ]] || fail "Berkas wajib tidak ditemukan di arsip: $required"
+done
+
+# Ringkasan + konfirmasi eksplisit sebelum menulis apa pun.
+printf '\nIsi arsip yang akan dipulihkan (menimpa kondisi saat ini):\n'
+PRESENT=()
+for _name in "${!DEST[@]}"; do
+    if [[ -e "$DATA_DIR/$_name" ]]; then
+        PRESENT+=("$_name")
+        printf '  %-22s -> %s\n' "$_name" "${DEST[$_name]}"
+    fi
+done
+[[ ${#PRESENT[@]} -gt 0 ]] || fail 'Arsip tidak berisi data yang dikenali.'
+read -rp 'Lanjutkan restore? Ketik y untuk YA: ' CONFIRM || fail 'Input tertutup.'
+[[ "$CONFIRM" =~ ^[Yy]$ ]] || fail 'Restore dibatalkan; tidak ada yang diubah.'
+
+# flock: satu restore saja yang menulis.
+exec 9>"$ROOT/run/lock/ns-tunneling-restore.lock" || fail 'Tidak bisa membuat lock restore.'
+flock -n 9 || fail 'Restore lain sedang berjalan, coba lagi nanti.'
+
+# Backup kondisi SAAT INI dulu (unik) agar restore bisa dibatalkan.
+SAFETY=""
+for _try in 1 2 3 4 5 6 7 8 9 10; do
+    _cand="$ROOT/root/ns-tunneling-restore-before-$(date +%Y%m%d-%H%M%S)-$$-$RANDOM"
+    if mkdir "$_cand" 2>/dev/null; then SAFETY="$_cand"; break; fi
+done
+[[ -n "$SAFETY" ]] || fail 'Tidak bisa membuat folder backup kondisi saat ini.'
+chmod 0700 "$SAFETY"
+for _name in "${PRESENT[@]}"; do
+    _dst="${DEST[$_name]}"
+    if [[ -e "$_dst" ]]; then
+        cp -a "$_dst" "$SAFETY/$_name" || fail "Gagal membackup kondisi saat ini ($_name); restore dibatalkan."
+    fi
+done
+printf 'Kondisi saat ini dibackup ke: %s\n' "$SAFETY"
+
+# Pulihkan semua entry whitelist yang ada di arsip.
+FAILED=""
+printf 'Memulai restore data backup...\n'
+for _name in "${PRESENT[@]}"; do
+    _src="$DATA_DIR/$_name"; _dst="${DEST[$_name]}"
+    if [[ -d "$_src" ]]; then
+        mkdir -p "$_dst" 2>/dev/null || { FAILED="$FAILED $_name(mkdir)"; continue; }
+        cp -a "$_src/." "$_dst/" 2>/dev/null || FAILED="$FAILED $_name"
+    else
+        mkdir -p "$(dirname "$_dst")" 2>/dev/null || { FAILED="$FAILED $_name(mkdir)"; continue; }
+        cp -a "$_src" "$_dst" 2>/dev/null || FAILED="$FAILED $_name"
+    fi
+done
+
+# Izin sensitif sesudah restore (arsip lama bisa membawa izin longgar).
+[[ -f "$ROOT/etc/shadow" ]] && chmod 0640 "$ROOT/etc/shadow" 2>/dev/null || true
+[[ -f "$ROOT/etc/gshadow" ]] && chmod 0640 "$ROOT/etc/gshadow" 2>/dev/null || true
+[[ -f "$ROOT/root/ns-installer-domains" ]] && chmod 0600 "$ROOT/root/ns-installer-domains" 2>/dev/null || true
+if [[ -f "$ROOT/etc/xray/config.json" ]]; then
+    if getent group www-data >/dev/null 2>&1 && [[ -z "$ROOT" ]]; then
+        chown root:www-data "$ROOT/etc/xray/config.json" 2>/dev/null || true
+    fi
+    chmod 0640 "$ROOT/etc/xray/config.json" 2>/dev/null || true
+fi
+for _db in "$ROOT/etc/ssh/.ssh.db" "$ROOT/etc/vmess/.vmess.db" "$ROOT/etc/vless/.vless.db" \
+           "$ROOT/etc/trojan/.trojan.db" "$ROOT/etc/shadowsocks/.shadowsocks.db" \
+           "$ROOT/etc/hysteria/.hysteria.db"; do
+    [[ -f "$_db" ]] || continue
+    if getent group www-data >/dev/null 2>&1 && [[ -z "$ROOT" ]]; then
+        chown root:www-data "$_db" 2>/dev/null || true
+    fi
+    chmod 0640 "$_db" 2>/dev/null || true
+done
+for _key in "$ROOT/etc/slowdns/server.key" "$ROOT/etc/slowdns-hc/server.key" \
+            "$ROOT/etc/hysteria/.traffic-secret"; do
+    [[ -f "$_key" ]] && chmod 0600 "$_key" 2>/dev/null || true
+done
+[[ -f "$ROOT/etc/hysteria/config.yaml" ]] && chmod 0640 "$ROOT/etc/hysteria/config.yaml" 2>/dev/null || true
+
+# Restart + verifikasi service yang konfigurasinya ikut dipulihkan.
+if [[ -z "$ROOT" ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    for svc in cron ssh dropbear nginx haproxy xray hysteria-server \
+               slowdns slowdns-hc slowdns-mux ns-tunneling-portal \
+               vmip vlip trip ssip hyip hyquota; do
+        systemctl cat "$svc" >/dev/null 2>&1 || continue
+        systemctl restart "$svc" >/dev/null 2>&1 || FAILED="$FAILED restart-$svc"
+    done
+    printf 'Verifikasi service:\n'
+    for svc in xray ns-tunneling-portal cron; do
+        _st="$(systemctl is-active "$svc" 2>/dev/null || echo tidak-ada)"
+        printf '  %-22s : %s\n' "$svc" "$_st"
+        [[ "$_st" == "active" ]] || FAILED="$FAILED service-$svc-$_st"
+    done
+    if [[ -s /etc/slowdns/nsdomain ]]; then
+        for svc in slowdns slowdns-hc slowdns-mux; do
+            _st="$(systemctl is-active "$svc" 2>/dev/null || echo tidak-ada)"
+            printf '  %-22s : %s\n' "$svc" "$_st"
+            [[ "$_st" == "active" ]] || FAILED="$FAILED service-$svc-$_st"
+        done
+    fi
+    if [[ -s /etc/hysteria/config.yaml ]]; then
+        _st="$(systemctl is-active hysteria-server 2>/dev/null || echo tidak-ada)"
+        printf '  %-22s : %s\n' "hysteria-server" "$_st"
+        [[ "$_st" == "active" ]] || FAILED="$FAILED service-hysteria-server-$_st"
+    fi
+else
+    printf 'Mode uji: restart/verifikasi service dilewati.\n'
+fi
+
+if [[ -n "$FAILED" ]]; then
+    printf '%bRestore SELESAI DENGAN KEGAGALAN:%b%s\n' "$R" "$NC" "$FAILED" >&2
+    printf 'Kondisi sebelum restore ada di: %s\n' "$SAFETY" >&2
+    exit 1
+fi
+printf '%bRestore selesai.%b\n' "$G" "$NC"
+printf 'Kondisi sebelum restore dibackup di: %s\n' "$SAFETY"
+printf 'Periksa layanan dan konfigurasi sebelum memakai VPS kembali.\n'

@@ -1,0 +1,83 @@
+#!/bin/bash
+# Anti ledakan proses: submenu hanya untuk terminal interaktif.
+[[ -t 0 ]] || exit 0
+FR='\033[38;5;81m'
+TT='\033[1;38;5;81m'
+NM='\033[1;38;5;81m'
+GN='\033[38;5;114m'
+R="\e[1;31m"
+G="\e[92;1m"
+Y="\e[33m"
+B="\e[36m"
+C="\e[36m"
+M="\e[32m"
+W="\e[37;1m"
+NC="\e[0m"
+
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+COLOR_CONF="/etc/autoscript-vip/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+# Helper tampilan bersama (ui-theme); bila tidak ada, pakai fallback di bawah.
+_UI_THEME=""
+for _ui_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+    [[ -f "$_ui_p" ]] && { _UI_THEME="$_ui_p"; break; }
+done
+[[ -n "$_UI_THEME" ]] && . "$_UI_THEME" || true
+unset _ui_p _UI_THEME
+# Fallback tampilan bila ui-theme tidak ditemukan (instalasi lama):
+# fungsi yang sama, gaya polos tanpa kotak. Script tetap jalan.
+if ! type ui_title >/dev/null 2>&1; then
+: "${FR:=\033[38;5;81m}"; : "${GD:=\033[38;5;114m}"; : "${TT:=\033[1;38;5;81m}"
+: "${NM:=\033[1;38;5;81m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+: "${GN:=\033[38;5;114m}"; : "${RD:=\033[38;5;196m}"; : "${GR:=\033[38;5;245m}"
+: "${R:=\033[1;31m}"; : "${G:=\033[92;1m}"; : "${NC:=\033[0m}"
+ui_title() { echo -e "${TT}$1${NC}"; }
+ui_end() { :; }
+ui_sep() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_bar_top() { ui_sep; }
+ui_bar_sep() { ui_sep; }
+ui_bar_bot() { ui_sep; }
+ui_section() { echo -e "${GD}▶ $1${NC}"; }
+ui_row() { echo -e " $1"; }
+ui_center() { echo -e " $1"; }
+ui_item() { if [[ "$1" == "0" || "$1" == "00" ]]; then printf '  %b[%2s]%b %s\n' "$RD" "$1" "$NC" "$2"; else printf '  %b[%2s]%b %s\n' "$NM" "$1" "$NC" "$2"; fi; }
+ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_kv_plain() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_divider() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_ok() { printf '%b[OK]%b %s\n' "$GN" "$NC" "$1"; }
+ui_err() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1"; }
+ui_note() { printf '%b%s%b\n' "$GR" "$1" "$NC"; }
+fi
+
+BIWhite='\033[1;97m'  
+red() { echo -e "\\033[31;1m${*}\\033[0m"; }
+clear
+clear
+
+clear
+ui_title "TROJAN MENU"
+ui_item 1 "Create Trojan Account"
+ui_item 2 "Trial Account Trojan"
+ui_item 3 "Delete Account Trojan"
+ui_item 4 "Renew Account Trojan"
+ui_item 5 "Cek User Login Account Trojan"
+ui_item 6 "Cek Akun Trojan"
+ui_item 7 "Lock Account Trojan"
+ui_item 8 "Unlock Account Trojan"
+ui_item 0 "Back To Menu"
+ui_end
+printf '%b Select menu › %b' "$GN" "$NC"
+read -r opt || exit 0
+case $opt in
+1) clear ; addtr ;;
+2) clear ; trialtr ;;
+3) clear ; deltr ;;
+4) clear ; renewtr ;;
+5) clear ; cektr ;;
+6) clear ; cekakun trojan ;;
+7) clear ; lockxray lock trojan ;;
+8) clear ; lockxray unlock trojan ;;
+0) clear ; menu ;;
+x) exit ;;
+*) echo -e "" ; echo "Tekan tombol apa saja untuk kembali ke menu" ; sleep 1 ; menu ;;
+esac

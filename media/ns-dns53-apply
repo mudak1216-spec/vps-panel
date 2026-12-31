@@ -1,0 +1,183 @@
+#!/bin/bash
+# NS TUNNELING VIP - aturan DNS port 53 (panel v81).
+#
+# Pembagian tugas v76:
+#   * PREROUTING UDP 53 milik ns-slowdns-rules-apply: chain
+#     SLOWDNS_MERGED (jump posisi 1) berisi SATU DNAT ->
+#     127.0.0.1:5353 ns-dns-demux (v80 anti pinning conntrack;
+#     demux routing per paket apex/NSDNS/standar). Skrip ini TIDAK PERNAH
+#     menghapus chain/jump SLOWDNS_MERGED, dalam urutan boot apa pun
+#     dan ada/tidaknya marker /etc/slowdns/merged. (Sampai v75 blok
+#     penghapus REDIRECT di sini hanya dilewati bila marker merged
+#     ada; marker hilang = aturan SlowDNS ikut terhapus tiap boot
+#     oleh ns-dns53-split, query jatuh ke listener lokal dan
+#     authoritative menjawab NXDOMAIN. Marker kini juga diterima
+#     dari /etc/slowdns/nsdomain atau /etc/nsdns/nsdomain.)
+#     Yang dibersihkan di sini hanya aturan PREROUTING LANGSUNG lama
+#     (v48 ke bawah: string-match DNAT 127.0.0.1:5300, tangkap-semua
+#     DNAT 127.0.0.1:5353, REDIRECT langsung :53 -> :5300) yang
+#     bersaing dengan chain.
+#   * OUTPUT TCP 53 -> ns-dnsfwd 127.0.0.1:53 DIPERTAHANKAN (kanal
+#     direct-tcpip Dropbear untuk DNS-over-TCP aplikasi tunnel;
+#     egress TCP/53 VPS tidak dijawab upstream).
+#   * OUTPUT UDP 53 REDIRECT ke ns-dnsfwd DIHAPUS di v76 (beserta
+#     RETURN pengecualiannya), tidak dipasang lagi. Alasan: aturan
+#     itu menangkap query UDP 53 yang berasal dari VPS sendiri ke
+#     resolver mana pun selain 127.0.0.1/8.8.8.8/1.1.1.1 (resolver
+#     operator, probe verifikasi, xray) dan membelokkannya ke
+#     ns-dnsfwd, yang meneruskan ke 8.8.8.8/1.1.1.1. Hasilnya jalur
+#     verifikasi dan resolusi lokal tidak deterministik dan bisa
+#     tampak sebagai NXDOMAIN/loop forwarder, padahal yang harus
+#     dibuktikan adalah jalur delegasi -> UDP 53 -> backend. DNS
+#     browsing HP tidak bergantung aturan ini: intersepsi DNS ada
+#     di slowdns-udpgw (diteruskan ke DNS publik dari gateway UDP),
+#     bukan di OUTPUT VPS. Query lokal sekarang pergi langsung ke
+#     resolver tujuannya, seperti VPS normal.
+#   * Di akhir, ns-slowdns-rules-apply dijalankan ulang bila ada,
+#     supaya hasil akhir tidak bergantung urutan boot
+#     ns-dns53-split vs slowdns/slowdns-rules/nsdns.
+#   * ns-dnsfwd hanya boleh dengar di loopback 127.0.0.1:53; tidak
+#     ada yang boleh menjawab :53 publik selain backend SlowDNS/
+#     NSDNS lewat DNAT. Listener publik :53 dilaporkan keras.
+#
+# Override pengujian (env): NS_IPTABLES, SLOWDNS_NSDOMAIN_FILE,
+# NSDNS_NSDOMAIN_FILE, SLOWDNS_MERGED_MARKER, NS_SLOWDNS_RULES_APPLY,
+# NS_DNS53_SKIP_RULES=1 (hanya mock test urutan).
+set -u
+IPT="${NS_IPTABLES:-iptables}"
+SLOWDNS_NSDOMAIN_FILE="${SLOWDNS_NSDOMAIN_FILE:-/etc/slowdns/nsdomain}"
+NSDNS_NSDOMAIN_FILE="${NSDNS_NSDOMAIN_FILE:-/etc/nsdns/nsdomain}"
+SLOWDNS_MERGED_MARKER="${SLOWDNS_MERGED_MARKER:-/etc/slowdns/merged}"
+RULES_APPLY="${NS_SLOWDNS_RULES_APPLY:-/usr/local/sbin/ns-slowdns-rules-apply}"
+
+slowdns_configured() { [[ -s "$SLOWDNS_NSDOMAIN_FILE" || -f "$SLOWDNS_MERGED_MARKER" ]]; }
+nsdns_configured() { [[ -s "$NSDNS_NSDOMAIN_FILE" ]]; }
+
+# --- Bersihkan aturan PREROUTING LANGSUNG lama (v48 ke bawah) ----------
+# Pola string-match v48 (domain NS saat ini maupun hardcode lama).
+NS_DOMAIN=""
+for f in /etc/xray/dns "$SLOWDNS_NSDOMAIN_FILE"; do
+    if [[ -s "$f" ]]; then
+        NS_DOMAIN="$(head -n1 "$f" | tr -d '[:space:]')"
+        [[ -n "$NS_DOMAIN" ]] && break
+    fi
+done
+if [[ -n "$NS_DOMAIN" ]]; then
+    IFS='.' read -r L1 L2 _ <<< "$NS_DOMAIN"
+    for pat in "$L1" "$L2" "ns-free" "nsidik99"; do
+        [[ -n "$pat" ]] && "$IPT" -t nat -D PREROUTING -p udp --dport 53 -m string --string "$pat" --algo bm -j DNAT --to-destination 127.0.0.1:5300 2>/dev/null || true
+    done
+fi
+# Tangkap-semua ke ns-dnsfwd :5353 (sisa v48; selalu dibersihkan).
+while "$IPT" -t nat -C PREROUTING -p udp --dport 53 -j DNAT --to-destination 127.0.0.1:5353 2>/dev/null; do
+    "$IPT" -t nat -D PREROUTING -p udp --dport 53 -j DNAT --to-destination 127.0.0.1:5353 2>/dev/null || break
+done
+# Aturan LANGSUNG lama di PREROUTING (bukan di chain SLOWDNS_MERGED):
+# REDIRECT :53 -> :5300 dan DNAT :53 -> 127.0.0.1:5300/15354.
+# Dihapus berdasarkan daftar -S PREROUTING; baris jump ke
+# SLOWDNS_MERGED tidak pernah cocok pola ini dan tidak disentuh.
+while IFS= read -r line; do
+    case "$line" in "-A PREROUTING "*) ;; *) continue ;; esac
+    spec="${line#-A PREROUTING }"
+    case "$spec" in
+        *SLOWDNS_MERGED*) continue ;;
+        *"--dport 53"*"REDIRECT"*"--to-ports 5300"*|\
+        *"--dport 53"*"REDIRECT"*"--to-ports 15354"*|\
+        *"--dport 53"*"DNAT"*"127.0.0.1:5300"*|\
+        *"--dport 53"*"DNAT"*"127.0.0.1:15354"*|\
+        *"--dport 53"*"DNAT"*"127.0.0.1:5354"*|\
+        *"--dport 53"*"DNAT"*"127.0.0.1:5353"*)
+            # Word-split disengaja: spesifikasi iptables tanpa spasi
+            # di dalam satu token (string match tanpa spasi).
+            # shellcheck disable=SC2086
+            "$IPT" -t nat -D PREROUTING $spec 2>/dev/null || true ;;
+    esac
+done < <("$IPT" -t nat -S PREROUTING 2>/dev/null || true)
+# Pastikan UDP :53 bisa masuk (DNAT chain yang membelokkannya).
+"$IPT" -C INPUT -p udp --dport 53 -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -p udp --dport 53 -j ACCEPT
+
+# --- Bersihkan NOTRACK raw UDP 53 sisa instalasi HC lama ----------------
+# NOTRACK melewati conntrack; DNAT (nat) butuh conntrack, jadi aturan
+# NOTRACK membuat DNAT tidak pernah terpakai. Hapus berdasarkan daftar
+# aturan mentah (iptables -t raw -S), cocok apapun qualifier-nya.
+clean_notrack_53() {
+    local chain spec
+    for chain in PREROUTING OUTPUT; do
+        while IFS= read -r spec; do
+            [[ -n "$spec" ]] || continue
+            # shellcheck disable=SC2086
+            "$IPT" -t raw -D "$chain" $spec 2>/dev/null || true
+        done < <("$IPT" -t raw -S "$chain" 2>/dev/null | awk '
+            $1 == "-A" && (/--dport 53([^0-9]|$)/ || /--sport 53([^0-9]|$)/) && (/NOTRACK/ || /CT --notrack/) {
+                $1=""; $2=""; sub(/^  */, ""); print
+            }')
+    done
+}
+clean_notrack_53
+
+# --- OUTPUT: TCP/53 keluar -> ns-dnsfwd 127.0.0.1:53 (dipertahankan) ---
+R4=(-p tcp --dport 53 ! -d 127.0.0.1 -j REDIRECT --to-ports 53)
+while "$IPT" -t nat -C OUTPUT "${R4[@]}" 2>/dev/null; do
+    "$IPT" -t nat -D OUTPUT "${R4[@]}" 2>/dev/null || break
+done
+"$IPT" -t nat -A OUTPUT "${R4[@]}"
+
+# --- OUTPUT: UDP/53 REDIRECT lama DIHAPUS, tidak dipasang lagi (v76) ----
+for _d in 127.0.0.1 8.8.8.8 1.1.1.1; do
+    while "$IPT" -t nat -C OUTPUT -p udp --dport 53 -d "$_d" -j RETURN 2>/dev/null; do
+        "$IPT" -t nat -D OUTPUT -p udp --dport 53 -d "$_d" -j RETURN 2>/dev/null || break
+    done
+done
+while "$IPT" -t nat -C OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null; do
+    "$IPT" -t nat -D OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null || break
+done
+echo "OUTPUT_UDP53_REDIRECT=removed (v76: query UDP 53 lokal langsung ke resolver tujuan; TCP 53 tetap ke ns-dnsfwd)"
+
+# --- Tidak ada listener publik :53 selain backend lewat DNAT -----------
+if command -v ss >/dev/null 2>&1; then
+    pub53="$(ss -ulnp 2>/dev/null | awk '$5 ~ /:53$/ && $5 !~ /^127\./ && $5 !~ /^\[::1\]/ {print}' || true)"
+    if [[ -n "$pub53" ]]; then
+        echo "PERINGATAN: ada listener UDP :53 di alamat publik (bukan loopback). Query SlowDNS bisa dijawab proses ini, bukan backend DNAT:"
+        echo "$pub53"
+        echo "ns-dnsfwd wajib hanya 127.0.0.1:53; periksa unit ns-dnsfwd / systemd-resolved stub."
+    else
+        echo "PUBLIC_UDP53_LISTENER=none (hanya loopback/backend DNAT)"
+    fi
+fi
+
+# v81: demux wajib listen sebelum rules-apply memasang DNAT :5353.
+# Coba jalankan unitnya di sini juga (rules-apply v81 memasang dari
+# payload staging + menolak DNAT bila tetap tidak listen, jadi tidak
+# ada blackhole diam walau urutan boot berubah).
+if { slowdns_configured || nsdns_configured; } \
+        && [[ -f /etc/systemd/system/ns-dns-demux.service ]] \
+        && command -v systemctl >/dev/null 2>&1; then
+    systemctl enable ns-dns-demux.service >/dev/null 2>&1 || true
+    systemctl start ns-dns-demux.service >/dev/null 2>&1 || true
+fi
+if python3 -c 'import sys; port="%04X"%5353; sys.exit(0 if any(len(f)>3 and f[1].rsplit(":",1)[-1]==port and f[3]=="07" for path in ("/proc/net/udp","/proc/net/udp6") for f in [l.split() for l in open(path).read().splitlines()[1:]]) else 1)' 2>/dev/null; then
+    echo "SLOWDNS_DEMUX_OK=1 (ns-dns-demux listen UDP :5353)"
+elif slowdns_configured || nsdns_configured; then
+    echo "SLOWDNS_DEMUX_OK=0 (ns-dns-demux TIDAK listen UDP :5353; rules-apply akan memasang/menjalankannya atau menolak DNAT)"
+else
+    echo "SLOWDNS_DEMUX_OK=0 (SlowDNS/NSDNS belum terkonfigurasi; demux belum listen)"
+fi
+if slowdns_configured || nsdns_configured; then
+    echo "Aturan DNS port 53 v81 terpasang (chain SLOWDNS_MERGED dipertahankan; satu DNAT 127.0.0.1:5353 demux milik ns-slowdns-rules-apply):"
+else
+    echo "Aturan DNS port 53 v81 terpasang (SlowDNS/NSDNS belum terkonfigurasi; OUTPUT TCP 53 ke ns-dnsfwd):"
+fi
+"$IPT" -t nat -S PREROUTING 2>/dev/null | grep -E 'dport 53|SLOWDNS_MERGED' || echo "(tidak ada aturan PREROUTING :53)"
+"$IPT" -t nat -S OUTPUT 2>/dev/null | grep -E 'dport 53' || echo "(tidak ada aturan OUTPUT :53)"
+
+# --- Urutan boot tidak boleh menentukan hasil akhir ----------------------
+# Jalankan rules-apply terakhir: chain/jump/DNAT dipasang ulang
+# idempotent apa pun yang terjadi sebelumnya di boot ini.
+if [[ "${NS_DNS53_SKIP_RULES:-0}" != "1" ]] \
+        && { slowdns_configured || nsdns_configured; } \
+        && [[ -x "$RULES_APPLY" ]]; then
+    echo "Menjalankan ulang $RULES_APPLY (anti balapan urutan boot)..."
+    "$RULES_APPLY" apply
+    exit $?
+fi
+exit 0

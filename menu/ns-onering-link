@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# ns-onering-link -- generator link OneRing untuk akun Xray WS-TLS
+# (VMess/VLESS/Trojan), panel v72.
+#
+# Link OneRing = link WS-TLS biasa, hanya SNI diganti format pemicu
+# OneRing sejati di aplikasi NS (Inject Pro / Tunnel Pro):
+#     sni=onering:<host-domain>:<bug-host>
+# Contoh (VLESS, sni ter-URL-encode di query):
+#   vless://<uuid>@host.example:443?encryption=none&security=tls\
+#     &sni=onering%3Ahost.example%3Abug.example&type=ws\
+#     &host=host.example&path=%2Fvless#user-WS-TLS-ONERING
+# VMess: field "sni" di JSON base64 berisi nilai mentah
+# "onering:<host-domain>:<bug-host>" (tanpa URL-encode).
+# Host/add/port/path sama persis link WS-TLS biasa, termasuk port
+# publik NAT (NS_WS_TLS_PORT dari ns-nat-ports). Link lama dan link
+# SlowDNS tidak berubah.
+#
+# Bug host (prioritas):
+#   1. env NS_ONERING_BUG (NS Installer / manual)
+#   2. file /etc/ns-panel/onering.conf, baris NS_ONERING_BUG=<bug>
+#      (alias BUG_HOST=/ONERING_BUG= juga diterima; ditulis prompt
+#      menu addws/addvless/addtr atau update-v72/setup dari env)
+#   3. default: host-domain VPS itu sendiri (link tetap valid &
+#      memicu OneRing; ganti dengan bug operator untuk kuota bug)
+# Path config bisa dioverride env NS_ONERING_CONF (untuk uji).
+#
+# Pakai:  . /usr/local/sbin/ns-onering-link   (atau path menu/ saat dev)
+# Jalankan langsung: cetak bug efektif + contoh SNI untuk domain argumen.
+
+ns_onering_conf() { printf '%s' "${NS_ONERING_CONF:-/etc/ns-panel/onering.conf}"; }
+
+# Hostname/IP polos: label alnum/strip dipisah titik, tanpa skema/port/path.
+ns_onering_valid_host() {
+    [[ "${1:-}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$ ]] \
+        && (( ${#1} <= 253 ))
+}
+
+ns_onering_url_encode() {
+    local str="${1:-}" out="" c hex i
+    for (( i=0; i<${#str}; i++ )); do
+        c="${str:i:1}"
+        case "$c" in
+            [a-zA-Z0-9.~_-]) out+="$c" ;;
+            *) printf -v hex '%%%02X' "'$c"; out+="$hex" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# ns_onering_bug [host-domain] -> bug host efektif (lihat prioritas di atas).
+ns_onering_bug() {
+    local domain="${1:-}" bug="" conf k v
+    if ns_onering_valid_host "${NS_ONERING_BUG:-}"; then
+        printf '%s' "$NS_ONERING_BUG"; return 0
+    fi
+    conf="$(ns_onering_conf)"
+    if [[ -r "$conf" ]]; then
+        while IFS='=' read -r k v; do
+            k="${k//[[:space:]]/}"; v="${v//[[:space:]]/}"
+            case "$k" in
+                NS_ONERING_BUG|BUG_HOST|ONERING_BUG)
+                    ns_onering_valid_host "$v" && bug="$v" ;;
+            esac
+        done < "$conf"
+    fi
+    if [[ -n "$bug" ]]; then
+        printf '%s' "$bug"
+    else
+        printf '%s' "$domain"
+    fi
+}
+
+# Simpan bug pilihan ke config (best-effort; gagal simpan bukan fatal).
+ns_onering_save_bug() {
+    local bug="${1:-}" conf
+    ns_onering_valid_host "$bug" || return 1
+    conf="$(ns_onering_conf)"
+    mkdir -p "$(dirname "$conf")" 2>/dev/null || return 1
+    printf '# Bug host OneRing panel NS (link sni=onering:<host>:<bug>).\nNS_ONERING_BUG=%s\n' \
+        "$bug" > "$conf" 2>/dev/null || return 1
+    chmod 0644 "$conf" 2>/dev/null || true
+}
+
+# ns_onering_prompt_bug <host-domain>
+# Prompt interaktif menu add*: Enter = default efektif (config/env/
+# domain). Isian valid disimpan ke config supaya trial/portal/cekakun
+# memakai bug yang sama. Env NS_ONERING_BUG / NS_ONERING_NO_PROMPT=1
+# melewati prompt. EOF (stdin bukan terminal) = pakai default, tidak loop.
+# Hasil di variabel global NS_ONERING_BUG_EFF.
+ns_onering_prompt_bug() {
+    local domain="${1:-}" def input
+    def="$(ns_onering_bug "$domain")"
+    NS_ONERING_BUG_EFF="$def"
+    [[ -n "${NS_ONERING_BUG:-}" || "${NS_ONERING_NO_PROMPT:-0}" == "1" ]] && return 0
+    while true; do
+        if ! read -rp "Bug host OneRing [${def}]: " input; then
+            return 0
+        fi
+        input="${input//[[:space:]]/}"
+        if [[ -z "$input" ]]; then
+            return 0
+        fi
+        if ns_onering_valid_host "$input"; then
+            NS_ONERING_BUG_EFF="$input"
+            ns_onering_save_bug "$input" || true
+            return 0
+        fi
+        echo "Bug host tidak valid (hostname polos, mis. bug.example.com). Enter untuk default."
+    done
+}
+
+# ns_onering_sni <host-domain> [bug] -> onering:<host>:<bug> (mentah)
+ns_onering_sni() {
+    local domain="${1:-}" bug="${2:-}"
+    [[ -n "$bug" ]] || bug="$(ns_onering_bug "$domain")"
+    printf 'onering:%s:%s' "$domain" "$bug"
+}
+
+# Link builder: argumen uuid domain port_tls user [bug].
+# Port = port publik WS-TLS (NAT dihormati pemanggil via NS_WS_TLS_PORT).
+ns_onering_link_vless() {
+    local uuid="$1" domain="$2" port="$3" user="$4" bug="${5:-}"
+    printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&type=ws&host=%s&path=%%2Fvless#%s-WS-TLS-ONERING' \
+        "$uuid" "$domain" "$port" \
+        "$(ns_onering_url_encode "$(ns_onering_sni "$domain" "$bug")")" \
+        "$domain" "$user"
+}
+
+ns_onering_link_trojan() {
+    local uuid="$1" domain="$2" port="$3" user="$4" bug="${5:-}"
+    printf 'trojan://%s@%s:%s?security=tls&sni=%s&type=ws&host=%s&path=%%2Ftrojan-ws#%s-WS-ONERING' \
+        "$uuid" "$domain" "$port" \
+        "$(ns_onering_url_encode "$(ns_onering_sni "$domain" "$bug")")" \
+        "$domain" "$user"
+}
+
+ns_onering_link_vmess() {
+    local uuid="$1" domain="$2" port="$3" user="$4" bug="${5:-}" json
+    json="$(printf '{"v":"2","ps":"%s-WS-TLS-ONERING","add":"%s","port":"%s","id":"%s","aid":"0","scy":"auto","net":"ws","type":"none","host":"%s","path":"/vmess","tls":"tls","sni":"%s"}' \
+        "$user" "$domain" "$port" "$uuid" "$domain" \
+        "$(ns_onering_sni "$domain" "$bug")")"
+    printf 'vmess://%s' "$(printf '%s' "$json" | base64 -w 0)"
+}
+
+if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
+    _dom="${1:-}"
+    printf 'ONERING_BUG=%s\n' "$(ns_onering_bug "$_dom")"
+    [[ -n "$_dom" ]] && printf 'ONERING_SNI=%s\n' "$(ns_onering_sni "$_dom")"
+    unset _dom
+fi

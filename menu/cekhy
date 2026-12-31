@@ -1,0 +1,145 @@
+#!/bin/bash
+# NS TUNNELING VIP v58 — Cek akun Hysteria2 + status service.
+# Daftar akun dibaca dari DB /etc/hysteria/.hysteria.db ("### user exp password").
+# Setelah daftar, minta username lalu tampilkan kartu detail lengkap
+# (Host/Username/Password/Berakhir/Batas IP/Kuota + link) dengan membaca
+# DB langsung, tanpa tergantung helper portal.
+# NS_PORTAL_ETC boleh menunjuk ke ETC lain (untuk pengujian).
+R="\e[1;31m"
+G="\e[92;1m"
+Y="\e[33m"
+B="\e[36m"
+C="\e[36m"
+M="\e[32m"
+W="\e[37;1m"
+NC="\e[0m"
+DF='\e[39m'
+Bold='\e[1m'
+Blink='\e[5m'
+# Helper tampilan bersama (ui-theme); bila tidak ada, pakai fallback di bawah.
+_UI_THEME=""
+for _ui_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+    [[ -f "$_ui_p" ]] && { _UI_THEME="$_ui_p"; break; }
+done
+[[ -n "$_UI_THEME" ]] && . "$_UI_THEME" || true
+unset _ui_p _UI_THEME
+# Fallback tampilan bila ui-theme tidak ditemukan (instalasi lama):
+# fungsi yang sama, gaya polos tanpa kotak. Script tetap jalan.
+if ! type ui_title >/dev/null 2>&1; then
+: "${FR:=\033[38;5;81m}"; : "${GD:=\033[38;5;114m}"; : "${TT:=\033[1;38;5;81m}"
+: "${NM:=\033[1;38;5;81m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+: "${GN:=\033[38;5;114m}"; : "${RD:=\033[38;5;196m}"; : "${GR:=\033[38;5;245m}"
+: "${R:=\033[1;31m}"; : "${G:=\033[92;1m}"; : "${NC:=\033[0m}"
+ui_title() { echo -e "${TT}$1${NC}"; }
+ui_end() { :; }
+ui_sep() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_bar_top() { ui_sep; }
+ui_bar_sep() { ui_sep; }
+ui_bar_bot() { ui_sep; }
+ui_section() { echo -e "${GD}▶ $1${NC}"; }
+ui_row() { echo -e " $1"; }
+ui_center() { echo -e " $1"; }
+ui_item() { if [[ "$1" == "0" || "$1" == "00" ]]; then printf '  %b[%2s]%b %s\n' "$RD" "$1" "$NC" "$2"; else printf '  %b[%2s]%b %s\n' "$NM" "$1" "$NC" "$2"; fi; }
+ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_kv_plain() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_divider() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_ok() { printf '%b[OK]%b %s\n' "$GN" "$NC" "$1"; }
+ui_err() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1"; }
+ui_note() { printf '%b%s%b\n' "$GR" "$1" "$NC"; }
+fi
+
+clear
+
+ETC="${NS_PORTAL_ETC:-/etc}"
+HY_CONF="$ETC/hysteria/config.yaml"
+HY_DB="$ETC/hysteria/.hysteria.db"
+
+# con: format byte jadi B/KB/MB/GB (pemakaian kuota) — sama seperti cekakun.
+con() {
+    local -i bytes=$1
+    if [[ $bytes -lt 1024 ]]; then
+        echo "${bytes}B"
+    elif [[ $bytes -lt 1048576 ]]; then
+        echo "$(( (bytes + 1023)/1024 ))KB"
+    elif [[ $bytes -lt 1073741824 ]]; then
+        echo "$(( (bytes + 1048575)/1048576 ))MB"
+    else
+        echo "$(( (bytes + 1073741823)/1073741824 ))GB"
+    fi
+}
+
+ui_title "HYSTERIA2 ACCOUNTS"
+if systemctl is-active --quiet hysteria-server 2>/dev/null; then
+    ui_ok "Service hysteria-server : ON (UDP 443)"
+else
+    ui_err "Service hysteria-server : OFF (UDP 443)"
+fi
+if [[ ! -s "$HY_DB" ]]; then
+    ui_note "Belum ada akun Hysteria2."
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    m-hy
+    exit 0
+else
+    printf "%-20s %-12s %s\n" "User" "Expired" "Kuota"
+    ui_divider
+    while read -r _ user exp _pass; do
+        [[ -z "$user" ]] && continue
+        quota="0 GB"
+        if [[ -f "$ETC/hysteria/${user}" ]]; then
+            bytes=$(cat "$ETC/hysteria/${user}" 2>/dev/null || echo 0)
+            [[ "$bytes" =~ ^[0-9]+$ ]] && quota="$((bytes / 1024 / 1024 / 1024)) GB"
+        fi
+        printf "%-20s %-12s %s\n" "$user" "$exp" "$quota"
+    done < <(grep -E "^### " "$HY_DB" 2>/dev/null | sort -u)
+fi
+ui_divider
+echo ""
+ui_note "Kuota & limit IP ditegakkan penegak hyquota/hyip."
+echo ""
+read -rp " Username (kosong = kembali) : " user
+if [[ -z "$user" ]]; then
+    m-hy
+    exit 0
+fi
+
+# Kartu detail: baca DB langsung ("### user exp password").
+line="$(awk -v u="$user" '$1 == "###" && $2 == u {print; exit}' "$HY_DB" 2>/dev/null)"
+if [[ -z "$line" ]]; then
+    ui_err "Akun tidak ditemukan: $user"
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    m-hy
+    exit 0
+fi
+exp_iso="$(printf '%s' "$line" | cut -d' ' -f3)"
+pass="$(printf '%s' "$line" | cut -d' ' -f4)"
+expires="$(date -d "$exp_iso" +'%d %b, %Y' 2>/dev/null || printf '%s' "$exp_iso")"
+domain="$(head -n 1 "$ETC/xray/domain" 2>/dev/null | tr -d '[:space:]')"
+link="hysteria2://${user}:${pass}@${domain}:443?sni=${domain}&insecure=0#${user}"
+quota_gb=""; ip_limit=""; used=""
+if [[ -s "$ETC/hysteria/$user" ]]; then
+    quota_gb="$(( $(cat "$ETC/hysteria/$user") / 1024 / 1024 / 1024 ))"
+fi
+[[ -s "$ETC/kyt/limit/hysteria/ip/$user" ]] && ip_limit="$(cat "$ETC/kyt/limit/hysteria/ip/$user")"
+[[ -s "$ETC/limit/hysteria/$user" ]] && used="$(cat "$ETC/limit/hysteria/$user")"
+if [[ -z "$ip_limit" || "$ip_limit" == "0" ]]; then ip_disp="Tanpa batas"; else ip_disp="$ip_limit IP"; fi
+if [[ -z "$quota_gb" || "$quota_gb" == "0" ]]; then quota_disp="Tanpa batas"; else quota_disp="$quota_gb GB"; fi
+
+clear
+ui_title "CEK AKUN HYSTERIA2"
+ui_kv "Host" "${domain}" "$CY"
+ui_kv "Username" "${user}"
+ui_kv "Password" "${pass}"
+ui_kv "Berakhir" "${expires}"
+ui_kv "Batas IP" "${ip_disp}"
+ui_kv "Kuota" "${quota_disp}"
+if [[ -n "$used" && "$used" != "0" ]]; then
+    ui_kv "Terpakai" "$(con "$used")"
+fi
+ui_end
+ui_divider
+echo -e "Link : ${link}"
+echo ""
+read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+exec m-hy

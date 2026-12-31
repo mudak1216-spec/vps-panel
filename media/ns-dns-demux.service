@@ -1,0 +1,15 @@
+[Unit]
+Description=NS TUNNELING VIP demux UDP 53 SlowDNS/NSDNS (panel v81, satu DNAT anti pinning conntrack)
+After=network-online.target
+Wants=network-online.target
+Before=slowdns-rules.service slowdns.service nsdns.service ns-dns53-split.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/ns-dns-demux
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

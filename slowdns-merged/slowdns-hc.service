@@ -1,0 +1,14 @@
+[Unit]
+Description=SlowDNS server untuk HTTP Custom (HC relay via dnstt merged)
+After=network-online.target slowdns-mux.service
+Wants=network-online.target slowdns-mux.service
+
+[Service]
+User=dnstt
+ExecStart=/usr/local/bin/slowdns-hc -udp 127.0.0.1:15353 -privkey-file /etc/slowdns-hc/server.key -record-type auto __HC_DOMAIN__ 127.0.0.1:10053
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

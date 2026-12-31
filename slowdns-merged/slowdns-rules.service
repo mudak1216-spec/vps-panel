@@ -1,0 +1,13 @@
+[Unit]
+Description=NS TUNNELING VIP aturan SlowDNS :53 -> demux :5353 (panel v81)
+After=network-online.target ns-dns-demux.service
+Before=slowdns.service nsdns.service
+Wants=network-online.target ns-dns-demux.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ns-slowdns-rules-apply apply
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

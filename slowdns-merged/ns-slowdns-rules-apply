@@ -1,0 +1,829 @@
+#!/usr/bin/env bash
+# ns-slowdns-rules-apply - aturan iptables untuk SlowDNS MERGED panel v58.5.
+#
+#   PREROUTING saja: UDP dport 53 -> REDIRECT ke port 5300 (dnstt
+#   bind :5300 di semua interface — REDIRECT mengubah tujuan ke IP publik
+#   VPS, jadi bind loopback saja TIDAK cukup, terbukti 2026-12-06).
+#   Menangkap query terowongan yang datang dari internet.
+#
+#   TIDAK ADA aturan OUTPUT — sengaja:
+#     * DNS keluar VPS (xray, nginx, apt, systemd-resolved, ...) harus
+#       tetap ke resolver normal. Kalau ikut di-REDIRECT ke engine dnstt,
+#       resolusi domain VPS rusak, karena dnstt hanya menjawab nama yang
+#       berakhiran domain terowongan (NXDOMAIN untuk sisanya).
+#     * Tidak ada proses lokal yang perlu bertanya ke dnstt: DNS browsing
+#       HP sudah ditangani intersepsi di slowdns-udpgw (dialihkan ke
+#       8.8.8.8), bukan lewat redirect OUTPUT.
+#     * Daftar pengecualian tidak pernah lengkap — satu resolver di luar
+#       daftar saja sudah cukup merusak resolusi VPS. Karena itu aturan
+#       OUTPUT dihapus sepenuhnya (revisi ini), bukan ditambal dengan
+#       exclusion list. Ini juga memperbaiki cacat modul KLMPK yang
+#       mengalihkan semua UDP/53 tanpa pengecualian.
+#
+#   NOTRACK: aturan raw-table NOTRACK (sisa installer HC lama) membuat
+#   REDIRECT di tabel nat tidak pernah terpakai, karena NOTRACK melewati
+#   conntrack sedangkan REDIRECT butuh conntrack. Karena itu apply juga
+#   membersihkan semua rule NOTRACK / CT --notrack untuk UDP 53
+#   (PREROUTING dport 53 + OUTPUT sport 53). Pembersihan dilakukan lewat
+#   daftar aturan (`iptables -t raw -S`), bukan cek exact-match, supaya
+#   varian ber-qualifier (-i <iface> -d <addr>, sintaks `-j CT --notrack`)
+#   ikut tertangkap. Rule lain tidak disentuh. NOTRACK tidak dikembalikan
+#   saat remove — itu sampah instalasi lama.
+#
+# Idempotent (delete-then-add), aman dijalankan berulang. Dipanggil oleh
+# installer merged, oleh ExecStartPre service slowdns, dan oleh service
+# slowdns-rules.service saat boot. Persistensi: netfilter-persistent
+# bila tersedia (dijalankan installer), kalau tidak, service boot yang
+# memasang ulang aturan.
+#
+# BEDA DARI STANDALONE: aturan OUTPUT NAT tidak disentuh di sini -- panel
+# punya aturan OUTPUT sendiri (ns-dns53-apply -> ns-dnsfwd 127.0.0.1:53)
+# yang dipertahankan. Skrip ini mengurus PREROUTING REDIRECT :53 ->
+# :5300 (SlowDNS standar) / :15354 (NSDNS berlabel nsinject-).
+#
+# v73 CONNTRACK ZONE (akar masalah NSDNS antre/reconnect padahal
+# SlowDNS standar bagus di VPS yang sama): tabel nat hanya dievaluasi
+# pada paket PERTAMA sebuah flow conntrack. Resolver yang memakai
+# ulang socket sumber yang sama (IP:port sama) untuk query standar
+# dan query NSDNS ke VPS:53 membentuk SATU flow, jadi backend tujuan
+# ter-pin oleh query pertama sampai flow kedaluwarsa -- dan query
+# berikutnya (termasuk retry/reconnect klien) terus me-refresh flow
+# itu, jadi pin tidak pernah lepas selama klien mencoba. Hasilnya
+# query NSDNS nyasar ke dnstt :5300 (atau sebaliknya) dan sesi antre
+# penuh lalu reconnect berulang, sementara mode yang ter-pin tetap
+# bagus. Perbaikan: query berlabel nsinject- diberi conntrack zone 2
+# di raw PREROUTING (sebelum lookup conntrack) dan balasannya dari
+# sport 15354 diberi zone 2 di raw OUTPUT, sehingga tuple yang sama
+# menjadi dua flow terpisah dan masing-masing di-REDIRECT ke backend
+# yang benar per paket. Bila kernel/iptables tidak mendukung CT
+# --zone, aturan lama tetap dipasang (fallback, NSDNS_ZONE=0).
+#
+# v76 (18 Des 2026, sesudah v75 terpasang tetapi DoH eksternal tetap
+# NXDOMAIN/SERVFAIL dan handshake timeout semua resolver):
+#   * PREROUTING chain kini DNAT ke 127.0.0.1:5300 / 127.0.0.1:15354
+#     (bukan REDIRECT). REDIRECT memilih IP primer interface masuk;
+#     di VPS dengan IP tambahan/rp_filter ketat balasan bisa kembali
+#     dari alamat yang tidak diharapkan resolver. DNAT loopback +
+#     un-NAT conntrack deterministik: backend bind semua interface,
+#     balasan selalu tampak dari IP publik:53 yang ditanya resolver.
+#     Syaratnya net.ipv4.conf.all.route_localnet=1 (dipasang di sini,
+#     runtime + persist) supaya paket DNAT-ke-loopback dari interface
+#     luar tidak dibuang sebagai martian. INPUT menerima loopback
+#     (-i lo dan -d 127.0.0.1) untuk kedua port backend.
+#   * Backend iptables dideteksi (nf_tables vs legacy) dan dicatat
+#     (IPTABLES_BACKEND=). Aturan SLOWDNS_MERGED basi di backend
+#     LAIN (iptables-legacy vs iptables-nft) dibersihkan: dua backend
+#     sama-sama hook PREROUTING, aturan basi di backend lain bisa
+#     menang lebih dulu dan membelokkan query ke REDIRECT lama.
+#   * ufw/firewalld yang aktif dibuka untuk UDP 53/5300/15354;
+#     ruleset nft mentah yang men-drop UDP 53 terdeteksi dan, bila
+#     chain inet filter input ada, diberi accept di posisi atas.
+#   * `status` menjalankan probe DNS nyata (media/ns-slowdns-probe)
+#     + counter paket chain; apply gagal (exit nonzero) bila
+#     verifikasi akhir SLOWDNS_RULES_OK=0.
+#
+# v79 (19 Des 2026): apex NOERROR + nsinject- --icase, TETAPI tiga
+# tujuan DNAT berbeda (5354/15354/5300) dipilih string-match.
+#
+# v80 (19 Des 2026, ns-xmc7 timeout padahal backend hidup): akar
+# pinning conntrack yang sama seperti catatan v73 di atas, kini
+# dengan tiga backend. Resolver operator/Cloudflare/AdGuard memakai
+# ulang tuple sumber yang sama: query pertama (apex -> :5354 atau
+# nsinject- -> :15354) mem-pin flow, poll SlowDNS standar berikutnya
+# dari tuple sama tidak dievaluasi ulang string-match dan nyasar
+# relay apex python (timeout 4 dtk) / dibuang NSDNS -> handshake
+# timeout + SERVFAIL. Google tuple-nya bervariasi -> terlihat sehat.
+# CT --zone tidak dipasang lagi (v75 terbukti merusak).
+# Perbaikan: SATU tujuan DNAT saja, UDP 53 -> 127.0.0.1:5353
+# ns-dns-demux (Go). Pinning tidak berbahaya; demux routing SETIAP
+# paket per QNAME: apex persis dijawab NOERROR inline, label
+# nsinject- (case-insensitive) -> NSDNS :15354, lain -> dnstt :5300.
+#
+# v81 (19 Des 2026, VPS fresh p9kp UDP53 blackhole): DNAT ke demux
+# TIDAK PERNAH dipasang bila demux tidak listen di :5353. Dulu paket
+# fresh tidak membawa material NSDNS, install-nsdns berhenti sebelum
+# memasang demux, tetapi rules-apply tetap DNAT UDP 53 -> :5353 kosong
+# sehingga authoritative tidak menjawab sama sekali (SERVFAIL).
+# Sekarang ensure_demux memasang+enable demux dari payload staging
+# tanpa syarat (terpisah dari NSDNS), menunggu listen, dan bila tetap
+# tidak listen: jump+DNAT dicabut, SLOWDNS_DEMUX_OK=0,
+# SLOWDNS_RULES_OK=0, exit nonzero. Tidak ada blackhole diam.
+#
+# Pakai: ns-slowdns-rules-apply [apply|remove|status]
+set -euo pipefail
+
+# v75: serialisasi. ExecStartPre slowdns + nsdns + slowdns-rules bisa
+# jalan BERSAMAAN (restart/update/boot): tanpa kunci, dua proses apply
+# saling flush chain/hapus jump dan hasil akhir bisa chain kosong atau
+# jump PREROUTING hilang -> UDP 53 jatuh ke listener lokal (NXDOMAIN)
+# dan SlowDNS standar + NSDNS sama-sama timeout. flock membuat apply
+# antre; proses kedua mengulang apply idempotent sesudah yang pertama.
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"${NS_RULES_LOCK:-/run/ns-slowdns-rules.lock}" 2>/dev/null \
+        || exec 9>/tmp/ns-slowdns-rules.lock
+    flock -w 60 9 || true
+fi
+
+LISTEN="${SLOWDNS_LISTEN_PORT:-5300}"
+CHAIN="SLOWDNS_MERGED"
+NSDNS_PORT=15354
+APEX_PORT=5354
+DEMUX_PORT=5353
+# Path/binary bisa di-override env (pengujian mock): NS_IPTABLES,
+# NS_IP6TABLES, SLOWDNS_NSDOMAIN_FILE, NSDNS_NSDOMAIN_FILE,
+# SLOWDNS_MERGED_MARKER, NS_SLOWDNS_PROBE, NS_SYSCTL_DIR.
+IPT="${NS_IPTABLES:-iptables}"
+IP6T="${NS_IP6TABLES:-ip6tables}"
+SLOWDNS_NSDOMAIN_FILE="${SLOWDNS_NSDOMAIN_FILE:-/etc/slowdns/nsdomain}"
+SLOWDNS_HC_DOMAIN_FILE="${SLOWDNS_HC_DOMAIN_FILE:-/etc/slowdns/hc-domain}"
+SLOWDNS_XRAY_DOMAIN_FILE="${SLOWDNS_XRAY_DOMAIN_FILE:-/etc/slowdns/xray-domain}"
+NSDNS_NSDOMAIN_FILE="${NSDNS_NSDOMAIN_FILE:-/etc/nsdns/nsdomain}"
+SLOWDNS_MERGED_MARKER="${SLOWDNS_MERGED_MARKER:-/etc/slowdns/merged}"
+IPTABLES_BACKEND="unknown"
+slowdns_configured() { [[ -s "$SLOWDNS_NSDOMAIN_FILE" || -f "$SLOWDNS_MERGED_MARKER" ]]; }
+nsdns_configured() { [[ -s "$NSDNS_NSDOMAIN_FILE" ]]; }
+NSDNS_ZONE_ID=2
+NSDNS_ZONE_OK=0
+
+say() { printf '%s\n' "$*"; }
+
+# --- v81: demux wajib listen sebelum DNAT -------------------------------
+DEMUX_OK=0
+DEMUX_BIN="${NS_DEMUX_BIN:-/usr/local/sbin/ns-dns-demux}"
+DEMUX_UNIT="${NS_DEMUX_UNIT:-/etc/systemd/system/ns-dns-demux.service}"
+udp_listen() {
+    python3 - "$1" <<'PYEOF' 2>/dev/null
+import sys
+port = "%04X" % int(sys.argv[1])
+for path in ("/proc/net/udp", "/proc/net/udp6"):
+    try:
+        lines = open(path).read().splitlines()[1:]
+    except OSError:
+        continue
+    for line in lines:
+        f = line.split()
+        if len(f) > 3 and f[1].rsplit(":", 1)[-1] == port and f[3] == "07":
+            sys.exit(0)
+sys.exit(1)
+PYEOF
+}
+install_demux_from_payload() {
+    local arch cand src_bin="" src_unit=""
+    case "$(uname -m)" in
+        x86_64|amd64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *) say "PERINGATAN: arsitektur $(uname -m) tidak punya binary ns-dns-demux."; return 1 ;;
+    esac
+    for cand in "${NS_DEMUX_PAYLOAD_DIR:-}" \
+                "$(dirname "$0")/../media" \
+                "$(dirname "$0")/media" \
+                /usr/local/lib/ns-tunneling/panel-vip/media \
+                /usr/local/lib/ns-tunneling/slowdns-merged/media; do
+        [[ -n "$cand" ]] || continue
+        if [[ -s "$cand/ns-dns-demux-linux-$arch" && -s "$cand/ns-dns-demux.service" ]]; then
+            src_bin="$cand/ns-dns-demux-linux-$arch"
+            src_unit="$cand/ns-dns-demux.service"
+            break
+        fi
+    done
+    [[ -n "$src_bin" ]] || return 1
+    mkdir -p "$(dirname "$DEMUX_BIN")" "$(dirname "$DEMUX_UNIT")" 2>/dev/null || return 1
+    install -o root -g root -m 0755 "$src_bin" "$DEMUX_BIN" 2>/dev/null || return 1
+    install -o root -g root -m 0644 "$src_unit" "$DEMUX_UNIT" 2>/dev/null || return 1
+    say "[OK] ns-dns-demux ($arch) dipasang dari payload $src_bin (tanpa syarat NSDNS)."
+    return 0
+}
+ensure_demux() {
+    DEMUX_OK=0
+    if ! slowdns_configured && ! nsdns_configured; then
+        DEMUX_OK=1
+        return 0
+    fi
+    if [[ "${NS_DEMUX_LISTEN_CHECK:-}" == "skip" ]]; then
+        # Hanya pengujian mock lama; jangan dipakai di VPS.
+        DEMUX_OK=1
+        say "SLOWDNS_DEMUX_OK=1 (cek listen dilewati: NS_DEMUX_LISTEN_CHECK=skip, hanya pengujian)"
+        return 0
+    fi
+    if udp_listen "$DEMUX_PORT"; then
+        DEMUX_OK=1
+        say "SLOWDNS_DEMUX_OK=1 (ns-dns-demux listen UDP :$DEMUX_PORT)"
+        return 0
+    fi
+    say "PERINGATAN: ns-dns-demux TIDAK listen di UDP :$DEMUX_PORT; memasang+menjalankan demux dulu, DNAT belum dipasang."
+    install_demux_from_payload || true
+    local _ctl="${NS_SYSTEMCTL:-systemctl}"
+    if command -v "$_ctl" >/dev/null 2>&1 && [[ -f "$DEMUX_UNIT" ]]; then
+        "$_ctl" daemon-reload >/dev/null 2>&1 || true
+        "$_ctl" enable ns-dns-demux.service >/dev/null 2>&1 || true
+        "$_ctl" restart ns-dns-demux.service >/dev/null 2>&1 \
+            || "$_ctl" start ns-dns-demux.service >/dev/null 2>&1 || true
+        systemctl disable --now ns-dns-apex.service >/dev/null 2>&1 || true
+    fi
+    local _i
+    for _i in 1 2 3 4 5; do
+        if udp_listen "$DEMUX_PORT"; then
+            DEMUX_OK=1
+            say "SLOWDNS_DEMUX_OK=1 (ns-dns-demux listen UDP :$DEMUX_PORT sesudah dipasang/di-restart)"
+            return 0
+        fi
+        sleep 1
+    done
+    say "[GAGAL] ns-dns-demux tetap tidak listen di UDP :$DEMUX_PORT. DNAT UDP 53 TIDAK dipasang supaya tidak blackhole; periksa: systemctl status ns-dns-demux; journalctl -u ns-dns-demux -n 50; ss -ulnp | grep $DEMUX_PORT"
+    say "SLOWDNS_DEMUX_OK=0"
+    return 1
+}
+
+need_iptables() {
+    command -v "$IPT" >/dev/null 2>&1 || apt-get install -y iptables >/dev/null 2>&1
+    command -v "$IPT" >/dev/null 2>&1 || { say "Error: iptables tidak ada (apt install -y iptables)"; exit 1; }
+}
+
+# Hapus semua kemunculan aturan yang sama di tabel nat (idempotent).
+del_rule_nat() {
+    while "$IPT" -t nat -C "$@" 2>/dev/null; do
+        "$IPT" -t nat -D "$@" 2>/dev/null || break
+    done
+}
+
+# Hapus semua rule NOTRACK/CT --notrack untuk UDP 53 di tabel raw.
+# Daftar aturan dibaca lewat `iptables -t raw -S <chain>`; tiap baris
+# `-A <chain> <spesifikasi>` yang cocok (port 53 + target NOTRACK)
+# dihapus per spesifikasi persis. Ini menangkap varian ber-qualifier
+# (-i/-d/-s, `-j CT --notrack`) yang lolos dari cek exact-match.
+# Hanya baris `-A` diproses; policy (-P) dan chain (-N) dilewati.
+# Rule lain (port/target berbeda) tidak disentuh.
+clean_notrack() {
+    local chain port_opt line spec
+    for chain in PREROUTING OUTPUT; do
+        if [[ "$chain" == PREROUTING ]]; then
+            port_opt="--dport 53"
+        else
+            port_opt="--sport 53"
+        fi
+        while IFS= read -r line; do
+            case "$line" in
+                "-A $chain "*) ;;
+                *) continue ;;
+            esac
+            spec="${line#-A $chain }"
+            case "$spec" in
+                *"$port_opt"*) ;;
+                *) continue ;;
+            esac
+            case "$spec" in
+                *"-j NOTRACK"*|*"-j CT --notrack"*) ;;
+                *) continue ;;
+            esac
+            # Word-split disengaja: spesifikasi iptables tidak mengandung
+            # spasi di dalam satu token.
+            # shellcheck disable=SC2086
+            "$IPT" -t raw -D "$chain" $spec 2>/dev/null || true
+        done < <("$IPT" -t raw -S "$chain" 2>/dev/null || true)
+    done
+}
+
+# ---- v76: backend iptables, backend lain, ufw/firewalld/nft -----------
+# Kernel menjalankan hook PREROUTING dari iptables-nft DAN
+# iptables-legacy bila keduanya punya aturan. Aturan harus tinggal di
+# backend binary `iptables` yang aktif, dan sisa SLOWDNS_MERGED /
+# REDIRECT-DNAT langsung :53 di backend lain dibersihkan supaya tidak
+# ada dua pembelokan yang berebut paket pertama sebuah flow.
+detect_backend() {
+    local ver=""
+    ver="$("$IPT" --version 2>/dev/null || true)"
+    case "$ver" in
+        *nf_tables*) IPTABLES_BACKEND="nf_tables" ;;
+        *legacy*)    IPTABLES_BACKEND="legacy" ;;
+        *)           IPTABLES_BACKEND="unknown" ;;
+    esac
+    say "IPTABLES_BACKEND=$IPTABLES_BACKEND"
+    say "IPTABLES_VERSION=${ver:-tidak-terbaca}"
+}
+
+clean_other_backend() {
+    local other="" line spec
+    case "$IPTABLES_BACKEND" in
+        nf_tables) other="iptables-legacy" ;;
+        legacy)    other="iptables-nft" ;;
+        *) say "IPTABLES_OTHER_BACKEND=unknown-backend"; return 0 ;;
+    esac
+    if ! command -v "$other" >/dev/null 2>&1; then
+        say "IPTABLES_OTHER_BACKEND=$other:absent"
+        return 0
+    fi
+    # Binary lain yang ternyata file yang sama: tidak ada backend kedua.
+    if [[ "$(readlink -f "$(command -v "$other")" 2>/dev/null)" == \
+          "$(readlink -f "$(command -v "$IPT")" 2>/dev/null)" ]]; then
+        say "IPTABLES_OTHER_BACKEND=$other:same-binary"
+        return 0
+    fi
+    local found=0
+    if "$other" -t nat -S PREROUTING 2>/dev/null | grep -q "$CHAIN"; then found=1; fi
+    if "$other" -t nat -S "$CHAIN" >/dev/null 2>&1; then found=1; fi
+    if [[ "$found" == "0" ]]; then
+        say "IPTABLES_OTHER_BACKEND=$other:clean"
+        return 0
+    fi
+    say "PERINGATAN: aturan $CHAIN basi ada di backend lain ($other); dibersihkan supaya hanya backend $IPTABLES_BACKEND yang membelokkan UDP 53."
+    while "$other" -t nat -C PREROUTING -j "$CHAIN" 2>/dev/null; do
+        "$other" -t nat -D PREROUTING -j "$CHAIN" 2>/dev/null || break
+    done
+    while "$other" -t nat -C PREROUTING -p udp --dport 53 -j "$CHAIN" 2>/dev/null; do
+        "$other" -t nat -D PREROUTING -p udp --dport 53 -j "$CHAIN" 2>/dev/null || break
+    done
+    # Aturan langsung lama :53 -> 5300/15354 di PREROUTING backend lain.
+    while IFS= read -r line; do
+        case "$line" in "-A PREROUTING "*) ;; *) continue ;; esac
+        spec="${line#-A PREROUTING }"
+        case "$spec" in
+            *"--dport 53"*"REDIRECT"*"--to-ports $LISTEN"*|\
+            *"--dport 53"*"REDIRECT"*"--to-ports $NSDNS_PORT"*|\
+            *"--dport 53"*"DNAT"*"127.0.0.1:$LISTEN"*|\
+            *"--dport 53"*"DNAT"*"127.0.0.1:$NSDNS_PORT"*)
+                # shellcheck disable=SC2086
+                "$other" -t nat -D PREROUTING $spec 2>/dev/null || true ;;
+        esac
+    done < <("$other" -t nat -S PREROUTING 2>/dev/null || true)
+    "$other" -t nat -F "$CHAIN" 2>/dev/null || true
+    "$other" -t nat -X "$CHAIN" 2>/dev/null || true
+    zone_del "$other"
+    say "IPTABLES_OTHER_BACKEND=$other:cleaned"
+}
+
+# ufw/firewalld aktif dengan policy deny akan men-drop UDP 53 sebelum
+# DNAT sempat bekerja (nat PREROUTING jalan, filter INPUT tetap drop
+# paket hasil DNAT ke 127.0.0.1:5300/15354). Buka portnya di sana juga.
+open_host_firewall() {
+    local ports="53" p
+    slowdns_configured && ports="$ports $LISTEN"
+    nsdns_configured && ports="$ports $NSDNS_PORT"
+    { slowdns_configured || nsdns_configured; } && ports="$ports $DEMUX_PORT"
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+        for p in $ports; do ufw allow "$p/udp" >/dev/null 2>&1 || true; done
+        say "UFW_UDP53=allowed (port UDP $ports)"
+    else
+        say "UFW_UDP53=inactive-or-absent"
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        for p in $ports; do
+            firewall-cmd --add-port="$p/udp" >/dev/null 2>&1 || true
+            firewall-cmd --permanent --add-port="$p/udp" >/dev/null 2>&1 || true
+        done
+        # Sengaja TANPA --reload: reload firewalld bisa membuang aturan
+        # iptables yang baru dipasang di atas.
+        say "FIREWALLD_UDP53=allowed (port UDP $ports, runtime+permanent, tanpa reload)"
+    else
+        say "FIREWALLD_UDP53=inactive-or-absent"
+    fi
+    # Ruleset nft mentah: bila iptables sudah nf_tables, aturan kita
+    # memang di nft. Bila legacy tetapi ada chain inet filter input
+    # ber-policy drop / rule drop UDP 53, accept iptables-legacy saja
+    # tidak cukup; sisipkan accept nft di atas.
+    if ! command -v nft >/dev/null 2>&1; then
+        say "NFT_UDP53=absent"
+        return 0
+    fi
+    local chain_dump=""
+    chain_dump="$(nft list chain inet filter input 2>/dev/null || true)"
+    if [[ -z "$chain_dump" ]]; then
+        say "NFT_UDP53=no-inet-filter-input"
+        return 0
+    fi
+    if printf '%s' "$chain_dump" | grep -qE 'policy drop|udp dport (53|5300|15354).*drop|drop.*udp dport'; then
+        say "PERINGATAN: ruleset nft inet filter input men-drop (policy/rule) yang bisa memblokir UDP 53/5300/15354."
+        if printf '%s' "$chain_dump" | grep -qE 'udp dport \{[^}]*53[^}]*\} accept'; then
+            say "NFT_UDP53_ACCEPT=already"
+        elif nft insert rule inet filter input udp dport "{ 53, $DEMUX_PORT, $LISTEN, $NSDNS_PORT }" accept 2>/dev/null; then
+            say "NFT_UDP53_ACCEPT=1"
+        else
+            say "NFT_UDP53_ACCEPT=0 (gagal menyisipkan accept nft; periksa: nft list ruleset)"
+        fi
+    else
+        say "NFT_UDP53=no-drop-detected"
+    fi
+}
+
+# DNAT ke 127.0.0.1 dari interface luar butuh route_localnet=1, kalau
+# tidak kernel membuangnya sebagai martian sebelum INPUT. Runtime +
+# persist sysctl.d; kegagalan dilaporkan, tidak diam.
+ensure_route_localnet() {
+    local dir="${NS_SYSCTL_DIR:-/etc/sysctl.d}" ok=0
+    if command -v sysctl >/dev/null 2>&1; then
+        sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null 2>&1 && ok=1
+    fi
+    if [[ "$(cat /proc/sys/net/ipv4/conf/all/route_localnet 2>/dev/null || echo 0)" == "1" ]]; then
+        ok=1
+    fi
+    mkdir -p "$dir" 2>/dev/null || true
+    printf '# NS panel v76: DNAT UDP 53 -> 127.0.0.1:5300/15354 (SlowDNS/NSDNS)\nnet.ipv4.conf.all.route_localnet = 1\n' \
+        > "$dir/99-ns-slowdns-dnat.conf" 2>/dev/null || true
+    say "SLOWDNS_ROUTE_LOCALNET=$ok"
+}
+
+# ---- bebaskan UDP 53 dari stub listener systemd-resolved (v9) ----
+# Stub listener resolved (127.0.0.53:53 dan 127.0.0.54:53 di Ubuntu
+# 24.04) membuat cek-transport langkah 6 GAGAL dan menimbulkan keraguan
+# apakah paket terowongan sampai ke dnstt. Matikan HANYA stub
+# listener-nya (DNSStubListener=no) — systemd-resolved sendiri TIDAK
+# dimatikan, supaya resolusi DNS VPS tetap jalan.
+# Idempotent + aman: hanya mengubah bila stub masih aktif, backup
+# sekali (tidak menimpa backup lama), restart hanya bila config
+# berubah dan service sedang aktif. Setelah stub mati, /etc/resolv.conf
+# yang tadinya menunjuk ke stub (127.0.0.53) diperbaiki supaya DNS VPS
+# tetap berfungsi (lihat fix_resolv_after_stub).
+# Dipanggil tiap apply (installer, boot, ExecStartPre dnstt) — aman
+# karena no-op bila sudah benar.
+# Path bisa di-override env (pengujian): SLOWDNS_RESOLVED_CONF,
+# SLOWDNS_RESOLV_CONF, SLOWDNS_RESOLVE_RUNDIR.
+free_udp53_resolved() {
+    local conf="${SLOWDNS_RESOLVED_CONF:-/etc/systemd/resolved.conf}"
+    local resolv_conf="${SLOWDNS_RESOLV_CONF:-/etc/resolv.conf}"
+    local run_dir="${SLOWDNS_RESOLVE_RUNDIR:-/run/systemd/resolve}"
+    # Tidak ada systemd-resolved -> tidak ada yang dibebaskan.
+    if ! command -v systemctl >/dev/null 2>&1; then
+        say "  systemd-resolved: systemctl tidak ada, dilewati."
+        return 0
+    fi
+    if [[ ! -f "$conf" && ! -f /lib/systemd/system/systemd-resolved.service && ! -f /usr/lib/systemd/system/systemd-resolved.service && ! -f /etc/systemd/system/systemd-resolved.service ]]; then
+        say "  systemd-resolved: tidak terpasang, dilewati."
+        return 0
+    fi
+    # Sudah nonaktif? -> tidak ada yang diubah, tidak ada restart.
+    if [[ -f "$conf" ]] && grep -qE '^[[:space:]]*DNSStubListener=no[[:space:]]*$' "$conf" 2>/dev/null; then
+        say "  systemd-resolved: stub listener sudah nonaktif (DNSStubListener=no)."
+        return 0
+    fi
+    # Backup sekali (jangan timpa backup lama).
+    if [[ -f "$conf" && ! -f "$conf.slowdns-bak" ]]; then
+        cp -a "$conf" "$conf.slowdns-bak" 2>/dev/null || true
+    fi
+    # Set DNSStubListener=no: ganti baris yang ada (berkomentar/tidak),
+    # atau tambahkan di bawah [Resolve] (atau buat section bila tidak ada).
+    mkdir -p "$(dirname "$conf")"
+    if [[ -f "$conf" ]] && grep -qE '^[[:space:]]*#?[[:space:]]*DNSStubListener=' "$conf"; then
+        sed -i -E 's|^[[:space:]]*#?[[:space:]]*DNSStubListener=.*|DNSStubListener=no|' "$conf"
+    elif [[ -f "$conf" ]] && grep -qE '^\[Resolve\]' "$conf"; then
+        sed -i -E '/^\[Resolve\]/a DNSStubListener=no' "$conf"
+    else
+        { [[ -f "$conf" ]] && cat "$conf"; printf '[Resolve]\nDNSStubListener=no\n'; } > "$conf.new" && mv -f "$conf.new" "$conf"
+    fi
+    say "  systemd-resolved: DNSStubListener=no ditulis ke $conf."
+    # Restart hanya bila service sedang aktif (bila tidak aktif, stub
+    # memang tidak mendengarkan; config berlaku saat service start).
+    if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+        if systemctl restart systemd-resolved 2>/dev/null; then
+            say "  systemd-resolved: service di-restart."
+        else
+            say "  PERINGATAN: gagal restart systemd-resolved — stub mungkin masih mendengarkan UDP 53."
+        fi
+    else
+        say "  systemd-resolved: service tidak aktif, restart dilewati (config berlaku saat start)."
+    fi
+    # /etc/resolv.conf yang menunjuk ke stub (127.0.0.53) harus diperbaiki,
+    # kalau tidak DNS VPS rusak setelah stub mati.
+    fix_resolv_after_stub "$resolv_conf" "$run_dir"
+    # Verifikasi: UDP 53 bebas dari listener lain (selain dnstt 5300)?
+    # Bila masih ada, tampilkan peringatan yang jelas (bukan diam).
+    if command -v ss >/dev/null 2>&1; then
+        local other53
+        other53="$(ss -ulnp 2>/dev/null | grep -E ':53[[:space:]]' | grep -v '0\.0\.0\.0:5300' || true)"
+        if [[ -n "$other53" ]]; then
+            say "  PERINGATAN: UDP 53 masih dipakai proses lain setelah stub dimatikan:"
+            say "    $other53"
+            say "    Periksa: ss -ulnp | grep ':53 ' — matikan/pindahkan proses itu bila bentrok dengan dnstt."
+        else
+            say "  UDP 53 bebas dari listener lain."
+        fi
+    fi
+}
+
+# Perbaiki /etc/resolv.conf setelah stub listener dimatikan.
+# Hanya menyentuh bila resolv.conf bergantung pada stub (symlink ke
+# stub-resolv.conf, atau file biasa yang hanya berisi 127.0.0.53).
+# Target: /run/systemd/resolve/resolv.conf (upstream asli yang dikelola
+# resolved) bila ada dan berisi nameserver; kalau tidak, tulis statis
+# 8.8.8.8 + 1.1.1.1. TIDAK PERNAH menulis kredensial; hanya nameserver.
+fix_resolv_after_stub() {
+    local resolv_conf="$1" run_dir="$2"
+    local upstream=""
+    if [[ -s "$run_dir/resolv.conf" ]] && grep -qE '^[[:space:]]*nameserver[[:space:]]+' "$run_dir/resolv.conf" 2>/dev/null; then
+        upstream="$run_dir/resolv.conf"
+    fi
+    if [[ -L "$resolv_conf" ]]; then
+        local target
+        target="$(readlink "$resolv_conf" || true)"
+        case "$target" in
+            *stub-resolv.conf*)
+                if [[ -n "$upstream" ]]; then
+                    ln -sf "$upstream" "$resolv_conf"
+                    say "  /etc/resolv.conf dialihkan dari stub ke $upstream (upstream asli)."
+                else
+                    rm -f "$resolv_conf"
+                    printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > "$resolv_conf"
+                    say "  /etc/resolv.conf ditulis statis (8.8.8.8 + 1.1.1.1) — upstream resolved tidak terbaca."
+                fi
+                ;;
+            *) ;; # symlink ke tempat lain: biarkan.
+        esac
+    elif [[ -f "$resolv_conf" ]] && grep -qE '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$)' "$resolv_conf"; then
+        sed -i -E '/^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$)/d' "$resolv_conf"
+        if ! grep -qE '^[[:space:]]*nameserver[[:space:]]+' "$resolv_conf" 2>/dev/null; then
+            if [[ -n "$upstream" ]]; then
+                grep -E '^[[:space:]]*nameserver[[:space:]]+' "$upstream" >> "$resolv_conf"
+                say "  /etc/resolv.conf: nameserver 127.0.0.53 diganti dari $upstream."
+            else
+                printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' >> "$resolv_conf"
+                say "  /etc/resolv.conf: nameserver 127.0.0.53 diganti statis (8.8.8.8 + 1.1.1.1)."
+            fi
+        else
+            say "  /etc/resolv.conf: baris nameserver 127.0.0.53 dihapus (nameserver lain tetap ada)."
+        fi
+    fi
+    # Verifikasi akhir: harus ada nameserver selain 127.0.0.53.
+    if [[ -f "$resolv_conf" ]]; then
+        local non_stub=""
+        non_stub="$(grep -E '^[[:space:]]*nameserver[[:space:]]+' "$resolv_conf" 2>/dev/null | grep -vE 'nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$)' || true)"
+        if [[ -z "$non_stub" ]]; then
+            say "  PERINGATAN: /etc/resolv.conf tidak berisi nameserver non-stub — DNS VPS bisa rusak. Periksa manual."
+        fi
+    fi
+}
+
+# --- v73: conntrack zone NSDNS (lihat header) -----------------------------
+# $1 = binary iptables/ip6tables. Hapus semua kemunculan aturan zone
+# NSDNS (idempotent), lalu pasang lagi bila diminta.
+zone_del() {
+    local ipt="$1"
+    while "$ipt" -t raw -C PREROUTING -p udp --dport 53 -m string --string "nsinject-" --algo bm -j CT --zone "$NSDNS_ZONE_ID" 2>/dev/null; do
+        "$ipt" -t raw -D PREROUTING -p udp --dport 53 -m string --string "nsinject-" --algo bm -j CT --zone "$NSDNS_ZONE_ID" 2>/dev/null || break
+    done
+    while "$ipt" -t raw -C OUTPUT -p udp --sport "$NSDNS_PORT" -j CT --zone "$NSDNS_ZONE_ID" 2>/dev/null; do
+        "$ipt" -t raw -D OUTPUT -p udp --sport "$NSDNS_PORT" -j CT --zone "$NSDNS_ZONE_ID" 2>/dev/null || break
+    done
+}
+
+# v75: CT --zone DICABUT. Di lapangan (panel v74, 18 Des 2026) sesudah
+# zone aktif, handshake SlowDNS standar VX dan NSDNS HC sama-sama
+# timeout di semua resolver dan authoritative menjawab NXDOMAIN --
+# balasan REDIRECT tidak kembali utuh ke resolver. Routing kembali ke
+# cara terbukti pra-v73 (satu flow conntrack, REDIRECT per label di
+# chain). zone_add kini hanya MEMBERSIHKAN aturan zone v73 yang masih
+# terpasang di VPS dan selalu gagal (NSDNS_ZONE=0 = routing lama).
+zone_add() {
+    local ipt="$1"
+    zone_del "$ipt"
+    return 1
+}
+
+# Cermin IPv6 (v73): dulu hanya iptables v4, jadi query resolver yang
+# datang lewat AAAA/IPv6 ke :53 tidak pernah di-redirect (timeout),
+# sementara jalur v4 normal. Hanya bila VPS punya IPv6 global dan
+# ip6tables NAT tersedia; semua kegagalan di sini non-fatal.
+# --- v79: apex delegasi + routing case-insensitive -----------------------
+# Daftar apex delegasi yang dikonfigurasi (unik, lowercase).
+apex_domains() {
+    local f d
+    for f in "$SLOWDNS_NSDOMAIN_FILE" "$SLOWDNS_HC_DOMAIN_FILE" \
+             "$SLOWDNS_XRAY_DOMAIN_FILE" "$NSDNS_NSDOMAIN_FILE"; do
+        [[ -s "$f" ]] || continue
+        d="$(head -n1 "$f" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+        d="${d%.}"
+        [[ -n "$d" ]] && printf '%s\n' "$d"
+    done | awk '!seen[$0]++'
+}
+# QNAME wire domain sebagai hex (label-length + label + 00).
+apex_hex() {
+    local domain="$1" label hex=""
+    local IFS='.'
+    # shellcheck disable=SC2206
+    local labels=($domain)
+    unset IFS
+    for label in "${labels[@]}"; do
+        [[ -n "$label" ]] || continue
+        hex="${hex}$(printf '%02x' "${#label}")$(printf '%s' "$label" | od -An -tx1 | tr -d ' \n')"
+    done
+    printf '%s00' "$hex"
+}
+# v80: SATU aturan DNAT ke demux. Tidak ada string-match, tidak ada
+# tujuan berbeda per QNAME di tabel nat (pinning conntrack aman).
+# $1=binary iptables, $2=prefix tujuan (127.0.0.1 atau [::1]).
+add_chain_rules() {
+    local ipt="$1" dest="$2"
+    if slowdns_configured || nsdns_configured; then
+        "$ipt" -t nat -A "$CHAIN" -p udp --dport 53 \
+            -j DNAT --to-destination "$dest:$DEMUX_PORT" 2>/dev/null || true
+    fi
+}
+
+apply_rules6() {
+    command -v "$IP6T" >/dev/null 2>&1 || return 0
+    ip -6 addr show scope global 2>/dev/null | grep -q 'inet6' || return 0
+    "$IP6T" -t nat -nL "$CHAIN" >/dev/null 2>&1 || "$IP6T" -t nat -N "$CHAIN" 2>/dev/null || return 0
+    "$IP6T" -t nat -F "$CHAIN" 2>/dev/null || return 0
+    # v76: DNAT ke ::1 (cermin DNAT 127.0.0.1 di v4); backend Go bind
+    # :5300/:15354 semua interface termasuk IPv6 loopback.
+    # v79: apex offset 60 (40 IPv6+8 UDP+12 DNS) + nsinject- --icase.
+    add_chain_rules "$IP6T" "[::1]"
+    if nsdns_configured; then
+        zone_add "$IP6T" || true
+    else
+        zone_del "$IP6T"
+    fi
+    while "$IP6T" -t nat -C PREROUTING -j "$CHAIN" 2>/dev/null; do
+        "$IP6T" -t nat -D PREROUTING -j "$CHAIN" 2>/dev/null || break
+    done
+    "$IP6T" -t nat -I PREROUTING 1 -j "$CHAIN" 2>/dev/null || true
+    "$IP6T" -C INPUT -p udp --dport 53 -j ACCEPT 2>/dev/null || "$IP6T" -I INPUT -p udp --dport 53 -j ACCEPT 2>/dev/null || true
+    "$IP6T" -C INPUT -i lo -p udp --dport "$LISTEN" -j ACCEPT 2>/dev/null || "$IP6T" -I INPUT -i lo -p udp --dport "$LISTEN" -j ACCEPT 2>/dev/null || true
+    if nsdns_configured; then
+        "$IP6T" -C INPUT -i lo -p udp --dport "$NSDNS_PORT" -j ACCEPT 2>/dev/null || "$IP6T" -I INPUT -i lo -p udp --dport "$NSDNS_PORT" -j ACCEPT 2>/dev/null || true
+    fi
+    "$IP6T" -C INPUT -i lo -p udp --dport "$DEMUX_PORT" -j ACCEPT 2>/dev/null || "$IP6T" -I INPUT -i lo -p udp --dport "$DEMUX_PORT" -j ACCEPT 2>/dev/null || true
+    say "  IPv6: aturan SlowDNS/NSDNS cermin DNAT ::1 terpasang (ip6tables)."
+}
+
+apply_rules() {
+    need_iptables
+    detect_backend
+    ensure_route_localnet
+
+    # v9: bebaskan UDP 53 dari stub listener systemd-resolved dulu,
+    # supaya tidak ada listener lain yang mengaburkan cek-transport.
+    # NS_SKIP_RESOLVED=1 hanya untuk pengujian mock.
+    if [[ "${NS_SKIP_RESOLVED:-0}" != "1" ]]; then
+        free_udp53_resolved
+    fi
+
+    # Chain: buat bila belum ada, lalu kosongkan (idempotent).
+    "$IPT" -t nat -nL "$CHAIN" >/dev/null 2>&1 || "$IPT" -t nat -N "$CHAIN" 2>/dev/null || true
+    "$IPT" -t nat -F "$CHAIN"
+
+    # v81: demux wajib listen SEBELUM DNAT. Bila tidak bisa hidup,
+    # cabut jump+DNAT (chain sudah dikosongkan) dan gagal keras:
+    # UDP 53 tidak boleh di-DNAT ke port kosong (blackhole p9kp).
+    if ! ensure_demux; then
+        del_rule_nat PREROUTING -j "$CHAIN"
+        del_rule_nat PREROUTING -p udp --dport 53 -j "$CHAIN"
+        clean_notrack
+        say "SLOWDNS_RULES_OK=0"
+        printf 'NSDNS_ZONE=%s\n' "$NSDNS_ZONE_OK"
+        return 1
+    fi
+
+    # v80: satu DNAT UDP 53 -> demux :5353 (routing per paket di
+    # ns-dns-demux). Lihat header + add_chain_rules.
+    add_chain_rules "$IPT" "127.0.0.1"
+
+    # PREROUTING: hapus jump lama (bentuk baru maupun lama), lalu
+    # pasang jump di posisi 1. Jump tanpa -p: chain hanya berisi
+    # DNAT UDP/53, trafik lain jatuh lewat chain tanpa efek.
+    del_rule_nat PREROUTING -j "$CHAIN"
+    del_rule_nat PREROUTING -p udp --dport 53 -j "$CHAIN"
+    "$IPT" -t nat -I PREROUTING 1 -j "$CHAIN"
+
+    # Anti-crash: NOTRACK raw UDP 53 (sisa installer HC lama) membuat
+    # DNAT di tabel nat tidak pernah terpakai. Dilepas.
+    clean_notrack
+
+    # v75/v76: CT --zone v73 tetap dicabut; zone_add hanya membersihkan.
+    NSDNS_ZONE_OK=0
+    if nsdns_configured; then
+        zone_add "$IPT" || true
+        say "  CT --zone v73 dicabut (v75/v76); routing NSDNS DNAT loopback."
+    else
+        zone_del "$IPT"
+    fi
+
+    # Backend lain + firewall host: sesudah aturan utama terpasang,
+    # bersihkan sisa backend lain dan buka ufw/firewalld/nft.
+    clean_other_backend
+    open_host_firewall
+
+    say "Aturan SlowDNS aktif v81: UDP 53 -> DNAT 127.0.0.1:${DEMUX_PORT} ns-dns-demux (apex NOERROR inline / nsinject- -> NSDNS :${NSDNS_PORT} / umum -> dnstt :${LISTEN}, routing per paket); PREROUTING saja, NOTRACK UDP 53 dibersihkan, backend $IPTABLES_BACKEND."
+    "$IPT" -C INPUT -p udp --dport 53 -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -p udp --dport 53 -j ACCEPT
+    # INPUT loopback untuk paket hasil DNAT: iif tetap interface luar
+    # walau daddr 127.0.0.1, jadi accept -d 127.0.0.1 DAN -i lo.
+    if slowdns_configured; then
+        "$IPT" -C INPUT -d 127.0.0.1 -p udp --dport "$LISTEN" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -d 127.0.0.1 -p udp --dport "$LISTEN" -j ACCEPT
+        "$IPT" -C INPUT -i lo -p udp --dport "$LISTEN" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -i lo -p udp --dport "$LISTEN" -j ACCEPT
+        "$IPT" -C INPUT -p udp --dport "$LISTEN" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -p udp --dport "$LISTEN" -j ACCEPT
+    fi
+    if nsdns_configured; then
+        "$IPT" -C INPUT -d 127.0.0.1 -p udp --dport "$NSDNS_PORT" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -d 127.0.0.1 -p udp --dport "$NSDNS_PORT" -j ACCEPT
+        "$IPT" -C INPUT -i lo -p udp --dport "$NSDNS_PORT" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -i lo -p udp --dport "$NSDNS_PORT" -j ACCEPT
+        "$IPT" -C INPUT -p udp --dport "$NSDNS_PORT" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -p udp --dport "$NSDNS_PORT" -j ACCEPT
+    fi
+    "$IPT" -C INPUT -d 127.0.0.1 -p udp --dport "$DEMUX_PORT" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -d 127.0.0.1 -p udp --dport "$DEMUX_PORT" -j ACCEPT
+    "$IPT" -C INPUT -i lo -p udp --dport "$DEMUX_PORT" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -i lo -p udp --dport "$DEMUX_PORT" -j ACCEPT
+    apply_rules6
+    # v80: buang flow conntrack UDP 53 lama yang ter-pin ke backend
+    # v79 (best effort; tanpa conntrack-tools flow kedaluwarsa
+    # sendiri <=~2 menit). Query berikutnya membuat flow baru ke demux.
+    if command -v conntrack >/dev/null 2>&1; then
+        conntrack -D -p udp --dport 53 >/dev/null 2>&1 || true
+        say "  Flow conntrack UDP 53 lama dibuang (anti pinning v79)."
+    fi
+    # Verifikasi akhir: jump PREROUTING + DNAT chain harus benar.
+    # Bila race/proses lain mengosongkannya, pasang ulang sekali.
+    verify_rules() {
+        local chain_dump
+        "$IPT" -t nat -C PREROUTING -j "$CHAIN" 2>/dev/null || return 1
+        chain_dump="$("$IPT" -t nat -S "$CHAIN" 2>/dev/null)" || return 1
+        # v80: wajib satu DNAT demux :5353, dan TIDAK ADA DNAT
+        # langsung ke backend lama (5354/15354/5300) di chain.
+        if slowdns_configured || nsdns_configured; then
+            [[ "${NS_DEMUX_LISTEN_CHECK:-}" == "skip" ]] || udp_listen "$DEMUX_PORT" || return 1
+            printf '%s\n' "$chain_dump" | grep -q "DNAT.*127.0.0.1:$DEMUX_PORT" || return 1
+            if printf '%s\n' "$chain_dump" | grep -qE "DNAT.*127\.0\.0\.1:($APEX_PORT|$NSDNS_PORT|$LISTEN)([^0-9]|$)"; then
+                return 1
+            fi
+        fi
+        return 0
+    }
+    local rules_ok=0
+    if verify_rules; then
+        rules_ok=1
+    else
+        say "PERINGATAN: verifikasi aturan SlowDNS gagal; memasang ulang jump+chain sekali lagi."
+        "$IPT" -t nat -F "$CHAIN" 2>/dev/null || true
+        add_chain_rules "$IPT" "127.0.0.1"
+        del_rule_nat PREROUTING -j "$CHAIN"
+        "$IPT" -t nat -I PREROUTING 1 -j "$CHAIN" || true
+        zone_del "$IPT"
+        verify_rules && rules_ok=1
+    fi
+    # Counter paket chain (bukti query melewati DNAT, bukan sekadar
+    # aturan ada). Dicetak sebelum baris mesin akhir.
+    say "SLOWDNS_RULES_COUNTERS_BEGIN"
+    "$IPT" -t nat -L "$CHAIN" -v -n 2>/dev/null | sed 's/^/  /' || say "  (chain $CHAIN tidak terbaca)"
+    say "SLOWDNS_RULES_COUNTERS_END"
+    say "SLOWDNS_DEMUX_OK=$DEMUX_OK"
+    say "SLOWDNS_RULES_OK=$rules_ok"
+    printf 'NSDNS_ZONE=%s\n' "$NSDNS_ZONE_OK"
+    # v76: kegagalan verifikasi adalah kegagalan apply (exit nonzero),
+    # bukan sukses diam. Service Restart=always akan mencoba lagi.
+    [[ "$rules_ok" == "1" ]]
+}
+
+remove_rules() {
+    need_iptables
+    detect_backend
+    del_rule_nat PREROUTING -j "$CHAIN"
+    del_rule_nat PREROUTING -p udp --dport 53 -j "$CHAIN"
+    "$IPT" -t nat -F "$CHAIN" 2>/dev/null || true
+    "$IPT" -t nat -X "$CHAIN" 2>/dev/null || true
+    zone_del "$IPT"
+    clean_other_backend
+    if command -v "$IP6T" >/dev/null 2>&1; then
+        while "$IP6T" -t nat -C PREROUTING -j "$CHAIN" 2>/dev/null; do
+            "$IP6T" -t nat -D PREROUTING -j "$CHAIN" 2>/dev/null || break
+        done
+        "$IP6T" -t nat -F "$CHAIN" 2>/dev/null || true
+        "$IP6T" -t nat -X "$CHAIN" 2>/dev/null || true
+        zone_del "$IP6T"
+    fi
+    say "Aturan SlowDNS dihapus."
+}
+
+status_rules() {
+    need_iptables
+    detect_backend
+    "$IPT" -t nat -S PREROUTING 2>/dev/null | grep -E 'dport 53|SLOWDNS_MERGED' || echo "(tidak ada aturan PREROUTING :53)"
+    "$IPT" -t nat -S "$CHAIN" 2>/dev/null || echo "(chain $CHAIN tidak ada)"
+    "$IPT" -t nat -L "$CHAIN" -v -n 2>/dev/null || echo "(counter chain $CHAIN tidak terbaca)"
+    "$IPT" -t raw -S PREROUTING 2>/dev/null | grep -E 'CT --zone' || echo "(tidak ada aturan conntrack zone NSDNS)"
+    "$IPT" -t raw -S OUTPUT 2>/dev/null | grep -E 'CT --zone' || true
+    "$IPT" -t nat -S OUTPUT 2>/dev/null | grep -E 'dport 53' || echo "(tidak ada aturan OUTPUT :53)"
+    if udp_listen "$DEMUX_PORT"; then
+        say "SLOWDNS_DEMUX_OK=1 (ns-dns-demux listen UDP :$DEMUX_PORT)"
+    else
+        say "SLOWDNS_DEMUX_OK=0 (ns-dns-demux TIDAK listen UDP :$DEMUX_PORT)"
+    fi
+    # v76: status = probe DNS nyata, bukan hanya daftar aturan.
+    local probe="" cand
+    for cand in "${NS_SLOWDNS_PROBE:-}" \
+                "$(dirname "$0")/ns-slowdns-probe" \
+                "$(dirname "$0")/../media/ns-slowdns-probe" \
+                /usr/local/sbin/ns-slowdns-probe \
+                /usr/local/lib/ns-tunneling/panel-vip/media/ns-slowdns-probe; do
+        [[ -n "$cand" && -x "$cand" ]] && { probe="$cand"; break; }
+    done
+    if [[ -n "$probe" ]]; then
+        NS_IPTABLES="$IPT" NS_PROBE_SLOWDNS_FILE="$SLOWDNS_NSDOMAIN_FILE" \
+            NS_PROBE_NSDNS_FILE="$NSDNS_NSDOMAIN_FILE" "$probe"
+        return $?
+    fi
+    say "PERINGATAN: ns-slowdns-probe tidak ditemukan; probe nyata tidak jalan."
+    say "SLOWDNS_PROBE_OK=0"
+    say "NSDNS_PROBE_OK=0"
+    say "SLOWDNS_RULES_OK=0"
+    return 1
+}
+
+case "${1:-apply}" in
+    apply)  apply_rules ;;
+    remove) remove_rules ;;
+    status) status_rules ;;
+    *) say "Pakai: $0 [apply|remove|status]"; exit 1 ;;
+esac

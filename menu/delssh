@@ -1,0 +1,83 @@
+#!/bin/bash
+R="\e[1;31m"
+G="\e[92;1m"
+Y="\e[33m"
+B="\e[36m"
+C="\e[36m"
+M="\e[32m"
+W="\e[37;1m"
+NC="\e[0m"
+# Helper tampilan bersama (ui-theme); bila tidak ada, pakai fallback di bawah.
+_UI_THEME=""
+for _ui_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+    [[ -f "$_ui_p" ]] && { _UI_THEME="$_ui_p"; break; }
+done
+[[ -n "$_UI_THEME" ]] && . "$_UI_THEME" || true
+unset _ui_p _UI_THEME
+# Fallback tampilan bila ui-theme tidak ditemukan (instalasi lama):
+# fungsi yang sama, gaya polos tanpa kotak. Script tetap jalan.
+if ! type ui_title >/dev/null 2>&1; then
+: "${FR:=\033[38;5;81m}"; : "${GD:=\033[38;5;114m}"; : "${TT:=\033[1;38;5;81m}"
+: "${NM:=\033[1;38;5;81m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+: "${GN:=\033[38;5;114m}"; : "${RD:=\033[38;5;196m}"; : "${GR:=\033[38;5;245m}"
+: "${R:=\033[1;31m}"; : "${G:=\033[92;1m}"; : "${NC:=\033[0m}"
+ui_title() { echo -e "${TT}$1${NC}"; }
+ui_end() { :; }
+ui_sep() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_bar_top() { ui_sep; }
+ui_bar_sep() { ui_sep; }
+ui_bar_bot() { ui_sep; }
+ui_section() { echo -e "${GD}▶ $1${NC}"; }
+ui_row() { echo -e " $1"; }
+ui_center() { echo -e " $1"; }
+ui_item() { if [[ "$1" == "0" || "$1" == "00" ]]; then printf '  %b[%2s]%b %s\n' "$RD" "$1" "$NC" "$2"; else printf '  %b[%2s]%b %s\n' "$NM" "$1" "$NC" "$2"; fi; }
+ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_kv_plain() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_divider() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_ok() { printf '%b[OK]%b %s\n' "$GN" "$NC" "$1"; }
+ui_err() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1"; }
+ui_note() { printf '%b%s%b\n' "$GR" "$1" "$NC"; }
+fi
+clear
+ui_title "MEMBER SSH"
+printf '%-17s %s\n' "USERNAME" "EXP DATE"
+ui_divider
+while read expired
+do
+AKUN="$(echo $expired | cut -d: -f1)"
+ID="$(echo $expired | grep -v nobody | cut -d: -f3)"
+exp="$(chage -l "$AKUN" | grep "Account expires" | awk -F": " '{print $2}')"
+status="$(passwd -S "$AKUN" | awk '{print $2}' )"
+if [[ ${ID:-0} -ge 1000 ]]; then
+printf "%-17s %2s %-17s %2s \n" "$AKUN" "$exp     "
+fi
+done < /etc/passwd
+ui_title "DELETE SSH"
+echo ""
+read -p "Ketik Usernamenya : " Pengguna
+
+# Validasi: tanpa ini, input dipakai di sed pola regex — ".*" bisa
+# mengosongkan penanda SlowDNS.
+if [[ ! "$Pengguna" =~ ^[a-zA-Z0-9_]+$ ]]; then
+        ui_err "Username tidak valid (huruf/angka/underscore)."
+elif getent passwd "$Pengguna" > /dev/null 2>&1; then
+        userdel --force "$Pengguna" > /dev/null 2>&1
+        # Bersihkan DB + file limit/kuota + file info publik + penanda
+        # SlowDNS (dulu tidak dibersihkan — akun hantu di cekakun).
+        if [[ -f /etc/ssh/.ssh.db ]]; then
+            awk -v u="$Pengguna" '!($1 == "#ssh#" && $2 == u)' /etc/ssh/.ssh.db > /etc/ssh/.ssh.db.tmp 2>/dev/null && cat /etc/ssh/.ssh.db.tmp > /etc/ssh/.ssh.db
+            rm -f /etc/ssh/.ssh.db.tmp
+        fi
+        rm -f "/etc/ssh/$Pengguna" "/etc/kyt/limit/ssh/ip/$Pengguna" "/etc/limit/ssh/$Pengguna" "/var/www/html/ssh-${Pengguna}.txt"
+        if [[ -f /etc/ns-tunneling/slowdns-users ]]; then
+            grep -vxF "$Pengguna" /etc/ns-tunneling/slowdns-users > /etc/ns-tunneling/slowdns-users.tmp 2>/dev/null || true
+            cat /etc/ns-tunneling/slowdns-users.tmp > /etc/ns-tunneling/slowdns-users 2>/dev/null || true
+            rm -f /etc/ns-tunneling/slowdns-users.tmp
+        fi
+        ui_ok "User $Pengguna Berhasil Di Hapus Sayang."
+else
+        ui_err "Failure: User $Pengguna Tidak Di Temukan."
+fi
+echo ""
+read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+exec menu

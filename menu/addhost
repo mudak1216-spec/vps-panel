@@ -1,0 +1,119 @@
+#!/bin/bash
+umask 077
+R="\e[1;31m"
+G="\e[92;1m"
+Y="\e[33m"
+B="\e[36m"
+C="\e[36m"
+M="\e[32m"
+W="\e[37;1m"
+NC="\e[0m"
+FONT="\033[0m"
+GB="\033[42;37m"
+RB="\033[41;37m"
+OK="${G}--->${FONT}"
+ERROR="${R}[ERROR]${FONT}"
+DF='\e[39m'
+Bold='\e[1m'
+Blink='\e[5m'
+red() { echo -e "\\033[32;1m${*}\\033[0m"; }
+clear
+MYIP=$(curl -sS ipv4.icanhazip.com)
+echo -e "\e[32mloading...\e[0m"
+clear
+ipsaya=$(curl -sS ipv4.icanhazip.com)
+
+
+clear
+purple() { echo -e "\\033[33;1m${*}\\033[0m"; }
+tyblue() { echo -e "\\033[33;1m${*}\\033[0m"; }
+yellow() { echo -e "\\033[33;1m${*}\\033[0m"; }
+green() { echo -e "\\033[32;1m${*}\\033[0m"; }
+red() { echo -e "\\033[31;1m${*}\\033[0m"; }
+
+clear
+
+function pasang_domain() {
+    echo -e "Sebelum Ganti Domain Harap Pointing Dulu Ip Vps Kalian"
+    green "Ganti Domain"
+    sleep 1
+    # Validasi hostname: dulu domain apa pun (termasuk kosong/spasi)
+    # ditulis ke /etc/xray/domain lalu dipakai di URL Cloudflare.
+    until [[ "$pp" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; do
+    read -rp "Input ur domain : " -e pp
+    done
+    echo "$pp" > /etc/xray/domain
+    echo "$pp" > /root/domain
+        echo "IP=$pp" > /var/lib/kyt/ipvps.conf
+}
+
+
+function pasang_ssl() {
+    green "Pasang SSL"
+    sleep 1
+    # Domain harus valid sebelum apa pun dihapus — dulu dibaca tanpa
+    # penjaga lalu dipakai tanpa quote di --issue.
+    domain=$(cat /etc/xray/domain 2>/dev/null || true)
+    if [[ ! "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; then
+        echo "Domain tidak valid: ${domain:-<kosong>}. Periksa /etc/xray/domain."
+        read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+        menu
+        exit 0
+    fi
+    # Auto-pointing A ke IP VPS ini + DNS-01 Cloudflare bila kredensial
+    # ada (env/prompt), fallback standalone. Dulu langsung standalone:
+    # bila A masih menunjuk IP VPS lama, validasi timeout di IP lama.
+    local _cert_lib="" _cand=""
+    for _cand in /usr/local/sbin/ns-cert-lib "$(dirname "$0")/ns-cert-lib"; do
+        [[ -f "$_cand" ]] && { _cert_lib="$_cand"; break; }
+    done
+    if [[ -z "$_cert_lib" ]]; then
+        echo "Helper ns-cert-lib tidak ditemukan. Update panel ke v65 dulu."
+        read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+        menu
+        exit 0
+    fi
+    # shellcheck disable=SC1090
+    source "$_cert_lib"
+    if ! ns_cert_issue "$domain"; then
+        echo "Gagal menerbitkan sertifikat untuk $domain. Sertifikat lama tetap dipakai."
+        systemctl restart nginx haproxy xray || true
+        read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+        menu
+        exit 0
+    fi
+    # Sertifikat lama baru diganti SETELAH sertifikat baru terbit.
+    if ! ns_cert_install "$domain"; then
+        echo "Sertifikat terbit tapi gagal dipasang ke /etc/xray. Sertifikat lama mungkin masih dipakai."
+        systemctl restart nginx haproxy xray || true
+        read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+        menu
+        exit 0
+    fi
+    systemctl restart nginx
+    systemctl restart xray
+    systemctl restart haproxy
+}
+function notif_addhost() {
+    green "Notif AddHost Tele"
+    sleep 2
+URL="$URL"
+TEXT="
+<code>◇━━━━━━━━━━━━━━◇</code>
+<b>   ⚠️ADDHOST NOTIF⚠️</b>
+<b>     Add Domain New</b>
+<code>◇━━━━━━━━━━━━━━◇</code>
+<b>IP VPS  :</b> <code>$MYIP </code>
+<b>DOMAIN :</b> <code>$pp</code>
+<code>◇━━━━━━━━━━━━━━◇</code>
+<code>NEW ADD DOMAIN</code>
+"
+}
+pasang_domain
+pasang_ssl
+notif_addhost
+
+echo ""
+green "Back to menu in 2 sec ${NC}"
+sleep 2
+exec menu

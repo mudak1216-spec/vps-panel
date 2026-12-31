@@ -1,0 +1,375 @@
+#!/bin/bash
+# NS TUNNELING VIP v58.2 — Pulihkan akun dari backup instal ulang.
+# Memulihkan database akun (.db) + /etc/xray/config.json dari folder
+# /root/ns-tunneling-db-backup-<waktu>/ yang dibuat setup.sh (make_folder_xray)
+# sebelum menghapus akun saat instal ulang. Folder backup berisi persis yang
+# dicadangkan setup.sh: .ssh.db, .vmess.db, .vless.db, .trojan.db,
+# .shadowsocks.db, /etc/xray/config.json; bila folder backup juga berisi
+# .hysteria.db / config.yaml Hysteria2, keduanya ikut dipulihkan.
+# Sebelum menulis apa pun, kondisi saat ini dicadangkan dulu ke
+# /root/ns-tunneling-db-backup-before-restore-<waktu>/ supaya restore bisa
+# dibatalkan. Penulisan memakai file .tmp + mv (atomik) di bawah flock.
+R="\e[1;31m"
+G="\e[92;1m"
+Y="\e[33m"
+B="\e[36m"
+C="\e[36m"
+M="\e[32m"
+W="\e[37;1m"
+NC="\e[0m"
+DF='\e[39m'
+Bold='\e[1m'
+Blink='\e[5m'
+# Helper tampilan bersama (ui-theme); bila tidak ada, pakai fallback di bawah.
+_UI_THEME=""
+for _ui_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+    [[ -f "$_ui_p" ]] && { _UI_THEME="$_ui_p"; break; }
+done
+[[ -n "$_UI_THEME" ]] && . "$_UI_THEME" || true
+unset _ui_p _UI_THEME
+# Fallback tampilan bila ui-theme tidak ditemukan (instalasi lama):
+# fungsi yang sama, gaya polos tanpa kotak. Script tetap jalan.
+if ! type ui_title >/dev/null 2>&1; then
+: "${FR:=\033[38;5;81m}"; : "${GD:=\033[38;5;114m}"; : "${TT:=\033[1;38;5;81m}"
+: "${NM:=\033[1;38;5;81m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+: "${GN:=\033[38;5;114m}"; : "${RD:=\033[38;5;196m}"; : "${GR:=\033[38;5;245m}"
+: "${R:=\033[1;31m}"; : "${G:=\033[92;1m}"; : "${NC:=\033[0m}"
+ui_title() { echo -e "${TT}$1${NC}"; }
+ui_end() { :; }
+ui_sep() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_bar_top() { ui_sep; }
+ui_bar_sep() { ui_sep; }
+ui_bar_bot() { ui_sep; }
+ui_section() { echo -e "${GD}▶ $1${NC}"; }
+ui_row() { echo -e " $1"; }
+ui_center() { echo -e " $1"; }
+ui_item() { if [[ "$1" == "0" || "$1" == "00" ]]; then printf '  %b[%2s]%b %s\n' "$RD" "$1" "$NC" "$2"; else printf '  %b[%2s]%b %s\n' "$NM" "$1" "$NC" "$2"; fi; }
+ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_kv_plain() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_divider() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_ok() { printf '%b[OK]%b %s\n' "$GN" "$NC" "$1"; }
+ui_err() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1"; }
+ui_note() { printf '%b%s%b\n' "$GR" "$1" "$NC"; }
+fi
+
+# Lokasi /etc/... menghormati NS_PORTAL_ETC (pola cekakun / create-account),
+# supaya bisa diuji dry-run dengan ETC palsu.
+ETC="${NS_PORTAL_ETC:-/etc}"
+# Folder backup tinggal di /root; NS_BACKUP_ROOT hanya override untuk dry-run.
+BACKUP_ROOT="${NS_BACKUP_ROOT:-/root}"
+# Lock supaya dua restore tidak menulis DB bersamaan.
+LOCK_FILE="${NS_RESTORE_LOCK:-/run/lock/ns-tunneling-restore-backup.lock}"
+
+# Pasangan "nama file di folder backup" -> "lokasi tujuan".
+# Daftar ini sama dengan yang dicadangkan setup.sh (make_folder_xray),
+# ditambah .hysteria.db + config.yaml Hysteria2 bila ada di folder backup.
+declare -A DEST=(
+    [".ssh.db"]="$ETC/ssh/.ssh.db"
+    [".vmess.db"]="$ETC/vmess/.vmess.db"
+    [".vless.db"]="$ETC/vless/.vless.db"
+    [".trojan.db"]="$ETC/trojan/.trojan.db"
+    [".shadowsocks.db"]="$ETC/shadowsocks/.shadowsocks.db"
+    [".hysteria.db"]="$ETC/hysteria/.hysteria.db"
+    ["config.json"]="$ETC/xray/config.json"
+    ["config.yaml"]="$ETC/hysteria/config.yaml"
+)
+# Label protokol untuk ringkasan jumlah akun.
+declare -A LABEL=(
+    [".ssh.db"]="SSH"
+    [".vmess.db"]="VMess"
+    [".vless.db"]="VLess"
+    [".trojan.db"]="Trojan"
+    [".shadowsocks.db"]="Shadowsocks"
+    [".hysteria.db"]="Hysteria2"
+)
+
+back_to_menu_backup() {
+    # NS_NO_MENU=1 untuk uji sandbox: jangan masuk menu interaktif.
+    [[ -n "${NS_NO_MENU:-}" ]] && return 0
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    menu-backup
+}
+# Kegagalan per-file/service dikumpulkan dan menentukan exit code akhir
+# (dulu restore yang gagal sebagian tetap terlihat sukses).
+FAILED=""
+fail_add() { FAILED="$FAILED $1"; ui_err "Gagal: $1"; }
+
+# Hitung jumlah akun ("### user ...") di sebuah file .db.
+count_db() { grep -c '^### ' "$1" 2>/dev/null || true; }
+# Ukuran file yang enak dibaca.
+fsize() { du -h "$1" 2>/dev/null | cut -f1; }
+
+# Validasi JSON: python3 dulu, jq sebagai cadangan.
+json_valid() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -m json.tool "$1" >/dev/null 2>&1
+    elif command -v jq >/dev/null 2>&1; then
+        jq -e . "$1" >/dev/null 2>&1
+    else
+        ui_note "python3/jq tidak tersedia — validasi JSON dilewati."
+        return 0
+    fi
+}
+
+clear
+ui_title "PULIHKAN AKUN DARI BACKUP INSTAL ULANG"
+ui_note "Sumber: folder /root/ns-tunneling-db-backup-<waktu>/ yang dibuat"
+ui_note "setup.sh sebelum menghapus akun saat instal ulang."
+ui_divider
+
+# 1. Daftar folder backup, terbaru dulu. Folder pengaman
+#    ns-tunneling-db-backup-before-restore-* bukan sumber restore.
+mapfile -t BK_DIRS < <(ls -d "$BACKUP_ROOT"/ns-tunneling-db-backup-*/ 2>/dev/null | grep -v 'before-restore-' | sort -r)
+if [[ ${#BK_DIRS[@]} -eq 0 ]]; then
+    ui_err "Tidak ada folder backup /root/ns-tunneling-db-backup-*/ di VPS ini."
+    ui_note "Folder itu baru dibuat bila VPS pernah diinstal ulang (setup.sh)."
+    ui_note "Akun yang hilang tanpa backup instal ulang tidak bisa dipulihkan"
+    ui_note "lewat menu ini — coba menu [2] Restore Data (backup terenkripsi)."
+    back_to_menu_backup
+    exit 0
+fi
+
+echo ""
+ui_section "FOLDER BACKUP DITEMUKAN"
+i=0
+for d in "${BK_DIRS[@]}"; do
+    i=$((i + 1))
+    name="$(basename "$d")"
+    stamp="$(date -r "$d" '+%Y-%m-%d %H:%M' 2>/dev/null || echo '-')"
+    size="$(du -sh "$d" 2>/dev/null | cut -f1)"
+    ui_item "$i" "$name  ($stamp, $size)"
+    # Isi ringkas tiap folder: nama file + ukuran.
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        printf '       - %s (%s)\n' "$(basename "$f")" "$(fsize "$f")"
+    done < <(find "$d" -maxdepth 1 -type f 2>/dev/null | sort)
+done
+ui_divider
+
+# 2. Pilih satu folder (nomor atau nama).
+echo ""
+read -rp "Pilih folder backup [1-${#BK_DIRS[@]}] (0 = batal): " pick
+if [[ "$pick" == "0" ]]; then
+    ui_note "Dibatalkan, tidak ada yang diubah."
+    back_to_menu_backup
+    exit 0
+fi
+SEL=""
+if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#BK_DIRS[@]} )); then
+    SEL="${BK_DIRS[$((pick - 1))]}"
+else
+    # Nama folder (boleh tanpa /root/ di depan).
+    for d in "${BK_DIRS[@]}"; do
+        if [[ "$(basename "$d")" == "$pick" || "$d" == "$pick" || "$d" == "$BACKUP_ROOT/$pick" ]]; then
+            SEL="$d"
+            break
+        fi
+    done
+fi
+if [[ -z "$SEL" || ! -d "$SEL" ]]; then
+    ui_err "Pilihan tidak valid: '$pick'."
+    back_to_menu_backup
+    exit 1
+fi
+
+# Ringkasan apa yang akan dipulihkan dari folder pilihan.
+echo ""
+ui_section "ISI BACKUP YANG AKAN DIPULIHKAN"
+ui_kv "Folder" "$(basename "$SEL")"
+FOUND=0
+UNKNOWN=0
+# find, bukan glob "$SEL"/*, supaya file dot (.ssh.db dsb.) ikut terbaca.
+while IFS= read -r f; do
+    [[ -f "$f" ]] || continue
+    base="$(basename "$f")"
+    if [[ -n "${DEST[$base]:-}" ]]; then
+        FOUND=$((FOUND + 1))
+        if [[ "$base" == "config.json" ]]; then
+            n="$(grep -c '###' "$f" 2>/dev/null || true)"
+            printf '  %-18s %s akun (config Xray, %s)\n' "$base" "$n" "$(fsize "$f")"
+        elif [[ "$base" == "config.yaml" ]]; then
+            printf '  %-18s config Hysteria2 (%s)\n' "$base" "$(fsize "$f")"
+        else
+            printf '  %-18s %s akun (%s)\n' "$base" "$(count_db "$f")" "$(fsize "$f")"
+        fi
+    else
+        UNKNOWN=$((UNKNOWN + 1))
+        printf '  %-18s TIDAK DIKENALI — tidak akan dipulihkan (%s)\n' "$base" "$(fsize "$f")"
+    fi
+done < <(find "$SEL" -maxdepth 1 -type f 2>/dev/null | sort)
+if [[ "$FOUND" -eq 0 ]]; then
+    ui_err "Folder backup kosong / tidak berisi file akun yang dikenali."
+    back_to_menu_backup
+    exit 1
+fi
+[[ "$UNKNOWN" -eq 0 ]] || ui_note "File yang tidak dikenali dilewati demi keamanan."
+ui_divider
+
+# Validasi isi backup SEBELUM menulis apa pun.
+echo ""
+ui_section "VALIDASI BACKUP"
+VALID_OK=1
+while IFS= read -r f; do
+    [[ -f "$f" ]] || continue
+    base="$(basename "$f")"
+    [[ -n "${DEST[$base]:-}" ]] || continue
+    if [[ ! -s "$f" ]]; then
+        ui_err "$base kosong (0 byte) — backup rusak."
+        VALID_OK=0
+    elif [[ "$base" == "config.json" ]]; then
+        if json_valid "$f"; then
+            ui_ok "config.json : JSON valid."
+        else
+            ui_err "config.json : JSON TIDAK VALID — backup rusak."
+            VALID_OK=0
+        fi
+    elif [[ "$base" == *.db ]]; then
+        ui_ok "$base : berisi $(count_db "$f") akun."
+    else
+        ui_ok "$base : OK."
+    fi
+done < <(find "$SEL" -maxdepth 1 -type f 2>/dev/null | sort)
+if [[ "$VALID_OK" -ne 1 ]]; then
+    ui_err "Validasi gagal — restore DIBATALKAN, tidak ada file yang diubah."
+    back_to_menu_backup
+    exit 1
+fi
+ui_divider
+
+# 3. Cadangkan kondisi SAAT INI dulu (supaya restore bisa dibatalkan).
+SAFETY="$BACKUP_ROOT/ns-tunneling-db-backup-before-restore-$(date +%Y%m%d-%H%M%S)-$$-$RANDOM"
+mkdir -p "$SAFETY" 2>/dev/null || { ui_err "Tidak bisa membuat folder pengaman $SAFETY."; back_to_menu_backup; exit 1; }
+chmod 0700 "$SAFETY"
+SAFETY_N=0
+for base in "${!DEST[@]}"; do
+    src="${DEST[$base]}"
+    if [[ -s "$src" ]]; then
+        if cp -a "$src" "$SAFETY/" 2>/dev/null; then
+            SAFETY_N=$((SAFETY_N + 1))
+        else
+            fail_add "backup kondisi saat ini $base"
+        fi
+    fi
+done
+ui_ok "Kondisi saat ini dicadangkan ke: $SAFETY ($SAFETY_N file)."
+ui_note "Bila restore bermasalah, pulihkan lagi dari folder itu."
+ui_divider
+
+# 4. Konfirmasi eksplisit sebelum menulis.
+echo ""
+ui_err "PERHATIAN: restore akan MENIMPA database akun + config Xray saat ini"
+ui_err "dengan isi backup di atas. Akun yang dibuat sesudah backup akan hilang."
+read -rp "Lanjutkan restore? Ketik y untuk YA: " CONFIRM
+if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
+    ui_note "Restore dibatalkan — tidak ada file yang diubah."
+    ui_note "Cadangan kondisi saat ini tetap tersimpan di: $SAFETY"
+    back_to_menu_backup
+    exit 0
+fi
+
+# 5. Tulis secara atomik (file .tmp lalu mv) di bawah flock.
+mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true
+exec 9>"$LOCK_FILE" 2>/dev/null || { ui_err "Tidak bisa membuat lock $LOCK_FILE."; back_to_menu_backup; exit 1; }
+flock -n 9 || { ui_err "Restore lain sedang berjalan, coba lagi nanti."; back_to_menu_backup; exit 1; }
+echo ""
+ui_section "MEMULIHKAN"
+RESTORED_XRAY=0
+RESTORED_HY=0
+RESTORED_N=0
+for base in "${!DEST[@]}"; do
+    src="$SEL/$base"
+    dst="${DEST[$base]}"
+    [[ -f "$src" ]] || continue
+    mkdir -p "$(dirname "$dst")" 2>/dev/null || { fail_add "mkdir untuk $base"; continue; }
+    tmp="$dst.tmp.$$"
+    cp -a "$src" "$tmp" && mv -f "$tmp" "$dst" || { rm -f "$tmp"; fail_add "memulihkan $base"; continue; }
+    # config.json + DB akun dibaca xray/portal sebagai www-data:
+    # 0640 root:www-data (0600 root membuat portal/xray buta).
+    # config.yaml Hysteria hanya dibaca service root: 0600.
+    case "$base" in
+        config.yaml)
+            chmod 0600 "$dst" 2>/dev/null || fail_add "chmod 0600 $base" ;;
+        *)
+            if getent group www-data >/dev/null 2>&1 && [[ -z "${NS_PORTAL_ETC:-}" ]]; then
+                chown root:www-data "$dst" 2>/dev/null || fail_add "chown root:www-data $base"
+            fi
+            chmod 0640 "$dst" 2>/dev/null || fail_add "chmod 0640 $base" ;;
+    esac
+    RESTORED_N=$((RESTORED_N + 1))
+    case "$base" in
+        config.json) RESTORED_XRAY=1 ;;
+        .hysteria.db|config.yaml) RESTORED_HY=1 ;;
+    esac
+    ui_ok "Dipulihkan: $base -> $dst"
+done
+flock -u 9
+exec 9>&-
+
+# 6. Restart service yang konfigurasinya ikut dipulihkan.
+echo ""
+ui_section "RESTART SERVICE"
+if [[ -n "${NS_PORTAL_ETC:-}" ]]; then
+    ui_note "Mode uji (NS_PORTAL_ETC): restart/verifikasi service dilewati."
+fi
+if [[ -z "${NS_PORTAL_ETC:-}" && "$RESTORED_XRAY" -eq 1 ]]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl restart xray 2>/dev/null; then
+            ui_ok "xray di-restart."
+        else
+            fail_add "restart xray (cek systemctl status xray)"
+        fi
+    else
+        ui_note "systemctl tidak tersedia — restart xray manual."
+    fi
+fi
+if [[ -z "${NS_PORTAL_ETC:-}" && "$RESTORED_HY" -eq 1 ]]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl restart hysteria-server 2>/dev/null; then
+            ui_ok "hysteria-server di-restart."
+        else
+            fail_add "restart hysteria-server (cek systemctl status hysteria-server)"
+        fi
+    else
+        ui_note "systemctl tidak tersedia — restart hysteria-server manual."
+    fi
+fi
+
+# Ringkasan hasil: jumlah akun per protokol sesudah restore + status service.
+echo ""
+ui_section "HASIL RESTORE"
+ui_kv "File dipulihkan" "$RESTORED_N file"
+for base in .ssh.db .vmess.db .vless.db .trojan.db .shadowsocks.db .hysteria.db; do
+    dst="${DEST[$base]}"
+    n=0
+    [[ -s "$dst" ]] && n="$(count_db "$dst")"
+    ui_kv "${LABEL[$base]}" "$n akun"
+done
+if [[ -z "${NS_PORTAL_ETC:-}" && "$RESTORED_XRAY" -eq 1 ]]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl is-active --quiet xray 2>/dev/null; then
+            ui_ok "Service xray : AKTIF"
+        else
+            fail_add "service xray TIDAK AKTIF"
+        fi
+    fi
+fi
+if [[ -z "${NS_PORTAL_ETC:-}" && "$RESTORED_HY" -eq 1 ]]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl is-active --quiet hysteria-server 2>/dev/null; then
+            ui_ok "Service hysteria-server : AKTIF"
+        else
+            fail_add "service hysteria-server TIDAK AKTIF"
+        fi
+    fi
+fi
+ui_divider
+if [[ -n "$FAILED" ]]; then
+    ui_err "Restore SELESAI DENGAN KEGAGALAN:$FAILED"
+    ui_note "Cadangan kondisi sebelum restore: $SAFETY"
+    back_to_menu_backup
+    exit 1
+fi
+ui_ok "Restore selesai. Cadangan kondisi sebelum restore: $SAFETY"
+back_to_menu_backup
+exit 0

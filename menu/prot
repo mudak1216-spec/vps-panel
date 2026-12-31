@@ -1,0 +1,46 @@
+#!/bin/bash
+FR='\033[38;5;81m'
+TT='\033[1;38;5;81m'
+NM='\033[1;38;5;81m'
+GN='\033[38;5;114m'
+R="\e[1;31m"
+G="\e[92;1m"
+Y="\e[33m"
+B="\e[36m"
+C="\e[36m"
+M="\e[32m"
+W="\e[37;1m"
+NC="\e[0m"
+
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+COLOR_CONF="/etc/autoscript-vip/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+NCA='\033[00m'
+clear
+echo -e " ${Y} ┌────────────────────────────────────────────────┐${NC}"
+echo -e "${FR}┌───────────────────────────────────────────────────────────┐${NC}"
+echo -e "${FR}│${NC}               ${TT}✦ INFORMATION PORT SERVICE ✦${NC}                ${FR}│${NC}"
+echo -e "${FR}└───────────────────────────────────────────────────────────┘${NC}"
+echo -e " ${Y} └────────────────────────────────────────────────┘${NC}"
+echo -e " ${Y} ┌────────────────────────────────────────────────┐${NC}"
+echo -e " ${Y} │  ${G}» ${NC}OpenSSH direct             : ${G}22, 2222, 2223       ${Y}│"
+echo -e " ${Y} │  ${G}» ${NC}HAProxy Non-TLS (SSH/Xray WS): ${G}80, 55, 8080, 8880, 2082${Y}│"
+echo -e " ${Y} │  ${G}» ${NC}HAProxy TLS (SSH/Xray/gRPC) : ${G}443, 8443, 2087, 2096${Y}│"
+echo -e " ${Y} │  ${G}» ${NC}Dropbear direct           : ${G}109, 143             ${Y}│"
+echo -e " ${Y} │  ${G}» ${NC}OpenVPN TCP direct        : ${G}1194                 ${Y}│"
+echo -e " ${Y} │  ${G}» ${NC}OpenVPN UDP direct        : ${G}2200                 ${Y}│"
+echo -e " ${Y} │  ${G}» ${NC}OpenVPN via HAProxy TLS   : ${G}443 (TCP)            ${Y}│"
+echo -e " ${Y} │  ${G}» ${NC}Hysteria2 QUIC            : ${G}443 (UDP)            ${Y}│"
+echo -e " ${Y} │  ${G}» ${NC}OVPN config download      : ${G}81                   ${Y}│"
+echo -e " ${Y} │  ${G}» ${NC}SlowDNS UDP server        : ${G}53 -> 5300           ${Y}│"
+echo -e " ${Y} │  ${G}» ${NC}SlowDNS HC / Mux          : ${G}53 (UDP, jalur HC)   ${Y}│"
+echo -e " ${Y} │  ${G}» ${NC}BadVPN / UDP mini         : ${G}7100, 7200, 7300    ${Y}│"
+echo -e " ${Y} │  ${G}» ${NC}Backend local Xray        : ${G}10001-10008          ${Y}│"
+echo -e " ${Y} │  ${G}» ${NC}Backend local Nginx       : ${G}1010, 1012, 1013    ${Y}│"
+echo -e " ${Y} │  ${G}» ${NC}Backend local WS-ePro     : ${G}10012 (OVPN)         ${Y}│"
+echo -e " ${Y} │  ${G}» ${NC}Backend OneRing SSH WS    : ${G}10016                ${Y}│"
+echo -e " ${Y} │ ${Y}                                               │"
+echo -e " ${Y} └────────────────────────────────────────────────┘${NC}"
+echo ""
+read -n 1 -s -r -p "  Press Any Key To Back On Menu"
+exec menu

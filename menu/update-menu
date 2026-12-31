@@ -1,0 +1,88 @@
+#!/bin/bash
+# v58.2 — tanpa `set -e`: satu cp/wget gagal dulu membatalkan update di
+# tengah jalan (menu setengah ter-update, tanpa ringkasan). Kini kegagalan
+# dikumpulkan dan dilaporkan di akhir.
+VIP_DIR="${VIP_DIR:-/root/vip}"
+if [ ! -d "$VIP_DIR" ]; then
+    VIP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)"
+fi
+BASE="${REPO:-https://raw.githubusercontent.com/mudak1216-spec/vps-panel/main/}"
+clear
+echo -e "\033[1;33m──────────────────────────────────────────\033[0m"
+echo -e "        NS TUNNELING · UPDATE MENU"
+echo -e "\033[1;33m──────────────────────────────────────────\033[0m"
+MENU_FILES="addhost addhy addss addssh addslowdns addtr addvless addws edit-quota autobackup autokill autoreboot backup bw cekakun cekhy ceklim ceklimslowdns cekloginslowdns cekss cekssh cektr cekvless cekws change-color clearcache clearlog delexp delexpslowdns delhy delss delssh delslowdns deltr delvless delws fixcert cek-udp fix-haproxy limitspeed lock m-hy m-sshws m-slowdns ns-slowdns-display m-ssws m-system m-trojan m-vless m-vmess member memberslowdns menu menu-backup ns-slowdns pasangdomain prot renewhy renewss renewssh renewslowdns renewtr renewvless renewws restart restore restore-backup run sdo speedtest tendang tendangslowdns killuser lockxray editpass trial trialhy trialss trialtr trialvless trialws trialslowdns udepe ui-theme unlock update-menu web-accounts xp fixweb ns-cert-lib ns-nat-ports ns-onering-link"
+# Salin semua file menu. Dua file JANGAN ditimpa langsung selagi script ini
+# berjalan: update-menu sendiri (yang sedang dieksekusi bash) dan menu
+# (induknya, yang sedang menunggu script ini selesai). Menimpa file yang
+# sedang dibaca bash bisa merusak pembacaan dan menimbulkan error
+# "unexpected EOF while looking for matching" seperti yang terjadi di v41.
+# Keduanya disalin dulu ke file sementara, lalu dipindah (mv) di akhir —
+# mv mengganti inode, sedangkan bash tetap membaca inode lama yang sudah
+# dibukanya, jadi pembacaan tidak terganggu.
+STAGE_DIR="$(mktemp -d /tmp/ns-update-menu.XXXXXX)"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+FAILED=""
+for file in $MENU_FILES; do
+    if [ "$file" = "update-menu" ] || [ "$file" = "menu" ]; then
+        if [ -f "${VIP_DIR}/menu/$file" ]; then
+            cp -f "${VIP_DIR}/menu/$file" "$STAGE_DIR/$file" || FAILED="$FAILED $file"
+        elif command -v wget >/dev/null 2>&1; then
+            wget -q "${BASE}menu/$file" -O "$STAGE_DIR/$file" || FAILED="$FAILED $file"
+        else
+            curl -fsSL "${BASE}menu/$file" -o "$STAGE_DIR/$file" || FAILED="$FAILED $file"
+        fi
+        continue
+    fi
+    if [ -f "${VIP_DIR}/menu/$file" ]; then
+        cp -f "${VIP_DIR}/menu/$file" "/usr/local/sbin/$file" || FAILED="$FAILED $file"
+    elif command -v wget >/dev/null 2>&1; then
+        # Unduh ke staging dulu: kegagalan tidak boleh memotong file sehat.
+        if wget -q "${BASE}menu/$file" -O "$STAGE_DIR/$file" && [ -s "$STAGE_DIR/$file" ]; then
+            mv -f "$STAGE_DIR/$file" "/usr/local/sbin/$file"
+        else
+            FAILED="$FAILED $file"
+        fi
+    else
+        if curl -fsSL "${BASE}menu/$file" -o "$STAGE_DIR/$file" && [ -s "$STAGE_DIR/$file" ]; then
+            mv -f "$STAGE_DIR/$file" "/usr/local/sbin/$file"
+        else
+            FAILED="$FAILED $file"
+        fi
+    fi
+    chmod +x "/usr/local/sbin/$file" 2>/dev/null || true
+done
+for file in update-menu menu; do
+    if [ -s "$STAGE_DIR/$file" ]; then
+        chmod +x "$STAGE_DIR/$file"
+        mv -f "$STAGE_DIR/$file" "/usr/local/sbin/$file"
+    else
+        FAILED="$FAILED $file"
+    fi
+done
+# Helper portal (yang membangun Target akun) juga disegarkan di sini.
+# Di v43 Target tidak berubah di VPS karena UPDATE MENU tidak pernah
+# menyentuh helper ini — ia hanya disalin setup.sh saat install baru,
+# sehingga perintah salin manualnya mudah terlewat. Helper tidak sedang
+# dieksekusi saat UPDATE MENU jalan, tapi tetap disalin lewat staging
+# (seperti update-menu dan menu) supaya tidak ada yang menimpa file
+# yang sedang dibaca. Hanya dari paket lokal; tanpa fallback unduh,
+# supaya helper tidak tertimpa versi lama dari upstream.
+if [ -f "${VIP_DIR}/web-portal/create-account" ]; then
+    cp -f "${VIP_DIR}/web-portal/create-account" "$STAGE_DIR/ns-tunneling-create-user" || FAILED="$FAILED ns-tunneling-create-user"
+else
+    FAILED="$FAILED ns-tunneling-create-user"
+fi
+if [ -s "$STAGE_DIR/ns-tunneling-create-user" ]; then
+    chmod 0750 "$STAGE_DIR/ns-tunneling-create-user"
+    chown root:root "$STAGE_DIR/ns-tunneling-create-user"
+    mv -f "$STAGE_DIR/ns-tunneling-create-user" /usr/local/sbin/ns-tunneling-create-user
+fi
+if [[ -n "$FAILED" ]]; then
+    echo -e "\033[1;31mUpdate selesai dengan kegagalan pada:$FAILED\033[0m"
+    echo -e "\033[1;33mFile yang gagal tidak diperbarui; file lain sudah ter-update.\033[0m"
+else
+    echo -e "\033[1;32mUpdate menu selesai.\033[0m"
+fi
+sleep 1
+exec menu

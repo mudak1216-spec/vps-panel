@@ -1,0 +1,363 @@
+#!/usr/bin/env bash
+# fixweb -- diagnosis + perbaikan web portal panel NS TUNNELING VIP.
+#
+# Gejala yang ditangani (17 Des 2026): sertifikat valid (DNS-01 OK)
+# tetapi https://<domain>/ dan http://<domain>/ timeout dari luar.
+# Sertifikat tidak ada hubungannya dengan listening/firewall: web
+# hanya bisa dibuka bila (1) HAProxy listen 80/443, (2) nginx listen
+# 1010/1011 (proxy_protocol, hanya dari HAProxy lokal), (3) portal
+# listen 127.0.0.1:8188, dan (4) firewall VPS mengizinkan port web.
+# Panel lama tidak pernah membuka firewall dan tidak pernah
+# memverifikasi listening, jadi salah satu yang mati = timeout diam.
+#
+# Yang dilakukan (idempotent, aman diulang):
+#   1. Sinkronkan /etc/haproxy/hap.pem dari /etc/xray/xray.{crt,key}.
+#   2. Perbaiki config HAProxy/nginx yang hilang/rusak/kuno (backend
+#      plain_http_handler / location portal tidak ada) dari payload
+#      panel, dengan backup + validasi + rollback bila gagal.
+#   3. Pasang unit ns-tunneling-portal + halaman fallback bila hilang.
+#   4. Buka firewall: iptables ACCEPT port web publik (ditaruh paling
+#      atas INPUT, aturan DROP/REJECT per-port yang bentrok dihapus),
+#      ufw/firewalld bila aktif, lalu persist (netfilter-persistent).
+#      Port internal 1010-1013 ditutup dari luar (proxy_protocol hanya
+#      untuk HAProxy lokal; dibuka pun tidak bisa dipakai langsung).
+#   5. Enable + restart portal -> nginx -> haproxy, tampilkan jurnal
+#      bila ada yang gagal start.
+#   6. Verifikasi lokal: listening 80/443/1010/1011/8188 + curl
+#      http://127.0.0.1/ (Host domain), https via --resolve ke
+#      127.0.0.1, dan portal langsung 127.0.0.1:8188.
+#
+# Mode: (tanpa argumen) perbaikan penuh | --firewall-only |
+#       --verify-only (tanpa mengubah apa pun)
+# Env uji: NS_WEB_ROOT=<prefix> (semua path di bawah prefix,
+#          systemctl/iptables/curl/ss diambil dari PATH).
+#
+# Keluaran mesin: WEB_OK= WEB_HTTP= WEB_HTTPS= WEB_PORTAL=
+#                 WEB_LISTEN_80= WEB_LISTEN_443= FIREWALL_OK=
+# Exit 0 bila WEB_OK=1 (web menjawab lokal). Bila lokal OK tetapi dari
+# luar tetap timeout, yang menutup adalah firewall provider VPS
+# (security group panel provider) -- tidak bisa dibuka dari dalam VPS.
+set -uo pipefail
+
+ROOT="${NS_WEB_ROOT:-}"
+MODE="${1:-full}"
+PUBLIC_PORTS="80 443 81 8443 2087 2096 55 8880 2082 8080"
+INTERNAL_PORTS="1010 1011 1012 1013"
+DOMAIN=""
+[[ -s "$ROOT/etc/xray/domain" ]] && DOMAIN="$(head -n1 "$ROOT/etc/xray/domain" | tr -d '[:space:]')"
+[[ "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] || DOMAIN="localhost"
+
+say()  { printf '%s\n' "$*"; }
+ok()   { printf '[OK] %s\n' "$*"; }
+warn() { printf '[PERINGATAN] %s\n' "$*" >&2; }
+
+if [[ -z "$ROOT" && "$(id -u)" != "0" ]]; then
+    echo "[ERROR] Jalankan sebagai root." >&2; exit 1
+fi
+
+# Payload panel (media/ + web-portal/) untuk memperbaiki config.
+PAYLOAD=""
+for _cand in "${NS_WEB_PAYLOAD:-}" \
+             "$(dirname "$0")/.." \
+             "$ROOT/usr/local/lib/ns-tunneling/panel-vip" \
+             "$ROOT/root/vip"; do
+    [[ -n "$_cand" && -f "$_cand/media/haproxy.cfg" ]] && { PAYLOAD="$_cand"; break; }
+done
+
+backup_file() { # $1=file -> cetak path backup (kosong bila tidak ada)
+    [[ -f "$1" ]] || return 0
+    local bak="$1.bak.$(date +%Y%m%d-%H%M%S)-$$"
+    cp -a "$1" "$bak" 2>/dev/null && printf '%s' "$bak"
+}
+
+# --- 1) hap.pem sinkron dengan sertifikat xray -------------------------
+sync_hap_pem() {
+    local crt="$ROOT/etc/xray/xray.crt" key="$ROOT/etc/xray/xray.key"
+    if [[ -s "$crt" && -s "$key" ]]; then
+        mkdir -p "$ROOT/etc/haproxy" || return 1
+        (umask 077; cat "$crt" "$key" > "$ROOT/etc/haproxy/hap.pem.tmp") \
+            && mv -f "$ROOT/etc/haproxy/hap.pem.tmp" "$ROOT/etc/haproxy/hap.pem" \
+            && chmod 0600 "$ROOT/etc/haproxy/hap.pem" \
+            && ok "hap.pem sinkron dari sertifikat $DOMAIN" && return 0
+        warn "gagal menulis /etc/haproxy/hap.pem"; return 1
+    fi
+    warn "sertifikat /etc/xray/xray.crt|key tidak ada; HAProxy HTTPS tidak akan start. Jalankan fixcert."
+    return 1
+}
+
+# --- 2) config HAProxy/nginx -------------------------------------------
+haproxy_cfg_src() {
+    local v=""
+    v="$(haproxy -v 2>/dev/null | head -n1 | awk '{print $3}')"
+    if [[ "$v" == 1.8* && -f "$PAYLOAD/media/haproxy-1.8.cfg" ]]; then
+        echo "$PAYLOAD/media/haproxy-1.8.cfg"
+    else
+        echo "$PAYLOAD/media/haproxy.cfg"
+    fi
+}
+
+install_config() { # $1=src $2=dst $3=label ; substitusi xxx -> domain
+    local src="$1" dst="$2" label="$3" bak tmp
+    bak="$(backup_file "$dst")"
+    mkdir -p "$(dirname "$dst")" || { warn "$label: gagal mkdir"; return 1; }
+    tmp="$dst.tmp.$$"
+    if sed "s/xxx/$DOMAIN/g" "$src" > "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$dst"; then
+        ok "$label dipasang dari payload${bak:+ (backup: $bak)}"
+        return 0
+    fi
+    rm -f "$tmp"; warn "$label: gagal dipasang"; return 1
+}
+
+fix_configs() {
+    [[ -n "$PAYLOAD" ]] || { warn "payload panel tidak ditemukan; config yang ada dipakai apa adanya."; return 0; }
+    local hacfg="$ROOT/etc/haproxy/haproxy.cfg"
+    local ngmain="$ROOT/etc/nginx/nginx.conf"
+    local ngxray="$ROOT/etc/nginx/conf.d/xray.conf"
+    # HAProxy: pasang ulang bila hilang, tidak valid, atau backend kuno
+    # (plain_http_handler -> 1011 tidak ada = HTTP timeout/503).
+    if [[ ! -s "$hacfg" ]] || ! grep -q 'plain_http_handler' "$hacfg" \
+       || ! grep -q '127.0.0.1:1011' "$hacfg" \
+       || grep -q 'alpn h2,http/1.1' "$hacfg" \
+       || ! grep -q 'alpn http/1.1,h2' "$hacfg" \
+       || { command -v haproxy >/dev/null 2>&1 && ! haproxy -f "$hacfg" -c -q >/dev/null 2>&1; }; then
+        local bak; bak="$(backup_file "$hacfg")"
+        if install_config "$(haproxy_cfg_src)" "$hacfg" "haproxy.cfg"; then
+            if command -v haproxy >/dev/null 2>&1 && ! haproxy -f "$hacfg" -c -q >/dev/null 2>&1; then
+                warn "haproxy.cfg payload tidak valid di HAProxy ini; rollback."
+                [[ -n "$bak" ]] && cp -a "$bak" "$hacfg"
+            fi
+        fi
+    else
+        ok "haproxy.cfg sudah benar (plain_http_handler -> 1011)"
+    fi
+    # nginx xray.conf: pasang ulang bila hilang / tanpa portal 1011.
+    if [[ ! -s "$ngxray" ]] || ! grep -q 'listen 1011' "$ngxray" \
+       || ! grep -q '127.0.0.1:8188' "$ngxray" \
+       || [[ "$(grep -c 'proxy_read_timeout 86400s' "$ngxray" 2>/dev/null)" -lt 10 ]]; then
+        # Config kuno: location WS Xray tanpa proxy_read_timeout panjang
+        # membuat WebSocket putus tiap ~60 detik idle (default nginx).
+        install_config "$PAYLOAD/media/xray.conf" "$ngxray" "nginx xray.conf" || true
+    else
+        # server_name kuno (domain lama) tidak menghalangi (server
+        # default), tapi rapikan supaya log/Host konsisten.
+        if ! grep -q "server_name $DOMAIN;" "$ngxray" && grep -q 'server_name ' "$ngxray"; then
+            sed -i "s/server_name [^;]*;/server_name $DOMAIN;/g" "$ngxray" \
+                && ok "server_name nginx diselaraskan ke $DOMAIN"
+        fi
+        ok "nginx xray.conf sudah ada (1010/1011 + portal 8188)"
+    fi
+    # nginx.conf utama: hanya bila hilang/tidak memuat xray.conf.
+    if [[ ! -s "$ngmain" ]] || ! grep -q 'conf.d/xray.conf' "$ngmain"; then
+        install_config "$PAYLOAD/media/nginx.conf" "$ngmain" "nginx.conf" || true
+    fi
+    # Validasi nginx; rollback xray.conf bila payload ditolak.
+    if command -v nginx >/dev/null 2>&1 && [[ -z "$ROOT" ]]; then
+        if ! nginx -t >/dev/null 2>&1; then
+            warn "nginx -t gagal:"
+            nginx -t 2>&1 | tail -5 >&2
+        else
+            ok "nginx -t valid"
+        fi
+    fi
+    # Unit portal + halaman fallback.
+    if [[ -f "$PAYLOAD/web-portal/ns-tunneling-portal.service" ]]; then
+        install_config "$PAYLOAD/web-portal/ns-tunneling-portal.service" \
+            "$ROOT/etc/systemd/system/ns-tunneling-portal.service" "unit ns-tunneling-portal" || true
+    fi
+    if [[ -f "$PAYLOAD/web-portal/index.html" && ! -s "$ROOT/var/www/html/index.html" ]]; then
+        mkdir -p "$ROOT/var/www/html"
+        cp -f "$PAYLOAD/web-portal/index.html" "$ROOT/var/www/html/index.html" \
+            && ok "halaman fallback portal dipasang"
+    fi
+}
+
+# --- 3) firewall ---------------------------------------------------------
+FIREWALL_OK=0
+fix_firewall() {
+    local p
+    if command -v iptables >/dev/null 2>&1; then
+        # Koneksi yang sudah jalan jangan sampai putus.
+        iptables -C INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null \
+            || iptables -I INPUT 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
+        iptables -C INPUT -i lo -j ACCEPT 2>/dev/null \
+            || iptables -I INPUT 1 -i lo -j ACCEPT 2>/dev/null || true
+        for p in $PUBLIC_PORTS; do
+            # Hapus DROP/REJECT per-port yang bentrok (penyebab timeout).
+            while iptables -C INPUT -p tcp --dport "$p" -j DROP 2>/dev/null; do
+                iptables -D INPUT -p tcp --dport "$p" -j DROP 2>/dev/null || break
+            done
+            while iptables -C INPUT -p tcp --dport "$p" -j REJECT 2>/dev/null; do
+                iptables -D INPUT -p tcp --dport "$p" -j REJECT 2>/dev/null || break
+            done
+            iptables -C INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null \
+                || iptables -I INPUT 1 -p tcp --dport "$p" -j ACCEPT 2>/dev/null \
+                || warn "iptables: gagal membuka port $p"
+        done
+        # Port internal proxy_protocol: hanya lokal.
+        for p in $INTERNAL_PORTS; do
+            iptables -C INPUT -i lo -p tcp --dport "$p" -j ACCEPT 2>/dev/null \
+                || iptables -I INPUT 1 -i lo -p tcp --dport "$p" -j ACCEPT 2>/dev/null || true
+            iptables -C INPUT -p tcp --dport "$p" -j DROP 2>/dev/null \
+                || iptables -A INPUT -p tcp --dport "$p" -j DROP 2>/dev/null || true
+        done
+        FIREWALL_OK=1
+        ok "iptables: port web publik dibuka ($PUBLIC_PORTS), internal $INTERNAL_PORTS khusus lokal"
+    else
+        warn "iptables tidak ditemukan; firewall tidak diubah."
+    fi
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+        for p in $PUBLIC_PORTS; do ufw allow "$p/tcp" >/dev/null 2>&1 || true; done
+        ok "ufw aktif: port web diizinkan"
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        for p in $PUBLIC_PORTS; do
+            firewall-cmd --permanent --add-port="$p/tcp" >/dev/null 2>&1 || true
+        done
+        firewall-cmd --reload >/dev/null 2>&1 || true
+        ok "firewalld aktif: port web diizinkan"
+    fi
+    # Persist supaya tidak hilang sesudah reboot.
+    if command -v netfilter-persistent >/dev/null 2>&1; then
+        netfilter-persistent save >/dev/null 2>&1 || true
+    elif command -v iptables-save >/dev/null 2>&1; then
+        mkdir -p "$ROOT/etc/iptables" 2>/dev/null \
+            && iptables-save > "$ROOT/etc/iptables/rules.v4" 2>/dev/null || true
+    fi
+}
+
+# --- 4) service ----------------------------------------------------------
+fix_services() {
+    command -v systemctl >/dev/null 2>&1 || { warn "systemctl tidak ada."; return 1; }
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    local svc
+    for svc in ns-tunneling-portal nginx haproxy; do
+        systemctl enable "$svc" >/dev/null 2>&1 || true
+    done
+    # Urutan: portal (8188) -> nginx (1010/1011) -> haproxy (80/443).
+    for svc in ns-tunneling-portal nginx haproxy; do
+        if systemctl restart "$svc" >/dev/null 2>&1; then
+            ok "service $svc restart OK"
+        else
+            warn "service $svc gagal restart:"
+            systemctl status "$svc" --no-pager -l 2>&1 | tail -15 >&2 || true
+            journalctl -u "$svc" -n 20 --no-pager 2>&1 | tail -20 >&2 || true
+        fi
+    done
+    sleep 1
+}
+
+# --- 5) verifikasi lokal ---------------------------------------------------
+listening() { # $1=port
+    if command -v ss >/dev/null 2>&1; then
+        ss -ltnH "sport = :$1" 2>/dev/null | grep -q .
+    elif command -v netstat >/dev/null 2>&1; then
+        netstat -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$1\$"
+    else
+        return 1
+    fi
+}
+http_code() { # argumen curl...
+    local code
+    code="$(curl -s -o /dev/null -m 8 -w '%{http_code}' "$@" 2>/dev/null)" || code="000"
+    [[ "$code" =~ ^[0-9]{3}$ ]] || code="000"
+    printf '%s' "$code"
+}
+
+WEB_OK=0; WEB_HTTP="000"; WEB_HTTPS="000"; WEB_PORTAL="000"
+WS_OK=0; WS_PLAIN="000"; WS_TLS="000"
+# Port publik WS (NAT NodeKPT 30014/30015; IP publik 80/443).
+WS_PLAIN_PORT=80; WS_TLS_PORT=443
+for _np in "$(dirname "$0")/ns-nat-ports" /usr/local/sbin/ns-nat-ports; do
+    [[ -f "$_np" ]] && { . "$_np"; break; }
+done
+[[ "${NS_WS_PLAIN_PORT:-}" =~ ^[0-9]+$ ]] && WS_PLAIN_PORT="$NS_WS_PLAIN_PORT"
+[[ "${NS_WS_TLS_PORT:-}" =~ ^[0-9]+$ ]] && WS_TLS_PORT="$NS_WS_TLS_PORT"
+LISTEN_80=0; LISTEN_443=0
+ws_code() { # argumen curl... -> kode HTTP upgrade WebSocket /vmess
+    # WAJIB --http1.1: upgrade WebSocket hanya ada di HTTP/1.1. Tanpa
+    # ini curl menegosiasikan ALPN h2 ke HAProxy, lalu header
+    # Connection/Upgrade (terlarang di HTTP/2) ditolak nginx 400 --
+    # itulah WS_TLS=400 di v67 padahal WS polos 101. Klien WS Xray
+    # juga memakai HTTP/1.1; gRPC tetap h2 (hanya menawarkan h2).
+    local code
+    code="$(curl -s -o /dev/null -m 8 --http1.1 -w '%{http_code}' \
+        -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+        -H 'Sec-WebSocket-Version: 13' \
+        -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$@" 2>/dev/null)" || code="000"
+    [[ "$code" =~ ^[0-9]{3}$ ]] || code="000"
+    printf '%s' "$code"
+}
+verify_web() {
+    local p st
+    say "-- Listening --"
+    for p in 80 443 1010 1011 8188; do
+        if listening "$p"; then st="LISTEN"; else st="TIDAK LISTEN"; fi
+        printf '  port %-6s : %s\n' "$p" "$st"
+        [[ "$p" == "80" && "$st" == "LISTEN" ]] && LISTEN_80=1
+        [[ "$p" == "443" && "$st" == "LISTEN" ]] && LISTEN_443=1
+    done
+    if command -v curl >/dev/null 2>&1; then
+        WEB_HTTP="$(http_code -H "Host: $DOMAIN" "http://127.0.0.1/")"
+        WEB_HTTPS="$(http_code -k --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/")"
+        WEB_PORTAL="$(http_code "http://127.0.0.1:8188/")"
+        WS_PLAIN="$(ws_code -H "Host: $DOMAIN" "http://127.0.0.1/vmess")"
+        WS_TLS="$(ws_code -k --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/vmess")"
+    fi
+    say "  WS polos  :$WS_PLAIN_PORT/vmess -> HTTP $WS_PLAIN (101 = upgrade OK)"
+    say "  WS TLS    :$WS_TLS_PORT/vmess -> HTTP $WS_TLS (101 = upgrade OK)"
+    if [[ "$WS_PLAIN" == "101" && "$WS_TLS" == "101" ]]; then
+        WS_OK=1
+        ok "WebSocket polos (port publik $WS_PLAIN_PORT) dan WS TLS (port publik $WS_TLS_PORT) sama-sama upgrade 101"
+    else
+        warn "WebSocket belum upgrade 101 (polos=$WS_PLAIN tls=$WS_TLS). Cek xray + nginx: systemctl status xray nginx --no-pager -l"
+    fi
+    say "-- Jawaban lokal --"
+    say "  http://$DOMAIN/   -> HTTP $WEB_HTTP"
+    say "  https://$DOMAIN/  -> HTTP $WEB_HTTPS"
+    say "  portal 127.0.0.1:8188 -> HTTP $WEB_PORTAL"
+    if [[ "$LISTEN_80" == "1" && "$LISTEN_443" == "1" \
+       && "$WEB_HTTP" != "000" && "$WEB_HTTPS" != "000" ]]; then
+        WEB_OK=1
+        ok "Web portal menjawab lokal di http://$DOMAIN/ dan https://$DOMAIN/"
+        if [[ "$WS_PLAIN_PORT" != "80" || "$WS_TLS_PORT" != "443" ]]; then
+            say "VPS NAT: web/WS polos dibuka lewat port publik $WS_PLAIN_PORT,"
+            say "WS TLS lewat $WS_TLS_PORT (bukan 80/443). Link akun sudah"
+            say "memakai port publik itu."
+        else
+            say "Bila dari HP/luar masih timeout padahal lokal OK: yang menutup"
+            say "adalah firewall provider VPS (security group di panel provider)"
+            say "-- buka TCP 80 dan 443 di sana. Dari dalam VPS tidak bisa dibuka."
+        fi
+    else
+        warn "Web belum menjawab lokal. Cek: systemctl status haproxy nginx ns-tunneling-portal --no-pager -l"
+        warn "dan: ss -ltnp | grep -E ':(80|443|1010|1011|8188) '"
+    fi
+}
+
+case "$MODE" in
+    --firewall-only)
+        fix_firewall
+        printf 'FIREWALL_OK=%s\n' "$FIREWALL_OK"
+        [[ "$FIREWALL_OK" == "1" ]] && exit 0 || exit 1
+        ;;
+    --verify-only)
+        verify_web
+        ;;
+    full|"")
+        say "== fixweb: web portal $DOMAIN =="
+        sync_hap_pem || true
+        fix_configs
+        fix_firewall
+        fix_services
+        verify_web
+        ;;
+    *)
+        echo "Pakai: fixweb [--firewall-only|--verify-only]" >&2; exit 2
+        ;;
+esac
+
+printf 'WEB_OK=%s\nWEB_HTTP=%s\nWEB_HTTPS=%s\nWEB_PORTAL=%s\nWEB_LISTEN_80=%s\nWEB_LISTEN_443=%s\nFIREWALL_OK=%s\n' \
+    "$WEB_OK" "$WEB_HTTP" "$WEB_HTTPS" "$WEB_PORTAL" "$LISTEN_80" "$LISTEN_443" "$FIREWALL_OK"
+printf 'WS_OK=%s\nWS_PLAIN=%s\nWS_TLS=%s\nWS_PLAIN_PORT=%s\nWS_TLS_PORT=%s\n' \
+    "$WS_OK" "$WS_PLAIN" "$WS_TLS" "$WS_PLAIN_PORT" "$WS_TLS_PORT"
+[[ "$WEB_OK" == "1" && "$WS_OK" == "1" ]] && exit 0 || exit 1

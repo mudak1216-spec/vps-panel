@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+# Pastikan locale UTF-8 agar hitungan lebar karakter kotak benar.
+case "$(locale charmap 2>/dev/null)" in UTF-8|utf8) ;; *) export LC_ALL=C.UTF-8 2>/dev/null || true;; esac
+# NS TUNNELING VIP - main menu
+# Anti ledakan proses: menu hanya untuk terminal interaktif. Dipanggil
+# dari cron/pipe (stdin bukan tty) langsung keluar -- dulu clearlog
+# cron memanggil menu, read EOF, menu memanggil dirinya 7.941 lapis
+# sampai RAM VPS habis.
+[[ -t 0 ]] || exit 0
+# Gaya terminal: kotak garis tipis cyan, header grup hijau "▶ ...",
+# menu dua kolom "[01] Label", Danger Zone merah.
+FR='\033[38;5;81m'    # frame: cyan
+GD='\033[38;5;114m'   # header grup: hijau
+TT='\033[1;38;5;81m'  # title: cyan bold
+NM='\033[38;5;81m'    # menu numbers: cyan
+WH='\033[1;97m'       # label / nilai: putih
+CY='\033[38;5;81m'    # nilai cyan (domain / url)
+GN='\033[38;5;114m'   # hijau / ON
+RD='\033[38;5;196m'   # merah / OFF / bahaya
+GR='\033[38;5;245m'   # abu muted
+NC='\033[0m'
+
+COLOR_CONF="/etc/autoscript-vip/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+
+TERM_COLS="$(tput cols 2>/dev/null || true)"
+[[ "$TERM_COLS" =~ ^[0-9]+$ ]] || TERM_COLS="${COLUMNS:-80}"
+W=$TERM_COLS
+(( W > 78 )) && W=78
+(( W < 54 )) && W=54
+IW=$((W - 2))
+TWO_COL=0; (( W >= 66 )) && TWO_COL=1
+
+plain_len() {
+    local t="$1"
+    t="${t//●/.}"; t="${t//○/.}"; t="${t//▶/.}"; t="${t//•/.}"
+    t="${t//█/.}"; t="${t//░/.}"; t="${t//─/.}"; t="${t//│/.}"
+    printf '%s' "${#t}"
+}
+strip_ansi() { printf '%s' "$1" | sed 's/\x1b\[[0-9;]*m//g'; }
+repeat() { local c="$1" n="$2" s=""; while (( n-- > 0 )); do s+="$c"; done; printf '%s' "$s"; }
+trunc() { # $1 teks, $2 lebar maks
+    local t="$1"
+    if (( ${#t} > $2 )); then printf '%s' "${t:0:$(( $2 - 1 ))}…"; else printf '%s' "$t"; fi
+}
+bar_top() { printf '%b┌%s┐%b\n' "$FR" "$(repeat '─' "$IW")" "$NC"; }
+bar_sep() { printf '%b├%s┤%b\n' "$FR" "$(repeat '─' "$IW")" "$NC"; }
+bar_bot() { printf '%b└%s┘%b\n' "$FR" "$(repeat '─' "$IW")" "$NC"; }
+row_raw() { # $1 isi berwarna; $2 warna frame (default cyan)
+    local plain pad bc="${2:-$FR}"
+    plain="$(strip_ansi "$1")"
+    pad=$((IW - 2 - $(plain_len "$plain")))
+    (( pad < 0 )) && pad=0
+    printf '%b│%b %s%*s %b│%b\n' "$bc" "$NC" "$1" "$pad" '' "$bc" "$NC"
+}
+center_raw() {
+    local plain total left right plen
+    plain="$(strip_ansi "$1")"
+    total=$((IW - 2)); plen="$(plain_len "$plain")"
+    left=$(((total - plen) / 2)); (( left < 0 )) && left=0
+    right=$((total - plen - left)); (( right < 0 )) && right=0
+    printf '%b│%b %*s%s%*s %b│%b\n' "$FR" "$NC" "$left" '' "$1" "$right" '' "$FR" "$NC"
+}
+grad_text() { # gradien per karakter cyan -> hijau
+    local text="$1" i n=${#1} r g b
+    for ((i = 0; i < n; i++)); do
+        if (( n > 1 )); then
+            r=$((34 + (74 - 34) * i / (n - 1)))
+            g=$((211 + (222 - 211) * i / (n - 1)))
+            b=$((238 + (128 - 238) * i / (n - 1)))
+        else r=34; g=211; b=238; fi
+        printf '\033[1;38;2;%d;%d;%dm%s' "$r" "$g" "$b" "${text:i:1}"
+    done
+    printf '%b' "$NC"
+}
+group_header() { # $1 nama grup, $2 warna (default hijau)
+    local color="${2:-$GD}" bc="$FR" label fill
+    [[ "$color" == "$RD" ]] && bc="$RD"
+    label="▶ $1 "
+    fill=$((IW - 2 - $(plain_len "$label")))
+    (( fill < 0 )) && fill=0
+    printf '%b┌%s┐%b\n' "$bc" "$(repeat '─' "$IW")" "$NC"
+    printf '%b│%b %b%s%b%b%s%b %b│%b\n' "$bc" "$NC" "$color" "$label" "$NC" \
+        "$bc" "$(repeat '─' "$fill")" "$NC" "$bc" "$NC"
+    printf '%b├%s┤%b\n' "$bc" "$(repeat '─' "$IW")" "$NC"
+}
+group_bot() { # $1 warna frame opsional
+    printf '%b└%s┘%b\n' "${1:-$FR}" "$(repeat '─' "$IW")" "$NC"
+}
+# Baris dua kolom: kiri & kanan masing-masing teks berwarna.
+# Lebar kolom = (IW-5)/2; pemisah "│" cyan di tengah.
+row_2col() {
+    local left="$1" right="$2" bc="${3:-$FR}" colw plain pad
+    if (( TWO_COL == 0 )); then
+        [[ -n "$left" ]] && row_raw "$left" "$bc"
+        [[ -n "$right" ]] && row_raw "$right" "$bc"
+        return
+    fi
+    colw=$(((IW - 5) / 2))
+    plain="$(strip_ansi "$left")"
+    pad=$((colw - $(plain_len "$plain")))
+    (( pad < 0 )) && pad=0
+    local rplain rpad
+    rplain="$(strip_ansi "$right")"
+    rpad=$((IW - 5 - colw - $(plain_len "$rplain")))
+    (( rpad < 0 )) && rpad=0
+    printf '%b│%b %s%*s %b│%b %s%*s %b│%b\n' "$bc" "$NC" "$left" "$pad" '' \
+        "$bc" "$NC" "$right" "$rpad" '' "$bc" "$NC"
+}
+kv2() { # label nilai [warna] -> "LABEL nilai" label muted, nilai dipotong
+    local maxv=$(( (IW - 5) / 2 - ${#1} - 1 ))
+    (( TWO_COL == 0 )) && maxv=$((IW - 4 - ${#1}))
+    printf '%b%s %b%s%b' "$GR" "$1" "${3:-$WH}" "$(trunc "$2" "$maxv")" "$NC"
+}
+menu_item() { # $1 nomor $2 label
+    if [[ "$1" == "0" || "$1" == "00" || "$1" == "99" ]]; then
+        printf '%b[%2s]%b %b%s%b' "$RD" "$1" "$NC" "$WH" "$2" "$NC"
+    else
+        printf '%b[%2s]%b %b%s%b' "$NM" "$1" "$NC" "$WH" "$2" "$NC"
+    fi
+}
+
+clear
+IPVPS="$(curl -fsS --connect-timeout 2 --max-time 3 ipv4.icanhazip.com 2>/dev/null || cat /etc/xray/ipvps 2>/dev/null || echo 'Tidak terdeteksi')"
+domain="$(cat /etc/xray/domain 2>/dev/null || echo 'Belum diatur')"
+nsdomain="$(cat /etc/slowdns/nsdomain 2>/dev/null || echo '-')"
+MODEL="$(. /etc/os-release 2>/dev/null; printf '%s' "${PRETTY_NAME:-Linux}")"
+CORE="$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo)"
+ARCH="$(uname -m 2>/dev/null || echo x86_64)"
+DATEVPS="$(date +'%d %b %Y')"
+TIMEVPS="$(date +'%H:%M %Z')"
+UPTIMEVPS="$(uptime -p 2>/dev/null | sed 's/^up //')"
+[[ -n "$UPTIMEVPS" ]] || UPTIMEVPS="-"
+read -r tram uram < <(free -m 2>/dev/null | awk 'NR==2 {print $2, $3}')
+tram="${tram:-0}"; uram="${uram:-0}"
+[[ "$tram" =~ ^[0-9]+$ ]] || tram=0
+[[ "$uram" =~ ^[0-9]+$ ]] || uram=0
+rampct=0; (( tram > 0 )) && rampct=$((uram * 100 / tram))
+barfill=$((rampct * 14 / 100)); (( barfill > 14 )) && barfill=14
+barempty=$((14 - barfill))
+RAMFILL="$(repeat '█' "$barfill")"
+RAMEMPTY="$(repeat '░' "$barempty")"
+ram_gb() { awk -v m="$1" 'BEGIN { printf "%.1f", m / 1024 }'; }
+
+is_active() { systemctl is-active --quiet "$1" 2>/dev/null; }
+svc_on() { local s; for s in "$@"; do is_active "$s" && return 0; done; return 1; }
+svc_dot() { # $1 label, sisanya unit -> "● Label" hijau / "○ Label" merah
+    local label="$1"; shift
+    if svc_on "$@"; then printf '%b●%b %b%s%b' "$GN" "$NC" "$WH" "$label" "$NC"
+    else printf '%b○%b %b%s%b' "$RD" "$NC" "$WH" "$label" "$NC"; fi
+}
+
+# Hitungan akun dari database yang sama dengan cekakun/helper.
+_sldf="/etc/ns-tunneling/slowdns-users"; [[ -f "$_sldf" ]] || _sldf="/dev/null"
+ssh1=0; sld=0
+if [[ -f /etc/ssh/.ssh.db ]]; then
+    # File mark dibaca di BEGIN via getline (bukan pola NR==FNR dua file):
+    # bila slowdns-users kosong/tidak ada, NR==FNR ikut menelan semua baris
+    # DB SSH sebagai "file pertama" sehingga hitungan selalu 0.
+    read -r ssh1 sld < <(awk -v markfile="$_sldf" 'BEGIN { while ((getline line < markfile) > 0) { split(line, a); if (a[1] != "") mark[a[1]] = 1 } close(markfile) } $1 == "#ssh#" { if ($2 in mark) s++; else n++ } END { print n+0, s+0 }' /etc/ssh/.ssh.db 2>/dev/null)
+    ssh1="${ssh1:-0}"; sld="${sld:-0}"
+fi
+unset _sldf
+vla="$(grep -c '^### ' /etc/vless/.vless.db 2>/dev/null || true)"; vla="${vla:-0}"
+vma="$(grep -c '^### ' /etc/vmess/.vmess.db 2>/dev/null || true)"; vma="${vma:-0}"
+trb="$(grep -c '^### ' /etc/trojan/.trojan.db 2>/dev/null || true)"; trb="${trb:-0}"
+ssa="$(grep -c '^### ' /etc/shadowsocks/.shadowsocks.db 2>/dev/null || true)"; ssa="${ssa:-0}"
+hyx="$(grep -c '^### ' /etc/hysteria/.hysteria.db 2>/dev/null || true)"; hyx="${hyx:-0}"
+total_akun=$((ssh1 + sld + vla + vma + trb + ssa + hyx))
+
+# Tambahan data nyata: akun kedaluwarsa (tanggal < hari ini) dari DB yang sama.
+today="$(date +%Y-%m-%d)"
+expired_akun=0
+for _db in /etc/vless/.vless.db /etc/vmess/.vmess.db /etc/trojan/.trojan.db \
+           /etc/shadowsocks/.shadowsocks.db /etc/hysteria/.hysteria.db; do
+    [[ -f "$_db" ]] || continue
+    _n="$(awk -v t="$today" '$1 == "###" && $3 ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/ && $3 < t {n++} END {print n+0}' "$_db" 2>/dev/null)"
+    expired_akun=$((expired_akun + ${_n:-0}))
+done
+if [[ -f /etc/ssh/.ssh.db ]]; then
+    _n="$(awk -v t="$today" '$1 == "#ssh#" && $6 ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/ && $6 < t {n++} END {print n+0}' /etc/ssh/.ssh.db 2>/dev/null)"
+    expired_akun=$((expired_akun + ${_n:-0}))
+fi
+unset _db _n
+
+# Tambahan data nyata: sisa masa aktif sertifikat TLS.
+cert_info=""
+if [[ -s /etc/xray/xray.crt ]] && command -v openssl >/dev/null 2>&1; then
+    _end="$(openssl x509 -in /etc/xray/xray.crt -noout -enddate 2>/dev/null | cut -d= -f2-)"
+    if [[ -n "$_end" ]]; then
+        _end_s="$(date -d "$_end" +%s 2>/dev/null || echo 0)"
+        _now_s="$(date +%s)"
+        if [[ "$_end_s" =~ ^[0-9]+$ ]] && (( _end_s > 0 )); then
+            cert_days=$(( (_end_s - _now_s) / 86400 ))
+            cert_info="$cert_days hari"
+        fi
+    fi
+    unset _end _end_s _now_s
+fi
+
+# Status layanan (sekali cek, dipakai baris RAM + grup SERVICE STATUS).
+svc_defs=(
+    "SSH 22|ssh sshd"
+    "Nginx 80/443|nginx"
+    "HAProxy 443|haproxy"
+    "Xray|xray"
+    "Dropbear 109/143|dropbear"
+    "WS 80|ws ns-onering"
+    "SlowDNS 53|slowdns slowdns-mux"
+    "UDP|udp-custom"
+)
+svc_labels=(); svc_states=(); svc_active=0
+for _def in "${svc_defs[@]}"; do
+    _label="${_def%%|*}"; _units="${_def#*|}"
+    svc_labels+=("$_label")
+    # shellcheck disable=SC2086
+    if svc_on $_units; then svc_states+=(1); svc_active=$((svc_active + 1)); else svc_states+=(0); fi
+done
+unset _def _label _units
+
+printf '\n'
+bar_top
+center_raw "$(grad_text 'N S   T U N N E L I N G   V I P')"
+center_raw "$(printf '%bPremium VPS Panel%b' "$GR" "$NC")"
+bar_bot
+printf '\n'
+
+group_header "SERVER PROFILE"
+row_2col "$(kv2 'OS   ' "$MODEL")" "$(kv2 'IP    ' "$IPVPS" "$CY")"
+row_2col "$(kv2 'CPU  ' "$CORE Core ($ARCH)")" "$(kv2 'DOMAIN' "$domain" "$CY")"
+row_2col "$(kv2 'UP   ' "$UPTIMEVPS")" "$(kv2 'NS DNS' "$nsdomain" "$CY")"
+if [[ "$domain" == "Belum diatur" ]]; then _web="-"; else _web="https://${domain}"; fi
+row_2col "$(kv2 'WEB  ' "$_web" "$CY")" "$(kv2 'WAKTU ' "$DATEVPS • $TIMEVPS")"
+bar_sep
+if (( TWO_COL )); then
+    row_raw "$(printf '%bRAM %b%s%b%s%b %b%d%%%b %b(%sGi / %sGi)%b   %bAKUN %b%s total%b   %bLAYANAN %b● %s aktif%b' \
+        "$GR" "$GN" "$RAMFILL" "$GR" "$RAMEMPTY" "$NC" "$WH" "$rampct" "$NC" \
+        "$GR" "$(ram_gb "$uram")" "$(ram_gb "$tram")" "$NC" \
+        "$GR" "$WH" "$total_akun" "$NC" "$GR" "$GN" "$svc_active" "$NC")"
+else
+    row_raw "$(printf '%bRAM %b%s%b%s%b %b%d%%%b %b(%sGi / %sGi)%b' \
+        "$GR" "$GN" "$RAMFILL" "$GR" "$RAMEMPTY" "$NC" "$WH" "$rampct" "$NC" \
+        "$GR" "$(ram_gb "$uram")" "$(ram_gb "$tram")" "$NC")"
+    row_raw "$(printf '%bAKUN %b%s total%b   %bLAYANAN %b● %s aktif%b' \
+        "$GR" "$WH" "$total_akun" "$NC" "$GR" "$GN" "$svc_active" "$NC")"
+fi
+bar_sep
+if (( TWO_COL )); then
+    row_raw "$(printf '%bSSH %b%s%b   %bVMESS %b%s%b   %bVLESS %b%s%b   %bTROJAN %b%s%b   %bSS %b%s%b   %bHY %b%s%b   %bSLOWDNS %b%s%b' \
+        "$GR" "$GN" "$ssh1" "$NC" "$GR" "$GN" "$vma" "$NC" "$GR" "$GN" "$vla" "$NC" \
+        "$GR" "$GN" "$trb" "$NC" "$GR" "$GN" "$ssa" "$NC" "$GR" "$GN" "$hyx" "$NC" \
+        "$GR" "$GN" "$sld" "$NC")"
+else
+    row_raw "$(printf '%bSSH %b%s%b  %bVMESS %b%s%b  %bVLESS %b%s%b  %bTROJAN %b%s%b' \
+        "$GR" "$GN" "$ssh1" "$NC" "$GR" "$GN" "$vma" "$NC" "$GR" "$GN" "$vla" "$NC" "$GR" "$GN" "$trb" "$NC")"
+    row_raw "$(printf '%bSS %b%s%b  %bHY %b%s%b  %bSLOWDNS %b%s%b' \
+        "$GR" "$GN" "$ssa" "$NC" "$GR" "$GN" "$hyx" "$NC" "$GR" "$GN" "$sld" "$NC")"
+fi
+if (( expired_akun > 0 )) || [[ -n "$cert_info" ]]; then
+    _extra=""
+    if (( expired_akun > 0 )); then
+        _extra="$(printf '%b⚠ %s akun kedaluwarsa%b' "$RD" "$expired_akun" "$NC")"
+    fi
+    if [[ -n "$cert_info" ]]; then
+        [[ -n "$_extra" ]] && _extra="$_extra   "
+        if (( cert_days < 14 )); then
+            _extra="$_extra$(printf '%bSertifikat TLS: sisa %s%b' "$RD" "$cert_info" "$NC")"
+        else
+            _extra="$_extra$(printf '%bSertifikat TLS: sisa %s%b' "$GR" "$cert_info" "$NC")"
+        fi
+    fi
+    row_raw "$_extra"
+    unset _extra
+fi
+group_bot
+printf '\n'
+
+group_header "SERVICE STATUS"
+_svc_line() { # indeks layanan dipisah spasi -> satu baris titik status
+    local out="" i
+    for i in "$@"; do
+        [[ -n "$out" ]] && out="$out    "
+        if (( svc_states[i] )); then
+            out="$out$(printf '%b●%b %b%s%b' "$GN" "$NC" "$WH" "${svc_labels[i]}" "$NC")"
+        else
+            out="$out$(printf '%b○%b %b%s%b' "$RD" "$NC" "$WH" "${svc_labels[i]}" "$NC")"
+        fi
+    done
+    row_raw "$out"
+}
+if (( TWO_COL )); then
+    _svc_line 0 1 2 3
+    _svc_line 4 5 6 7
+else
+    _svc_line 0 1
+    _svc_line 2 3
+    _svc_line 4 5
+    _svc_line 6 7
+fi
+group_bot
+printf '\n'
+
+group_header "MENU AKUN"
+row_2col "$(menu_item 01 'SSH Menu')"      "$(menu_item 05 'SlowDNS Menu')"
+row_2col "$(menu_item 02 'VMess Menu')"    "$(menu_item 06 'Shadowsocks Menu')"
+row_2col "$(menu_item 03 'VLess Menu')"    "$(menu_item 07 'Hysteria Menu')"
+row_2col "$(menu_item 04 'Trojan Menu')"   ""
+group_bot
+printf '\n'
+
+group_header "SISTEM & ALAT"
+row_2col "$(menu_item 08 'UDP Install')"      "$(menu_item 14 'Running / Status')"
+row_2col "$(menu_item 09 'Backup / Restore')" "$(menu_item 15 'Info Port')"
+row_2col "$(menu_item 10 'Gotop / RAM')"      "$(menu_item 16 'Change Domain')"
+row_2col "$(menu_item 11 'Restart All')"      "$(menu_item 17 'Fix Cert')"
+row_2col "$(menu_item 12 'Colour')"           "$(menu_item 18 'Change Banner')"
+row_2col "$(menu_item 13 'Update Menu')"      "$(menu_item 19 'Restart Banner')"
+row_2col "$(menu_item 20 'Speedtest')"        "$(menu_item 22 'Web Portal')"
+row_2col "$(menu_item 21 'Extras')"           ""
+group_bot
+printf '\n'
+
+group_header "DANGER ZONE" "$RD"
+row_2col "" "$(menu_item 0 'Keluar')" "$RD"
+group_bot "$RD"
+printf '\n%bSelect an option: %b' "$CY" "$NC"
+read -r opt || exit 0
+case "$opt" in
+    1|01) clear; m-sshws ;;
+    2|02) clear; m-vmess ;;
+    3|03) clear; m-vless ;;
+    4|04) clear; m-trojan ;;
+    5|05) clear; m-slowdns ;;
+    6|06) clear; m-ssws ;;
+    7|07) clear; m-hy ;;
+    8|08) clear; udepe ;;
+    9|09) clear; menu-backup ;;
+    10) clear; gotop ;;
+    11) clear; restart ;;
+    12) clear; change-color ;;
+    13) clear; update-menu ;;
+    14) clear; run ;;
+    15) clear; prot ;;
+    16) clear; addhost ;;
+    17) clear; fixcert ;;
+    18) clear; nano /etc/issue.net ;;
+    19) clear; /etc/init.d/dropbear restart ;;
+    20) clear; speedtest ;;
+    21) clear; m-system ;;
+    22) clear; web-accounts ;;
+    0|00) exit ;;
+    x) exec menu ;;
+    *) clear; exec menu ;;
+esac

@@ -1,0 +1,130 @@
+#!/bin/bash
+R="\e[1;31m"
+G="\e[92;1m"
+Y="\e[33m"
+B="\e[36m"
+C="\e[36m"
+M="\e[32m"
+W="\e[37;1m"
+NC="\e[0m"
+# Helper tampilan bersama (ui-theme); bila tidak ada, pakai fallback di bawah.
+_UI_THEME=""
+for _ui_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+    [[ -f "$_ui_p" ]] && { _UI_THEME="$_ui_p"; break; }
+done
+[[ -n "$_UI_THEME" ]] && . "$_UI_THEME" || true
+unset _ui_p _UI_THEME
+# Fallback tampilan bila ui-theme tidak ditemukan (instalasi lama):
+# fungsi yang sama, gaya polos tanpa kotak. Script tetap jalan.
+if ! type ui_title >/dev/null 2>&1; then
+: "${FR:=\033[38;5;81m}"; : "${GD:=\033[38;5;114m}"; : "${TT:=\033[1;38;5;81m}"
+: "${NM:=\033[1;38;5;81m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+: "${GN:=\033[38;5;114m}"; : "${RD:=\033[38;5;196m}"; : "${GR:=\033[38;5;245m}"
+: "${R:=\033[1;31m}"; : "${G:=\033[92;1m}"; : "${NC:=\033[0m}"
+ui_title() { echo -e "${TT}$1${NC}"; }
+ui_end() { :; }
+ui_sep() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_bar_top() { ui_sep; }
+ui_bar_sep() { ui_sep; }
+ui_bar_bot() { ui_sep; }
+ui_section() { echo -e "${GD}▶ $1${NC}"; }
+ui_row() { echo -e " $1"; }
+ui_center() { echo -e " $1"; }
+ui_item() { if [[ "$1" == "0" || "$1" == "00" ]]; then printf '  %b[%2s]%b %s\n' "$RD" "$1" "$NC" "$2"; else printf '  %b[%2s]%b %s\n' "$NM" "$1" "$NC" "$2"; fi; }
+ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_kv_plain() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_divider() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_ok() { printf '%b[OK]%b %s\n' "$GN" "$NC" "$1"; }
+ui_err() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1"; }
+ui_note() { printf '%b%s%b\n' "$GR" "$1" "$NC"; }
+fi
+MYIP=$(wget -qO- ipinfo.io/ip);
+clear
+ui_title "LIST MEMBER SSH"
+printf '%-17s %-20s %s\n' "USERNAME" "EXP DATE" "STATUS"
+ui_divider
+while read expired
+do
+AKUN="$(echo $expired | cut -d: -f1)"
+ID="$(echo $expired | grep -v nobody | cut -d: -f3)"
+exp="$(chage -l "$AKUN" | grep "Account expires" | awk -F": " '{print $2}')"
+status="$(passwd -S "$AKUN" | awk '{print $2}' )"
+if [[ ${ID:-0} -ge 1000 ]]; then
+if [[ "$status" = "L" ]]; then
+printf "%-17s %2s %-17s %2s \n" "$AKUN" "$exp     " "LOCKED"
+else
+printf "%-17s %2s %-17s %2s \n" "$AKUN" "$exp     " "UNLOCKED"
+fi
+fi
+done < /etc/passwd
+ui_divider
+echo -e "           Masukan Usernamenya              "
+echo -e "${Y}──────────────────────────────────────────\033[0m"  
+read -p "Username : " User
+# Validasi + cek berjangkar: dulu `egrep "^$User"` tanpa ":" — renew `ali`
+# lolos bila `alice` ada, lalu usermod gagal diam-diam tapi layar
+# mengklaim sukses.
+if [[ ! "$User" =~ ^[a-zA-Z0-9_]+$ ]]; then
+clear
+ui_title "PERPANJANG MASA AKTIF SSH"
+echo -e ""
+ui_err "Username tidak valid (huruf/angka/underscore)."
+echo -e ""
+ui_divider
+echo -e ""
+read -n 1 -s -r -p "Press any key to back"
+exec menu
+fi
+grep -q "^${User}:" /etc/passwd
+if [ $? -eq 0 ]; then
+until [[ "$Days" =~ ^[0-9]{1,3}$ ]] && (( 10#$Days >= 1 && 10#$Days <= 365 )); do
+read -p "Day Extend (1-365) : " Days
+done
+# Perpanjang dari tanggal kedaluwarsa LAMA (bukan hari ini) — pola renew*
+# lain + portal: sisa masa aktif tidak hilang.
+old_exp=$(chage -l "$User" | grep "Account expires" | awk -F": " '{print $2}')
+old_epoch=0
+if [[ -n "$old_exp" && "$old_exp" != "never" ]]; then
+  old_epoch=$(date -d "$old_exp" +%s 2>/dev/null || echo 0)
+fi
+Today=`date +%s`
+if (( old_epoch > Today )); then
+  base=$old_epoch
+else
+  base=$Today
+fi
+Expire_On=$(( base + Days * 86400 ))
+Expiration=$(date -u --date="1970-01-01 $Expire_On sec GMT" +%Y/%m/%d)
+Expiration_Display=$(date -u --date="1970-01-01 $Expire_On sec GMT" '+%d %b %Y')
+passwd -u "$User"
+usermod -e  $Expiration "$User"
+# DB portal/cekakun harus ikut diperbarui, kalau tidak portal menganggap
+# akun kedaluwarsa pada tanggal lama dan menghapusnya (purge_expired).
+if [[ -f /etc/ssh/.ssh.db ]]; then
+  _exp_disp="$(date -u --date="1970-01-01 $Expire_On sec GMT" '+%d %b, %Y')"
+  awk -v u="$User" -v nd="$_exp_disp" 'BEGIN{OFS=" "} $1 == "#ssh#" && $2 == u {$0 = $1 OFS $2 OFS $3 OFS $4 OFS $5 OFS nd} {print}' /etc/ssh/.ssh.db > /etc/ssh/.ssh.db.tmp && cat /etc/ssh/.ssh.db.tmp > /etc/ssh/.ssh.db
+  rm -f /etc/ssh/.ssh.db.tmp
+fi
+clear
+ui_title "PERPANJANG MASA AKTIF SSH"
+echo -e ""
+ui_kv_plain "Username" "$User"
+ui_kv_plain "Days Added" "$Days Days"
+ui_kv_plain "Expires on" "$Expiration_Display"
+echo -e ""
+ui_divider
+echo -e ""
+read -n 1 -s -r -p "Press any key to back"
+exec menu
+
+else
+clear
+ui_title "PERPANJANG MASA AKTIF SSH"
+echo -e ""
+ui_err "Username Tidak Ditemukan"
+echo -e ""
+ui_divider
+echo -e ""
+read -n 1 -s -r -p "Press any key to back"
+exec menu
+fi

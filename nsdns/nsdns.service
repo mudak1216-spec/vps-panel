@@ -1,0 +1,27 @@
+[Unit]
+Description=NSDNS SlowDNS server (NS Inject Pro, root sendiri)
+After=network-online.target slowdns-mux.service ns-dns-demux.service
+Wants=network-online.target slowdns-mux.service ns-dns-demux.service
+
+[Service]
+Type=simple
+User=root
+# v73: aturan routing dipasang ulang sebelum start (seperti slowdns
+# merged), supaya sesudah reboot NSDNS tidak hidup tanpa routing
+# bila slowdns-rules/slowdns belum jalan. "-" = kegagalan iptables
+# tidak menggagalkan service (log tetap terlihat di journal).
+ExecStartPre=-+/usr/local/sbin/ns-slowdns-rules-apply apply
+# Flag eksplisit (core v79-apex panel v79: apex NOERROR): -kcp-window 512 di-clamp
+# internal ke w=256 (server snd/rcv 64/128); menaikkan flag seperti
+# SlowDNS standar (2048) TIDAK berpengaruh. -record-type hc = profil
+# MTU downstream batch yang memang dipakai klien NSDNS.
+ExecStart=/opt/nsdns/nsdns-server -listen :15354 -domain __NSDNS_DOMAIN__ -ns-host __NSDNS_HOST__ -backend 127.0.0.1:10053 -privkey-file /opt/nsdns/server-noise.key -ns-material /opt/nsdns/server-material.json -record-type hc -kcp-window 512
+Environment=GOGC=300
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+LimitNPROC=65535
+TasksMax=8192
+
+[Install]
+WantedBy=multi-user.target

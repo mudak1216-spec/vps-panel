@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+LOG_FILE='/var/log/ns-tunneling-backup.log'
+STATUS_FILE='/var/lib/ns-tunneling/backup-status'
+mkdir -p "$(dirname "$STATUS_FILE")" 2>/dev/null || true
+log_line() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >>"$LOG_FILE" 2>/dev/null || true; }
+fail() {
+    printf '[ERROR] %s\n' "$1" >&2
+    log_line "GAGAL: $1"
+    printf 'GAGAL %s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >"$STATUS_FILE" 2>/dev/null || true
+    exit "${2:-1}"
+}
+# Kegagalan tak terduga (cp/zip/openssl di bawah set -e) juga wajib
+# tercatat GAGAL di status + log, bukan berhenti diam-diam dengan
+# status SUKSES lama yang masih tertinggal.
+on_err() {
+    local rc="$1"
+    log_line "GAGAL: perintah gagal (exit $rc, baris ${BASH_LINENO[0]:-?})"
+    printf 'GAGAL %s perintah gagal (exit %s, baris %s)\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$rc" "${BASH_LINENO[0]:-?}" >"$STATUS_FILE" 2>/dev/null || true
+    exit "$rc"
+}
+trap 'on_err $?' ERR
+command -v openssl >/dev/null 2>&1 || fail 'OpenSSL tidak tersedia.'
+command -v zip >/dev/null 2>&1 || fail 'zip tidak tersedia.'
+command -v rclone >/dev/null 2>&1 || fail 'rclone tidak tersedia.'
+
+IP="$(curl -fsS --connect-timeout 3 --max-time 8 ipv4.icanhazip.com 2>/dev/null || hostname -I | awk '{print $1}')"
+IP="${IP:-unknown}"
+DOMAIN="$(head -n1 /etc/xray/domain 2>/dev/null || true)"
+DATE="$(date +'%Y-%m-%d')"
+# Nama arsip memakai timestamp penuh: backup dua kali di hari yang sama
+# tidak saling menimpa di remote.
+STAMP="$(date +'%Y%m%d-%H%M%S')"
+# Satu file email kanonis: /root/email. /home/email lama dimigrasikan
+# sekali lalu dihapus agar tidak ada dua sumber yang berbeda isi.
+EMAIL_FILE='/root/email'
+if [[ ! -s "$EMAIL_FILE" && -s /home/email ]]; then
+    cp -a /home/email "$EMAIL_FILE" && chmod 0600 "$EMAIL_FILE" && rm -f /home/email
+elif [[ -s "$EMAIL_FILE" && -s /home/email ]]; then
+    rm -f /home/email
+fi
+if [[ ! -s "$EMAIL_FILE" ]]; then
+    if [[ -t 0 ]]; then
+        read -rp 'Masukkan email penerima backup: ' EMAIL
+        [[ -n "$EMAIL" ]] || fail 'Email tidak boleh kosong.'
+        printf '%s\n' "$EMAIL" >"$EMAIL_FILE"
+        chmod 0600 "$EMAIL_FILE"
+    else
+        fail 'Email penerima belum diatur di /root/email; backup otomatis dihentikan.'
+    fi
+fi
+EMAIL="$(head -n1 "$EMAIL_FILE" | tr -d '[:space:]')"
+[[ -n "$EMAIL" ]] || fail 'Email penerima di /root/email kosong.'
+
+if ! rclone listremotes 2>/dev/null | grep -qx 'dr:'; then
+    fail 'Remote rclone "dr:" belum dikonfigurasi (jalankan: rclone config). Backup dihentikan sebelum membuat arsip.'
+fi
+if ! timeout 30 rclone lsd 'dr:' >/dev/null 2>&1; then
+    fail 'Remote rclone "dr:" tidak terjangkau / token kedaluwarsa. Periksa: rclone lsd dr:'
+fi
+
+exec 9>/run/lock/ns-tunneling-backup.lock
+flock -n 9 || fail 'Backup lain sedang berjalan.'
+
+KEY_FILE='/root/.ns-tunneling-backup-key'
+if [[ ! -s "$KEY_FILE" ]]; then
+    KEY_TMP="${KEY_FILE}.tmp.$$"
+    openssl rand -hex 32 >"$KEY_TMP"
+    chmod 0600 "$KEY_TMP"
+    mv -f "$KEY_TMP" "$KEY_FILE"
+fi
+chmod 0600 "$KEY_FILE"
+
+WORKDIR="$(mktemp -d /root/ns-tunneling-backup.XXXXXX)"
+cleanup() { rm -rf -- "$WORKDIR"; }
+trap cleanup EXIT
+mkdir -m 0700 "$WORKDIR/backup"
+
+for source in /etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/crontab; do
+    [[ -f "$source" ]] || fail "Berkas penting tidak ditemukan: $source"
+    cp -a "$source" "$WORKDIR/backup/"
+done
+[[ ! -d /var/lib/kyt ]] || cp -a /var/lib/kyt "$WORKDIR/backup/kyt"
+[[ ! -d /etc/xray ]] || cp -a /etc/xray "$WORKDIR/backup/xray"
+[[ ! -d /var/www/html ]] || cp -a /var/www/html "$WORKDIR/backup/html"
+# Database akun + limit + SlowDNS + data portal: tanpa ini restore di VPS
+# baru kehilangan data akun (cekakun/portal kosong).
+for _d in ssh vless vmess trojan shadowsocks hysteria kyt limit slowdns slowdns-hc ns-tunneling; do
+    [[ ! -d "/etc/$_d" ]] || cp -a "/etc/$_d" "$WORKDIR/backup/etc-$_d"
+done
+# Kontrak domain NS Installer (4 nama): tanpa ini restore di VPS baru
+# kehilangan pemetaan Host/NS tunnel/NS HC/NS Xray.
+[[ ! -s /root/ns-installer-domains ]] || cp -a /root/ns-installer-domains "$WORKDIR/backup/ns-installer-domains"
+
+ZIP_FILE="$WORKDIR/${IP}-${STAMP}.zip"
+CIPHER_FILE="$WORKDIR/${IP}-${STAMP}.cipher"
+ENCRYPTED_FILE="$WORKDIR/${IP}-${STAMP}.zip.enc"
+(
+    cd "$WORKDIR"
+    zip -qr "$ZIP_FILE" backup
+)
+
+# Encrypt with AES-256-CBC/PBKDF2, then authenticate the ciphertext with HMAC-SHA-256.
+openssl enc -aes-256-cbc -salt -pbkdf2 -iter 250000 -md sha256 \
+    -in "$ZIP_FILE" -out "$CIPHER_FILE" -pass "file:$KEY_FILE"
+HMAC_KEY="$(openssl dgst -sha256 -hmac 'NS-TUNNELING backup HMAC key derivation v1' "$KEY_FILE" | awk '{print $NF}')"
+HMAC="$(openssl dgst -sha256 -mac HMAC -macopt "hexkey:${HMAC_KEY}" "$CIPHER_FILE" | awk '{print $NF}')"
+[[ "$HMAC" =~ ^[[:xdigit:]]{64}$ ]] || fail 'Gagal menghitung tanda tangan integritas backup.'
+{
+    printf 'NS-TUNNELING-BACKUP-V1\n%s\n' "$HMAC"
+    cat "$CIPHER_FILE"
+} >"$ENCRYPTED_FILE"
+chmod 0600 "$ENCRYPTED_FILE"
+
+ARCHIVE_NAME="backup-${IP}-${STAMP}.zip.enc"
+if ! rclone copyto "$ENCRYPTED_FILE" "dr:backup/$ARCHIVE_NAME"; then
+    LOCAL_KEEP="/root/${ARCHIVE_NAME}"
+    cp -f "$ENCRYPTED_FILE" "$LOCAL_KEEP" 2>/dev/null || true
+    fail "Unggah ke rclone dr:backup gagal. Arsip terenkripsi disimpan lokal di ${LOCAL_KEEP}."
+fi
+LINK="$(rclone link "dr:backup/$ARCHIVE_NAME" 2>/dev/null || true)"
+if [[ -z "$LINK" ]]; then
+    log_line "PERINGATAN: arsip terunggah (dr:backup/${ARCHIVE_NAME}) tetapi tautan unduhan gagal dibuat."
+    LINK="(tautan gagal dibuat; arsip ada di dr:backup/${ARCHIVE_NAME})"
+fi
+
+MESSAGE="Backup NS TUNNELING\n====================\nIP VPS      : $IP\nDomain      : ${DOMAIN:-belum diatur}\nTanggal     : $DATE ($STAMP)\nTautan      : $LINK\n\nArsip berisi data sensitif, termasuk /etc/shadow, dan telah dienkripsi serta dilindungi pemeriksaan integritas. Kunci pemulihan TIDAK dikirim lewat email. Kunci tersimpan di $KEY_FILE pada VPS sumber; simpan salinan kunci tersebut di lokasi aman yang terpisah agar arsip dapat dipulihkan di VPS lain."
+printf '%b\n' "$MESSAGE" | mail -s 'NS TUNNELING - Backup Terenkripsi' "$EMAIL" || \
+    printf '[PERINGATAN] Arsip sudah diunggah, tetapi email notifikasi gagal dikirim.\n' >&2
+
+log_line "SUKSES: dr:backup/${ARCHIVE_NAME}"
+printf 'SUKSES %s dr:backup/%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$ARCHIVE_NAME" >"$STATUS_FILE" 2>/dev/null || true
+printf '\nBackup terenkripsi berhasil dibuat.\nIP VPS        : %s\nTautan        : %s\nKunci pemulihan: %s (mode 600; simpan salinan di tempat terpisah)\n' \
+    "$IP" "$LINK" "$KEY_FILE"

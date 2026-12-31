@@ -1,0 +1,107 @@
+#!/bin/bash
+# NS TUNNELING VIP - Tendang user SSH/Dropbear multi-login.
+# Pemakaian: tendang [maks-sesi-per-user] (default 1; dari cron autokill).
+# Fail-safe: hanya user yang tercatat di DB SSH panel dengan UID>=1000;
+# sesi diverifikasi dari log auth + proses sshd/dropbear yang masih
+# hidup + socket established dengan IP peer yang sama. Yang ditendang
+# hanya sesi kelebihan (bukan semua sesi, bukan akunnya).
+# Batas per-user di /etc/kyt/limit/ssh/ip/<user> ditegakkan terus oleh
+# service sship (limit-ip); tendang adalah sapuan manual/cron global.
+clear
+MAX="${1:-1}"
+[[ "$MAX" =~ ^[0-9]{1,3}$ ]] && (( 10#$MAX >= 1 && 10#$MAX <= 100 )) || MAX=1
+
+SSH_DB="${TENDANG_SSH_DB:-/etc/ssh/.ssh.db}"
+LIMIT_LOG="${TENDANG_LIMIT_LOG:-/root/log-limit.txt}"
+if [[ -n "${TENDANG_AUTH_LOG:-}" ]]; then
+    LOG="$TENDANG_AUTH_LOG"
+elif [[ -e /var/log/auth.log ]]; then
+    LOG=/var/log/auth.log
+elif [[ -e /var/log/secure ]]; then
+    LOG=/var/log/secure
+else
+    LOG=""
+fi
+# Tanpa log auth / DB SSH: tidak ada bukti -> tidak menendang siapa pun.
+[[ -n "$LOG" && -f "$LOG" && -f "$SSH_DB" ]] || exit 0
+
+ps_tmp="$(mktemp)" || exit 0
+ss_tmp="$(mktemp)" || { rm -f "$ps_tmp"; exit 0; }
+trap 'rm -f "$ps_tmp" "$ss_tmp"' EXIT
+ps -eo pid=,uid=,comm=,args= > "$ps_tmp" 2>/dev/null
+ss -tnp state established > "$ss_tmp" 2>/dev/null
+[[ -s "$ps_tmp" && -s "$ss_tmp" ]] || exit 0
+
+sessions="$(TENDANG_LOG="$LOG" TENDANG_DB="$SSH_DB" \
+    TENDANG_PS="$ps_tmp" TENDANG_SS="$ss_tmp" python3 - <<'PYEOF'
+import os, re
+db_users = set()
+try:
+    for line in open(os.environ["TENDANG_DB"], encoding="utf-8", errors="replace"):
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "#ssh#":
+            db_users.add(parts[1])
+except OSError:
+    raise SystemExit
+procs = {}
+for line in open(os.environ["TENDANG_PS"], encoding="utf-8", errors="replace"):
+    m = re.match(r"\s*(\d+)\s+(\d+)\s+(\S+)\s*(.*)$", line)
+    if m:
+        procs[int(m.group(1))] = (int(m.group(2)), m.group(3) + " " + m.group(4))
+sockets = {}
+for line in open(os.environ["TENDANG_SS"], encoding="utf-8", errors="replace"):
+    pids = [int(p) for p in re.findall(r"pid=(\d+)", line)]
+    addrs = re.findall(r"\[?([0-9A-Fa-f:.]+)\]?:\d+(?:\s|$)", line)
+    if pids and len(addrs) >= 2:
+        for pid in pids:
+            sockets.setdefault(pid, set()).add(addrs[1])
+try:
+    with open(os.environ["TENDANG_LOG"], "rb") as fh:
+        fh.seek(0, 2); size = fh.tell()
+        fh.seek(max(0, size - 5 * 1024 * 1024))
+        log = fh.read().decode("utf-8", "replace")
+except OSError:
+    raise SystemExit
+pat_sshd = re.compile(r"sshd\[(\d+)\]: Accepted (?:password|publickey) for ([A-Za-z0-9_-]+) from ([0-9A-Fa-f:.]+) port \d+")
+pat_drop = re.compile(r"dropbear\[(\d+)\]: (?:Password|Pubkey) auth succeeded for '([A-Za-z0-9_-]+)' from \[?([0-9A-Fa-f:.]+)\]?:\d+")
+by_pid = {}
+for line in log.splitlines():
+    m = pat_sshd.search(line) or pat_drop.search(line)
+    if m:
+        by_pid[int(m.group(1))] = (m.group(2), m.group(3))
+for pid, (user, ip) in sorted(by_pid.items()):
+    if user not in db_users or pid <= 1:
+        continue
+    proc = procs.get(pid)
+    if not proc:
+        continue
+    uid, text = proc
+    if "sshd" not in text and "dropbear" not in text:
+        continue
+    if ip not in sockets.get(pid, set()):
+        continue
+    print(user, ip, pid, uid)
+PYEOF
+)"
+[[ -n "$sessions" ]] || exit 0
+
+# Kelompokkan per user; sesi sesudah MAX pertama ditendang.
+excess="$(printf '%s\n' "$sessions" | awk -v max="$MAX" '
+    { n[$1]++; if (n[$1] > max) print $1, $2, $3, $4 }')"
+[[ -n "$excess" ]] || exit 0
+
+while read -r user ip pid proc_uid; do
+    [[ "$user" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$ ]] || continue
+    [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 && pid != $$ )) || continue
+    uid="$(id -u "$user" 2>/dev/null)" || continue
+    [[ "$uid" =~ ^[0-9]+$ ]] && (( 10#$uid >= 1000 )) || continue
+    # Pemilik proses sesi: root (privsep) atau user itu sendiri.
+    [[ "$proc_uid" == "0" || "$proc_uid" == "$uid" ]] || continue
+    comm="$(cat "/proc/$pid/comm" 2>/dev/null)"
+    [[ "$comm" == *sshd* || "$comm" == *dropbear* ]] || continue
+    date_now="$(date +"%Y-%m-%d %X")"
+    echo "$date_now - $user - tendang sesi pid=$pid ip=$ip (maks $MAX)"
+    echo "$date_now - $user - tendang sesi pid=$pid ip=$ip (maks $MAX)" >> "$LIMIT_LOG" 2>/dev/null || true
+    kill -TERM "$pid" 2>/dev/null || true
+done <<< "$excess"
+exit 0

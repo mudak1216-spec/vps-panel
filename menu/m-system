@@ -1,0 +1,248 @@
+#!/bin/bash
+# Anti ledakan proses: submenu hanya untuk terminal interaktif.
+[[ -t 0 ]] || exit 0
+FR='\033[38;5;81m'
+TT='\033[1;38;5;81m'
+NM='\033[1;38;5;81m'
+GN='\033[38;5;114m'
+R="\e[1;31m"
+G="\e[92;1m"
+Y="\e[33m"
+B="\e[36m"
+C="\e[36m"
+M="\e[32m"
+W="\e[37;1m"
+NC="\e[0m"
+
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+COLOR_CONF="/etc/vps-panel/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+# Helper tampilan bersama (ui-theme); bila tidak ada, pakai fallback di bawah.
+_UI_THEME=""
+for _ui_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+    [[ -f "$_ui_p" ]] && { _UI_THEME="$_ui_p"; break; }
+done
+[[ -n "$_UI_THEME" ]] && . "$_UI_THEME" || true
+unset _ui_p _UI_THEME
+# Fallback tampilan bila ui-theme tidak ditemukan (instalasi lama):
+# fungsi yang sama, gaya polos tanpa kotak. Script tetap jalan.
+if ! type ui_title >/dev/null 2>&1; then
+: "${FR:=\033[38;5;81m}"; : "${GD:=\033[38;5;114m}"; : "${TT:=\033[1;38;5;81m}"
+: "${NM:=\033[1;38;5;81m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+: "${GN:=\033[38;5;114m}"; : "${RD:=\033[38;5;196m}"; : "${GR:=\033[38;5;245m}"
+: "${R:=\033[1;31m}"; : "${G:=\033[92;1m}"; : "${NC:=\033[0m}"
+ui_title() { echo -e "${TT}$1${NC}"; }
+ui_end() { :; }
+ui_sep() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_bar_top() { ui_sep; }
+ui_bar_sep() { ui_sep; }
+ui_bar_bot() { ui_sep; }
+ui_section() { echo -e "${GD}▶ $1${NC}"; }
+ui_row() { echo -e " $1"; }
+ui_center() { echo -e " $1"; }
+ui_item() { if [[ "$1" == "0" || "$1" == "00" ]]; then printf '  %b[%2s]%b %s\n' "$RD" "$1" "$NC" "$2"; else printf '  %b[%2s]%b %s\n' "$NM" "$1" "$NC" "$2"; fi; }
+ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_kv_plain() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_divider() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_ok() { printf '%b[OK]%b %s\n' "$GN" "$NC" "$1"; }
+ui_err() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1"; }
+ui_note() { printf '%b%s%b\n' "$GR" "$1" "$NC"; }
+fi
+
+BIWhite='\033[1;97m'  
+red() { echo -e "\\033[31;1m${*}\\033[0m"; }
+clear
+clear
+
+VIP_DIR="${VIP_DIR:-/root/vip}"
+if [ ! -d "$VIP_DIR" ]; then
+    VIP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)"
+fi
+REPO="https://raw.githubusercontent.com/mudak1216-spec/vps-panel/main/"
+
+fetch_m() {
+    local rel="$1"
+    local dst="$2"
+    mkdir -p "$(dirname "$dst")"
+    if [ -f "${VIP_DIR}/${rel}" ]; then
+        cp -f "${VIP_DIR}/${rel}" "$dst"
+    else
+        # Unduh ke staging: kegagalan tidak memotong config yang sehat.
+        local _tmp="${dst}.tmp.$$"
+        if { wget -q -O "$_tmp" "${REPO}${rel}" || curl -fsSL "${REPO}${rel}" -o "$_tmp"; } && [[ -s "$_tmp" ]]; then
+            mv -f "$_tmp" "$dst"
+        else
+            rm -f "$_tmp"
+            return 1
+        fi
+    fi
+    # Dulu kegagalan fetch diam-diam: file tujuan kosong/tidak ada lalu
+    # service di-restart tanpa config. Verifikasi di sini.
+    [[ -s "$dst" ]]
+}
+
+function cok(){
+rm -rf fv-dropbear.sh
+if ! fetch_m "media/issue.net" "/etc/issue.net" || ! fetch_m "media/dropbear.conf" "/etc/default/dropbear"; then
+    ui_err "Gagal mengambil file dropbear. Tidak ada yang diubah."
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    exec m-system
+    return 0
+fi
+chmod +x /etc/default/dropbear
+mkdir -p /etc/dropbear
+[[ -f /etc/dropbear/dropbear_rsa_host_key ]] || dropbearkey -t rsa -f /etc/dropbear/dropbear_rsa_host_key > /dev/null 2>&1
+[[ -f /etc/dropbear/dropbear_ecdsa_host_key ]] || dropbearkey -t ecdsa -f /etc/dropbear/dropbear_ecdsa_host_key > /dev/null 2>&1
+/etc/init.d/dropbear restart
+systemctl restart dropbear
+rm -rf fv-dropbear.sh
+read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    exec m-system
+}
+function edit-quota(){
+clear
+ui_title "FIX HAPROXY & NGINX"
+echo -e ""
+echo -e ""
+# Validasi domain: "/" atau "&" di domain merusak sed s/xxx/.../g dan
+# file haproxy.cfg/xray.conf (pola m-slowdns opsi [10]).
+until [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; do
+read -p " Masukin Domainya : " -e domain
+done
+
+rm -fr /etc/xray/domain
+echo "${domain}" > /etc/xray/domain
+systemctl stop haproxy
+systemctl stop nginx
+if ! fetch_m "media/haproxy.cfg" "/etc/haproxy/haproxy.cfg" >/dev/null 2>&1 || ! fetch_m "media/xray.conf" "/etc/nginx/conf.d/xray.conf" >/dev/null 2>&1 || ! fetch_m "media/nginx.conf" "/etc/nginx/nginx.conf"; then
+    ui_err "Gagal mengambil config haproxy/nginx. Service tidak di-restart."
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    exec m-system
+    return 0
+fi
+sed -i "s/xxx/${domain}/g" /etc/haproxy/haproxy.cfg
+sed -i "s/xxx/${domain}/g" /etc/nginx/conf.d/xray.conf
+
+(umask 077; cat /etc/xray/xray.crt /etc/xray/xray.key > /etc/haproxy/hap.pem)
+chown root:root /etc/haproxy/hap.pem
+chmod 0600 /etc/haproxy/hap.pem
+
+systemctl restart nginx
+systemctl restart haproxy
+
+read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    exec m-system
+    
+}
+
+function ngik(){
+clear
+rm -f /etc/nginx/nginx.conf
+rm -f /etc/nginx/conf.d/xray.conf
+rm -f /etc/haproxy/haproxy.cfg >/dev/null 2>&1
+if ! fetch_m "media/xray.conf" "/etc/nginx/conf.d/xray.conf" || ! fetch_m "media/nginx.conf" "/etc/nginx/nginx.conf" || ! fetch_m "media/haproxy.cfg" "/etc/haproxy/haproxy.cfg" || ! fetch_m "media/tun.conf" "/usr/bin/tun.conf"; then
+    ui_err "Gagal mengambil config. Service tidak di-restart."
+    sleep 2
+    exec menu
+    return 0
+fi
+(umask 077; cat /etc/xray/xray.crt /etc/xray/xray.key > /etc/haproxy/hap.pem)
+chown root:root /etc/haproxy/hap.pem
+chmod 0600 /etc/haproxy/hap.pem
+domain=$(cat /etc/xray/domain 2>/dev/null || true)
+if [[ ! "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; then
+    ui_err "Domain tidak valid: ${domain:-<kosong>}. Periksa /etc/xray/domain."
+    sleep 2
+    exec menu
+    return 0
+fi
+sed -i "s/xxx/${domain}/g" /etc/haproxy/haproxy.cfg
+sed -i "s/xxx/${domain}/g" /etc/nginx/conf.d/xray.conf
+systemctl restart nginx haproxy ws xray; systemctl restart openvpn-server@server-tcp openvpn-server@server-udp >/dev/null 2>&1 || true
+ui_ok "Successsfully Fix All Service"
+sleep 2
+exec menu
+}
+
+function hapus(){
+clear
+ui_title "HAPUS SEMUA USER V2RAY"
+echo ""
+echo "PERINGATAN: semua akun Xray (VMess/VLESS/Trojan/Shadowsocks)"
+echo "akan dihapus dari config DAN database. Tindakan ini tidak bisa dibatalkan."
+echo ""
+read -p "Ketik YA untuk melanjutkan: " _confirm
+if [[ "$_confirm" != "YA" ]]; then
+    ui_note "Dibatalkan. Tidak ada yang dihapus."
+    sleep 1
+    exec menu
+    return 0
+fi
+rm -rf /etc/xray/config.json
+rm -rf /etc/nginx/conf.d/xray.conf
+# DB ikut dibersihkan (keputusan v58.2): config saja yang dihapus
+# meninggalkan akun hantu di cekakun.
+rm -f /etc/vmess/.vmess.db /etc/vless/.vless.db /etc/trojan/.trojan.db /etc/shadowsocks/.shadowsocks.db
+if ! fetch_m "media/config.json" "/etc/xray/config.json" || ! fetch_m "media/xray.conf" "/etc/nginx/conf.d/xray.conf"; then
+    ui_err "Gagal mengambil config baru. xray/nginx TIDAK di-restart (config lama sudah terhapus — jalankan setup ulang atau pulihkan backup)."
+    sleep 2
+    exec menu
+    return 0
+fi
+systemctl restart nginx xray
+sleep 2
+exec menu
+}
+
+function cleanup_expired(){
+clear
+ui_title "CLEANUP AKUN KEDALUWARSA"
+echo ""
+ui_note "Menghapus semua akun yang masa aktifnya sudah lewat (SSH, SlowDNS, Xray, Hysteria)."
+echo ""
+read -p "Ketik YA untuk melanjutkan: " _confirm
+if [[ "$_confirm" != "YA" ]]; then
+    ui_note "Dibatalkan. Tidak ada yang dihapus."
+    sleep 1
+    exec menu
+    return 0
+fi
+xp
+ui_ok "Cleanup selesai. Akun kedaluwarsa sudah dibersihkan."
+sleep 2
+exec menu
+}
+
+clear
+ui_title "SYSTEM MENU"
+ui_item 1 "CLEAR CACHE"
+ui_item 2 "CLEAR LOG"
+ui_item 3 "AUTO SET REBOOT"
+ui_item 4 "MONITOR BANDWIDTH"
+ui_item 5 "LIMIT SPEED"
+ui_item 6 "CREATE SLOWDNS"
+ui_item 7 "FIX DROPBEAR"
+ui_item 8 "FIX Haproxy Nginx"
+ui_item 9 "FIX All Service"
+ui_item 10 "Hapus All User Vray"
+ui_item 11 "Cleanup Akun Kedaluwarsa"
+ui_item 0 "Back Menu"
+ui_end
+printf '%b Select menu › %b' "$GN" "$NC"
+read -r opt || exit 0
+case $opt in
+1) clear ; clearcache ;;
+2) clear ; clearlog ;;
+3) clear ; autoreboot ;;
+4) clear ; bw ;;
+5) clear ; limitspeed ;;
+6) clear ; addslowdns ;;
+7) clear ; cok ;;
+8) clear ; edit-quota ;;
+9) clear ; ngik ;;
+10) clear ; hapus ;;
+11) clear ; cleanup_expired ;;
+0) clear ; menu ;;
+x) exit ;;
+*) echo -e "" ; echo "Tekan tombol apa saja untuk kembali ke menu" ; sleep 1 ; menu ;;
+esac

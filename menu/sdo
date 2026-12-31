@@ -1,0 +1,10 @@
+#!/bin/bash
+# Pembungkus lama: pembuatan akun SlowDNS kini di addslowdns.
+if [[ -x /usr/local/sbin/addslowdns ]]; then
+    exec /usr/local/sbin/addslowdns "$@"
+elif [[ -x "$(dirname "$0")/addslowdns" ]]; then
+    exec "$(dirname "$0")/addslowdns" "$@"
+else
+    echo "addslowdns tidak ditemukan. Jalankan UPDATE MENU dulu." >&2
+    exit 1
+fi

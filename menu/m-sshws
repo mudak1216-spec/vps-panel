@@ -1,0 +1,86 @@
+#!/bin/bash
+# Anti ledakan proses: submenu hanya untuk terminal interaktif.
+[[ -t 0 ]] || exit 0
+FR='\033[38;5;81m'
+TT='\033[1;38;5;81m'
+NM='\033[1;38;5;81m'
+GN='\033[38;5;114m'
+NC='\033[0m'
+
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+COLOR_CONF="/etc/autoscript-vip/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+# Helper tampilan bersama (ui-theme); bila tidak ada, pakai fallback di bawah.
+_UI_THEME=""
+for _ui_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+    [[ -f "$_ui_p" ]] && { _UI_THEME="$_ui_p"; break; }
+done
+[[ -n "$_UI_THEME" ]] && . "$_UI_THEME" || true
+unset _ui_p _UI_THEME
+# Fallback tampilan bila ui-theme tidak ditemukan (instalasi lama):
+# fungsi yang sama, gaya polos tanpa kotak. Script tetap jalan.
+if ! type ui_title >/dev/null 2>&1; then
+: "${FR:=\033[38;5;81m}"; : "${GD:=\033[38;5;114m}"; : "${TT:=\033[1;38;5;81m}"
+: "${NM:=\033[1;38;5;81m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+: "${GN:=\033[38;5;114m}"; : "${RD:=\033[38;5;196m}"; : "${GR:=\033[38;5;245m}"
+: "${R:=\033[1;31m}"; : "${G:=\033[92;1m}"; : "${NC:=\033[0m}"
+ui_title() { echo -e "${TT}$1${NC}"; }
+ui_end() { :; }
+ui_sep() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_bar_top() { ui_sep; }
+ui_bar_sep() { ui_sep; }
+ui_bar_bot() { ui_sep; }
+ui_section() { echo -e "${GD}▶ $1${NC}"; }
+ui_row() { echo -e " $1"; }
+ui_center() { echo -e " $1"; }
+ui_item() { if [[ "$1" == "0" || "$1" == "00" ]]; then printf '  %b[%2s]%b %s\n' "$RD" "$1" "$NC" "$2"; else printf '  %b[%2s]%b %s\n' "$NM" "$1" "$NC" "$2"; fi; }
+ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_kv_plain() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_divider() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_ok() { printf '%b[OK]%b %s\n' "$GN" "$NC" "$1"; }
+ui_err() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1"; }
+ui_note() { printf '%b%s%b\n' "$GR" "$1" "$NC"; }
+fi
+clear
+ui_title "SSH MENU"
+ui_item 1 "Create Ssh Account"
+ui_item 2 "Trial Ssh Account"
+ui_item 3 "Delete Ssh Account"
+ui_item 4 "Perpanjang Ssh Account"
+ui_item 5 "Cek User Login Ssh-Ws"
+ui_item 6 "Cek User Login UDP"
+ui_item 7 "Cek User Multi Log"
+ui_item 8 "Auto Del User Exp"
+ui_item 9 "Auto Kill User Ssh"
+ui_item 10 "Cek All Member Ssh"
+ui_item 11 "Tendang User Multi"
+ui_item 12 "Cek Akun Ssh"
+ui_item 13 "Lock Account Ssh"
+ui_item 14 "Unlock Account Ssh"
+ui_item 15 "Kill User Ssh"
+ui_item 16 "Ganti Password Ssh"
+ui_item 0 "Back To Menu"
+ui_end
+printf '%b Select menu › %b' "$GN" "$NC"
+read -r opt || exit 0
+echo -e ""
+case $opt in
+1) clear ; addssh ;;
+2) clear ; trial ;;
+3) clear ; delssh ;;
+4) clear ; renewssh;;
+5) clear ; cekssh ;;
+6) clear ; cek-udp ;;
+7) clear ; ceklim ;;
+8) clear ; delexp ;;
+9) clear ; autokill ;;
+10) clear ; member ;;
+11) clear ; tendang ;;
+12) clear ; cekakun ssh ;;
+13) clear ; lock ;;
+14) clear ; unlock ;;
+15) clear ; killuser ;;
+16) clear ; editpass ssh ;;
+0) clear ; menu ;;
+*) echo -e "" ; echo "Tekan tombol apa saja untuk kembali ke menu" ; sleep 1 ; menu ;;
+esac

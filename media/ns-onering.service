@@ -1,0 +1,13 @@
+[Unit]
+Description=NS TUNNELING SSH WebSocket Bridge (Enhanced + OneRing)
+After=network.target ssh.service dropbear.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/ns-onering-bridge
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

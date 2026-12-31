@@ -1,0 +1,141 @@
+#!/bin/bash
+# NS TUNNELING — pasang penegak limit (IP + kuota) sebagai service systemd.
+# Kegagalan fetch/systemctl TIDAK ditelan: semua dicoba, lalu exit
+# non-zero bila ada yang gagal (setup/update bisa melaporkan dengan benar).
+VIP_DIR="${VIP_DIR:-/root/vip}"
+if [ ! -d "$VIP_DIR" ]; then
+    VIP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)"
+fi
+REPO="https://raw.githubusercontent.com/mudak1216-spec/vps-panel/main/"
+# Tujuan bisa dioverride lewat env (uji sandbox); default = path VPS.
+NS_SYSTEMD_DIR="${NS_SYSTEMD_DIR:-/etc/systemd/system}"
+NS_XRAY_DIR="${NS_XRAY_DIR:-/etc/xray}"
+NS_USR_BIN="${NS_USR_BIN:-/usr/bin}"
+
+FAIL=0
+note_fail() { echo "limmit: GAGAL: $*" >&2; FAIL=1; }
+
+fetch_media() {
+    local name="$1"
+    local dst="$2"
+    mkdir -p "$(dirname "$dst")" || return 1
+    if [ -f "${VIP_DIR}/media/${name}" ]; then
+        cp -f "${VIP_DIR}/media/${name}" "$dst"
+    elif [ -f "$(pwd)/${name}" ]; then
+        cp -f "$(pwd)/${name}" "$dst"
+    else
+        wget -q -O "$dst" "${REPO}media/${name}" || curl -fsSL "${REPO}media/${name}" -o "$dst"
+    fi
+}
+
+install_media() { # nama tujuan mode
+    if fetch_media "$1" "$2"; then
+        chmod "$3" "$2" 2>/dev/null || note_fail "chmod $2"
+    else
+        note_fail "fetch media/$1 -> $2"
+    fi
+}
+
+svc() { # systemctl yang kegagalannya dicatat, bukan ditelan
+    systemctl "$@" >/dev/null 2>&1 || note_fail "systemctl $*"
+}
+
+# --- Seed UUID Xray: placeholder/seed lama yang dikenal publik diganti
+# UUID acak per instalasi. media/config.json hanya memuat placeholder
+# __NS_SEED_UUID__; setup memasang config lalu menjalankan limmit ini,
+# jadi di sinilah placeholder diisi. Instalasi lama dengan seed lama
+# (1d1c1d94-...) ikut dirotasi. Sudah acak = tidak disentuh.
+rotate_xray_seed() {
+    local config="$NS_XRAY_DIR/config.json" seed=""
+    [ -f "$config" ] || return 0
+    if grep -q '__NS_SEED_UUID__' "$config" 2>/dev/null; then
+        seed='__NS_SEED_UUID__'
+    elif grep -q '1d1c1d94-6987-4658-a4dc-8821a30fe7e0' "$config" 2>/dev/null; then
+        seed='1d1c1d94-6987-4658-a4dc-8821a30fe7e0'
+    else
+        return 0
+    fi
+    local uuid
+    uuid="$(cat /proc/sys/kernel/random/uuid 2>/dev/null)"
+    if ! printf '%s' "$uuid" | grep -qE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'; then
+        note_fail "membuat UUID seed Xray acak"
+        return 0
+    fi
+    if sed -i "s/${seed}/${uuid}/g" "$config"; then
+        chmod 0640 "$config" 2>/dev/null || true
+        svc restart xray
+    else
+        note_fail "mengganti seed UUID di $config"
+    fi
+}
+rotate_xray_seed
+
+install_media "limitvmess.service" "$NS_SYSTEMD_DIR/limitvmess.service" 0644
+install_media "limitvless.service" "$NS_SYSTEMD_DIR/limitvless.service" 0644
+install_media "limittrojan.service" "$NS_SYSTEMD_DIR/limittrojan.service" 0644
+install_media "limitshadowsocks.service" "$NS_SYSTEMD_DIR/limitshadowsocks.service" 0644
+install_media "vmess" "$NS_XRAY_DIR/limit.vmess" 0755
+install_media "vless" "$NS_XRAY_DIR/limit.vless" 0755
+install_media "trojan" "$NS_XRAY_DIR/limit.trojan" 0755
+install_media "shadowsocks" "$NS_XRAY_DIR/limit.shadowsocks" 0755
+install_media "limit-ip" "$NS_USR_BIN/limit-ip" 0755
+if [ -f "$NS_USR_BIN/limit-ip" ]; then
+    sed -i 's/\r$//' "$NS_USR_BIN/limit-ip" 2>/dev/null || note_fail "membersihkan CRLF limit-ip"
+fi
+
+# Unit penegak limit-ip. RestartSec mencegah restart-loop rapat;
+# NoNewPrivileges aman di sini: penegak jalan sebagai root, hanya
+# membaca log/config, menulis file limit, kill sesi, dan meminta
+# restart service lewat systemctl (dbus), tanpa exec setuid.
+for _svc in vmip vlip trip ssip hyip hyquota sship; do
+    if ! cat >"$NS_SYSTEMD_DIR/${_svc}.service" <<EOF
+[Unit]
+Description=NS TUNNELING limit IP/kuota ${_svc}
+After=network.target
+
+[Service]
+WorkingDirectory=/root
+ExecStart=$NS_USR_BIN/limit-ip ${_svc}
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    then
+        note_fail "menulis unit ${_svc}.service"
+    fi
+    chmod 0640 "$NS_SYSTEMD_DIR/${_svc}.service" 2>/dev/null || true
+done
+
+# Unit kuota limit* dari media/ tidak punya Restart: tambahkan drop-in
+# agar penegak kuota hidup lagi bila prosesnya mati (NNP sudah ada di unit).
+for _svc in limitvmess limitvless limittrojan limitshadowsocks; do
+    if mkdir -p "$NS_SYSTEMD_DIR/${_svc}.service.d" 2>/dev/null; then
+        cat >"$NS_SYSTEMD_DIR/${_svc}.service.d/override.conf" <<EOF || note_fail "menulis drop-in ${_svc}"
+[Service]
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+EOF
+    else
+        note_fail "membuat drop-in ${_svc}"
+    fi
+done
+
+svc daemon-reload
+for _svc in limitvmess limitvless limittrojan limitshadowsocks \
+            vmip vlip trip ssip hyip hyquota sship; do
+    svc enable "$_svc"
+    svc restart "$_svc"
+done
+
+# Salinan limmit hasil fetch setup di /root dibersihkan (hanya file itu).
+[ -f /root/limmit ] && rm -f /root/limmit
+
+if [ "$FAIL" -ne 0 ]; then
+    echo "limmit: selesai dengan kegagalan (lihat di atas)." >&2
+    exit 1
+fi
+exit 0

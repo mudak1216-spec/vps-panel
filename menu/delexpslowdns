@@ -1,0 +1,79 @@
+#!/bin/bash
+# NS TUNNELING VIP - Hapus akun SlowDNS yang sudah kedaluwarsa saja
+# (disaring ke akun SlowDNS; akun protokol lain tidak disentuh).
+FR='\033[38;5;81m'
+TT='\033[1;38;5;81m'
+NM='\033[1;38;5;81m'
+GN='\033[38;5;114m'
+R="\e[1;31m"
+G="\e[92;1m"
+NC="\e[0m"
+
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+COLOR_CONF="/etc/autoscript-vip/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+# Helper tampilan bersama (ui-theme); bila tidak ada, pakai fallback di bawah.
+_UI_THEME=""
+for _ui_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+    [[ -f "$_ui_p" ]] && { _UI_THEME="$_ui_p"; break; }
+done
+[[ -n "$_UI_THEME" ]] && . "$_UI_THEME" || true
+unset _ui_p _UI_THEME
+# Fallback tampilan bila ui-theme tidak ditemukan (instalasi lama):
+# fungsi yang sama, gaya polos tanpa kotak. Script tetap jalan.
+if ! type ui_title >/dev/null 2>&1; then
+: "${FR:=\033[38;5;81m}"; : "${GD:=\033[38;5;114m}"; : "${TT:=\033[1;38;5;81m}"
+: "${NM:=\033[1;38;5;81m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+: "${GN:=\033[38;5;114m}"; : "${RD:=\033[38;5;196m}"; : "${GR:=\033[38;5;245m}"
+: "${R:=\033[1;31m}"; : "${G:=\033[92;1m}"; : "${NC:=\033[0m}"
+ui_title() { echo -e "${TT}$1${NC}"; }
+ui_end() { :; }
+ui_sep() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_bar_top() { ui_sep; }
+ui_bar_sep() { ui_sep; }
+ui_bar_bot() { ui_sep; }
+ui_section() { echo -e "${GD}▶ $1${NC}"; }
+ui_row() { echo -e " $1"; }
+ui_center() { echo -e " $1"; }
+ui_item() { if [[ "$1" == "0" || "$1" == "00" ]]; then printf '  %b[%2s]%b %s\n' "$RD" "$1" "$NC" "$2"; else printf '  %b[%2s]%b %s\n' "$NM" "$1" "$NC" "$2"; fi; }
+ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_kv_plain() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_divider() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_ok() { printf '%b[OK]%b %s\n' "$GN" "$NC" "$1"; }
+ui_err() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1"; }
+ui_note() { printf '%b%s%b\n' "$GR" "$1" "$NC"; }
+fi
+
+HELPER="${NS_CREATE_USER:-/usr/local/sbin/ns-tunneling-create-user}"
+MARKER="${SLOWDNS_USERS_FILE:-/etc/ns-tunneling/slowdns-users}"
+
+clear
+hariini=$(date +%d-%m-%Y)
+ui_title "REMOVE EXPIRED SLOWDNS USERS"
+ui_divider
+removed=0
+if [[ -f "$MARKER" ]]; then
+    todaystime=$(date +%s)
+    # Snapshot dulu: helper `delete` menulis ulang marker yang sama saat
+    # loop berjalan — tanpa snapshot, user berikutnya bisa terlewat.
+    mapfile -t _slowdns_users < "$MARKER"
+    for username in "${_slowdns_users[@]}"; do
+        [[ -n "$username" ]] || continue
+        exp="$(chage -l "$username" 2>/dev/null | grep "Account expires" | awk -F": " '{print $2}')"
+        [[ -n "$exp" && "$exp" != "never" ]] || continue
+        userexpireinseconds=$(date -d "$exp" +%s 2>/dev/null || echo 0)
+        (( userexpireinseconds > 0 )) || continue
+        if (( userexpireinseconds < todaystime )); then
+            tglexp="$(date -d "@$userexpireinseconds" '+%d %b %Y')"
+            echo "Username $username that are expired at $tglexp removed from the VPS $hariini"
+            "$HELPER" delete slowdns "$username" >/dev/null 2>&1 || true
+            removed=$((removed + 1))
+        fi
+    done
+fi
+echo " "
+ui_divider
+ui_ok "Script berhasil dijalankan ($removed akun SlowDNS kedaluwarsa dihapus)"
+ui_note "back to menu on 2 second"
+sleep 2
+exec menu

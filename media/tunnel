@@ -1,0 +1,16 @@
+#!/bin/bash
+# NS TUNNELING VIP - penghapus akun trial (dipanggil job `at` dari menu trial).
+# Perintah ini dulu tidak ada di paket, sehingga job `at` trial selalu gagal
+# dan akun trial tidak pernah terhapus. Kini menghapus lewat helper portal
+# (membersihkan user/config/DB/limit + entri trial).
+set -u
+proto="${1:-}"
+user="${2:-}"
+case "$proto" in
+    ssh|slowdns|vless|vmess|trojan|ss|hysteria) ;;
+    *) exit 0 ;;
+esac
+[[ "$user" =~ ^[A-Za-z_][A-Za-z0-9_-]{1,31}$ ]] || exit 0
+HELPER="${NS_CREATE_USER:-/usr/local/sbin/ns-tunneling-create-user}"
+"$HELPER" delete "$proto" "$user" >/dev/null 2>&1 || true
+exit 0

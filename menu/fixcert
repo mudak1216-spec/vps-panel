@@ -1,0 +1,89 @@
+#!/bin/bash
+R="\e[1;31m"
+G="\e[92;1m"
+Y="\e[33m"
+B="\e[36m"
+C="\e[36m"
+M="\e[32m"
+W="\e[37;1m"
+NC="\e[0m"
+DF='\e[39m'
+Bold='\e[1m'
+Blink='\e[5m'
+yellow='\e[93m'
+purple() { echo -e "\\033[33;1m${*}\\033[0m"; }
+tyblue() { echo -e "\\033[33;1m${*}\\033[0m"; }
+yellow() { echo -e "\\033[33;1m${*}\\033[0m"; }
+green() { echo -e "\\033[32;1m${*}\\033[0m"; }
+red() { echo -e "\\033[31;1m${*}\\033[0m"; }
+clear
+function notif_ssl() {
+    green "Notif AddHost Tele"
+    sleep 2
+URL="$URL"
+TEXT="
+<code>====================</code>
+<code>Notif Pasang SSL    </code>
+<code>====================</code>
+<code>PASANG SSL DONE</code>
+<code>====================</code>
+"
+}
+
+clear
+
+function pasang_ssl() {
+    green "Renew Cert SSL"
+    sleep 2
+    # Domain harus valid sebelum apa pun dihapus — dulu dibaca tanpa
+    # penjaga lalu dipakai tanpa quote di --issue.
+    domain=$(cat /etc/xray/domain 2>/dev/null || true)
+    if [[ ! "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; then
+        echo "Domain tidak valid: ${domain:-<kosong>}. Periksa /etc/xray/domain."
+        read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+        menu
+        exit 0
+    fi
+    # Auto-pointing A ke IP VPS ini + DNS-01 Cloudflare bila kredensial
+    # ada (env/prompt), fallback standalone. Dulu langsung standalone:
+    # bila A masih menunjuk IP VPS lama, validasi timeout di IP lama.
+    local _cert_lib="" _cand=""
+    for _cand in /usr/local/sbin/ns-cert-lib "$(dirname "$0")/ns-cert-lib"; do
+        [[ -f "$_cand" ]] && { _cert_lib="$_cand"; break; }
+    done
+    if [[ -z "$_cert_lib" ]]; then
+        echo "Helper ns-cert-lib tidak ditemukan. Update panel ke v65 dulu."
+        read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+        menu
+        exit 0
+    fi
+    # shellcheck disable=SC1090
+    source "$_cert_lib"
+    if ! ns_cert_issue "$domain"; then
+        echo "Gagal menerbitkan sertifikat untuk $domain. Sertifikat lama tetap dipakai."
+        systemctl restart nginx haproxy xray || true
+        read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+        menu
+        exit 0
+    fi
+    # Sertifikat lama baru diganti SETELAH sertifikat baru terbit.
+    if ! ns_cert_install "$domain"; then
+        echo "Sertifikat terbit tapi gagal dipasang ke /etc/xray. Sertifikat lama mungkin masih dipakai."
+        systemctl restart nginx haproxy xray || true
+        read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+        menu
+        exit 0
+    fi
+    systemctl restart nginx
+    systemctl restart xray
+    systemctl restart haproxy
+    # Sertifikat valid != web bisa dibuka: pastikan listening +
+    # firewall + portal menjawab (penyebab timeout sesudah fixcert).
+    if [[ -x /usr/local/sbin/fixweb ]]; then
+        /usr/local/sbin/fixweb || echo "Web belum menjawab lokal; lihat pesan fixweb di atas."
+    fi
+}
+pasang_ssl
+notif_ssl
+echo ""
+exec menu

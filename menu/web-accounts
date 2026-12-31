@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# NS TUNNELING VIP - Web Control Panel & Akses Login (mengikuti pola panel V16)
+FR='\033[38;5;81m'
+TT='\033[1;38;5;81m'
+GD='\033[38;5;114m'
+NM='\033[1;38;5;81m'
+CY='\033[38;5;81m'
+GN='\033[38;5;114m'
+RD='\033[38;5;196m'
+GR='\033[38;5;245m'
+WH='\033[1;97m'
+NC='\033[0m'
+
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+COLOR_CONF="/etc/autoscript-vip/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+
+CONFIG_FILE="${NS_PORTAL_CONFIG:-/etc/ns-tunneling/portal.json}"
+CREDENTIAL_FILE="${NS_PORTAL_CRED:-/etc/ns-tunneling/portal-credentials.txt}"
+PORTAL_SERVICE="ns-tunneling-portal"
+
+W=63
+IW=$((W - 2))
+repeat() { local c="$1" n="$2" s=""; while (( n-- > 0 )); do s+="$c"; done; printf '%s' "$s"; }
+plain_len() { local t="$1"; t="${t//●/.}"; t="${t//✦/.}"; t="${t//•/.}"; printf '%s' "${#t}"; }
+bar_top() { printf '%b┌%s┐%b\n' "$FR" "$(repeat '─' "$IW")" "$NC"; }
+bar_sep() { printf '%b├%s┤%b\n' "$FR" "$(repeat '─' "$IW")" "$NC"; }
+bar_bot() { printf '%b└%s┘%b\n' "$FR" "$(repeat '─' "$IW")" "$NC"; }
+row() {
+    local content="$1" pad
+    pad=$((IW - 2 - $(plain_len "$(printf '%s' "$content" | sed 's/\x1b\[[0-9;]*m//g')")))
+    (( pad < 0 )) && pad=0
+    printf '%b│%b %s%*s %b│%b\n' "$FR" "$NC" "$content" "$pad" '' "$FR" "$NC"
+}
+kv() { row "$(printf '%b%-13s%b: %b%s%b' "$GD" "$1" "$GR" "${3:-$WH}" "$2" "$NC")"; }
+title_center() {
+    local text="$1" plen left right
+    plen="$(plain_len "$text")"
+    left=$(((IW - 2 - plen) / 2)); (( left < 0 )) && left=0
+    right=$((IW - 2 - plen - left)); (( right < 0 )) && right=0
+    printf '%b│%b %*s%b%s%b%*s %b│%b\n' "$FR" "$NC" "$left" '' "$TT" "$text" "$NC" "$right" '' "$FR" "$NC"
+}
+ok()   { printf '%b  ✓ %s%b\n' "$GN" "$1" "$NC"; }
+warn() { printf '%b  ! %s%b\n' "$RD" "$1" "$NC"; }
+
+portal_domain() {
+    local d
+    d="$(cat /etc/xray/domain 2>/dev/null || true)"
+    [[ -n "$d" ]] || d="$(cat /etc/xray/ipvps 2>/dev/null || true)"
+    printf '%s' "$d"
+}
+cred_user() { sed -n 's/^Username: //p' "$CREDENTIAL_FILE" 2>/dev/null | head -n1; }
+cred_pass() { sed -n 's/^Password: //p' "$CREDENTIAL_FILE" 2>/dev/null | head -n1; }
+
+change_credentials() {
+    local current_user="$1" nu np
+    printf '\n'
+    printf '  Username Web Baru [%s] › ' "$current_user"
+    read -r nu
+    nu="${nu:-$current_user}"
+    printf '  Password Web Baru › '
+    read -rs np; printf '\n'
+    if [[ -z "$np" ]]; then
+        warn "Password kosong, perubahan dibatalkan."
+        return 1
+    fi
+    if ! [[ "$nu" =~ ^[a-z_][a-z0-9_-]{1,31}$ ]]; then
+        warn "Username tidak valid (huruf kecil/angka, 2-32 karakter, mulai huruf atau _)."
+        return 1
+    fi
+    if ! [[ "$np" =~ ^[A-Za-z0-9!@#$%\^\&\*\._+-]{12,64}$ ]]; then
+        warn "Password 12-64 karakter (huruf, angka, dan simbol !@#$%^&*._+-)."
+        return 1
+    fi
+    if [[ "${EUID}" -ne 0 ]]; then
+        warn "Jalankan menu sebagai root untuk mengubah kredensial."
+        return 1
+    fi
+    NS_PORTAL_CONFIG="$CONFIG_FILE" NS_PORTAL_CRED="$CREDENTIAL_FILE" \
+    NS_NEW_USER="$nu" NS_NEW_PASS="$np" python3 - <<'PY' || { warn "Gagal memperbarui kredensial."; return 1; }
+import grp, hashlib, json, os, secrets
+config_path = os.environ["NS_PORTAL_CONFIG"]
+cred_path = os.environ["NS_PORTAL_CRED"]
+try:
+    with open(config_path, "rb") as handle:
+        config = json.loads(handle.read().decode("utf-8"))
+    iterations = int(config.get("iterations", 310000))
+except Exception:
+    config = {"iterations": 310000}
+    iterations = 310000
+salt = secrets.token_bytes(24)
+config["username"] = os.environ["NS_NEW_USER"]
+config["salt"] = salt.hex()
+config["password_hash"] = hashlib.pbkdf2_hmac(
+    "sha256", os.environ["NS_NEW_PASS"].encode("utf-8"), salt, iterations
+).hex()
+config["iterations"] = iterations
+config["session_secret"] = secrets.token_hex(32)
+tmp = config_path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as handle:
+    handle.write(json.dumps(config, separators=(",", ":")) + "\n")
+try:
+    www_gid = grp.getgrnam("www-data").gr_gid
+except KeyError:
+    www_gid = 0
+os.chown(tmp, 0, www_gid)
+os.chmod(tmp, 0o640)
+os.replace(tmp, config_path)
+with open(cred_path, "w", encoding="utf-8") as handle:
+    handle.write("Username: {}\nPassword: {}\n".format(
+        os.environ["NS_NEW_USER"], os.environ["NS_NEW_PASS"]))
+os.chmod(cred_path, 0o600)
+print("updated")
+PY
+    systemctl restart "$PORTAL_SERVICE" 2>/dev/null || true
+    ok "Kredensial Web Panel diperbarui!"
+    return 0
+}
+
+while true; do
+    clear
+    domain="$(portal_domain)"
+    web_user="$(cred_user)"
+    [[ -n "$web_user" ]] || web_user="admin"
+    web_pass="$(cred_pass)"
+    if systemctl is-active --quiet "$PORTAL_SERVICE" 2>/dev/null; then
+        status_line="$(printf '%b● ON%b' "$GN" "$NC")"
+    else
+        status_line="$(printf '%b● OFF%b' "$RD" "$NC")"
+    fi
+    printf '\n'
+    bar_top
+    title_center "✦ WEB CONTROL PANEL & AKSES LOGIN ✦"
+    bar_sep
+    row "$(printf '%b%-13s%b: %s' "$GD" "Status Web" "$GR" "$status_line")"
+    kv "URL HTTPS" "https://${domain}" "$GN"
+    kv "URL HTTP" "http://${domain} (gunakan HTTPS)" "$WH"
+    bar_sep
+    kv "Username" "$web_user" "$WH"
+    kv "Password" "******** (tersimpan di file kredensial)" "$GN"
+    bar_sep
+    row "$(printf '%b[1]%b Ubah Username & Password Web' "$GN" "$NC")"
+    row "$(printf '%b[2]%b Restart Service Web Panel' "$CY" "$NC")"
+    row "$(printf '%b[0]%b Kembali ke Menu Utama' "$GR" "$NC")"
+    bar_bot
+    printf '\n%b  Pilih Menu [0-2] › %b' "$GN" "$NC"
+    read -r wp
+    case "$wp" in
+        1)
+            change_credentials "$web_user" || true
+            printf '  Tekan Enter untuk lanjut.'
+            read -r _
+            ;;
+        2)
+            systemctl restart "$PORTAL_SERVICE" 2>/dev/null || true
+            ok "Web Control Panel direstart."
+            sleep 1
+            ;;
+        0)
+            clear
+            menu
+            exit 0
+            ;;
+        *)
+            ;;
+    esac
+done

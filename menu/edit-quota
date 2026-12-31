@@ -1,0 +1,101 @@
+#!/bin/bash
+
+yellow="\033[0;33m"
+ungu="\033[0;33m"
+Red="\033[91;1m"
+Cyan="\033[93;1m"
+Xark="\033[0m"
+BlueCyan="\033[5;33m"
+WhiteBe="\033[5;37m"
+GreenBe="\033[5;32m"
+YellowBe="\033[5;33m"
+BlueBe="\033[5;33m"
+
+clear
+
+function Daftar_Account() {
+grep -E "^### " "/etc/xray/config.json" | cut -d ' ' -f 2-3 | column -t | sort | uniq
+}
+
+function change_vmess_quota() {
+
+Daftar_Account
+echo ""
+read -p " Input Username        :   " user
+  # Validasi: tanpa ini, input dipakai sebagai path file kuota.
+  if [[ ! "$user" =~ ^[a-zA-Z0-9_]+$ ]]; then
+    echo "Username tidak valid (huruf/angka/underscore)."
+    return 0
+  fi
+  # Akun harus ada di DB — file kuota saja tidak cukup (akun tanpa kuota
+  # tidak punya file, tapi akunnya ada). Dulu, user yang ada tapi tanpa
+  # file kuota ikut dilaporkan "Wrong Username".
+  old_row=$(grep -E "^### ${user} " /etc/vmess/.vmess.db 2>/dev/null | head -n 1)
+  if [[ -z "$old_row" ]]; then
+    echo ""
+    echo -e " Username tidak ditemukan :  $user  "
+    echo ""
+    return 0
+  fi
+  quota_file="/etc/vmess/${user}"
+
+  if [ -e "$quota_file" ]; then
+    current_quota=$(cat "$quota_file")
+echo ""
+echo ""
+
+echo -e "${Cyan} BEFORE QUOTA ${Xark} "
+echo -e ""  
+echo -e "${GreenBe} Quota      : $((current_quota / 1024 / 1024 / 1024)) ${Xark} "
+echo -e "${GreenBe} Username   : $user ${Xark} "
+echo -e ""
+  else
+echo ""
+echo -e "${Cyan} Akun $user belum punya file kuota (saat ini: tidak dibatasi). ${Xark} "
+echo ""
+  fi
+
+echo ""
+read -p " Input New Quota (gb) : " new_quota
+
+    if [[ -z "$new_quota" || ! "$new_quota" =~ ^[0-9]+$ || "$new_quota" -gt 100000 ]]; then
+      echo "Masukan tidak valid. Kuota tidak berubah (angka 0-100000)."
+    else
+
+      new_quota_bytes=$((new_quota * 1024 * 1024 * 1024))
+      echo "${new_quota_bytes}" > "${quota_file}"
+
+
+echo -e "${GreenBe} Successsfully ${Xark} "
+echo ""
+echo -e "${Cyan} AFTER ${Xark} "
+echo ""
+      echo -e "${yellow} New Quota   : $new_quota GB ${Xark} "
+      echo -e "${yellow} Username    : $user ${Xark}"
+echo ""
+
+      # DB: ubah HANYA kolom kuota (GB, pola addws). Dulu menulis
+      # $exp/$uuid/$iplimit yang tidak pernah diisi di file ini —
+      # baris DB rusak — dan kuota ditulis dalam byte.
+      old_exp=$(echo "$old_row" | awk '{print $3}')
+      old_uuid=$(echo "$old_row" | awk '{print $4}')
+      old_iplimit=$(echo "$old_row" | awk '{print $6}')
+      awk -v u="$user" '!($1 == "###" && $2 == u)' /etc/vmess/.vmess.db > /etc/vmess/.vmess.db.tmp 2>/dev/null && cat /etc/vmess/.vmess.db.tmp > /etc/vmess/.vmess.db || true
+      rm -f /etc/vmess/.vmess.db.tmp
+      echo "### ${user} ${old_exp} ${old_uuid} ${new_quota} ${old_iplimit}" >>/etc/vmess/.vmess.db
+      
+
+      echo "  Database Update Success  "
+
+
+    fi
+}
+
+change_vmess_quota
+
+echo ""
+echo -e ""
+echo ""
+read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+
+exec menu

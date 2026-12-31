@@ -1,0 +1,150 @@
+#!/bin/bash
+FR='\033[38;5;81m'
+TT='\033[1;38;5;81m'
+NM='\033[1;38;5;81m'
+GN='\033[38;5;114m'
+R="\e[1;31m"
+G="\e[92;1m"
+Y="\e[33m"
+B="\e[36m"
+C="\e[36m"
+M="\e[32m"
+W="\e[37;1m"
+NC="\e[0m"
+
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+COLOR_CONF="/etc/autoscript-vip/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+# Helper tampilan bersama (ui-theme); bila tidak ada, pakai fallback di bawah.
+_UI_THEME=""
+for _ui_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+    [[ -f "$_ui_p" ]] && { _UI_THEME="$_ui_p"; break; }
+done
+[[ -n "$_UI_THEME" ]] && . "$_UI_THEME" || true
+unset _ui_p _UI_THEME
+# Fallback tampilan bila ui-theme tidak ditemukan (instalasi lama):
+# fungsi yang sama, gaya polos tanpa kotak. Script tetap jalan.
+if ! type ui_title >/dev/null 2>&1; then
+: "${FR:=\033[38;5;81m}"; : "${GD:=\033[38;5;114m}"; : "${TT:=\033[1;38;5;81m}"
+: "${NM:=\033[1;38;5;81m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+: "${GN:=\033[38;5;114m}"; : "${RD:=\033[38;5;196m}"; : "${GR:=\033[38;5;245m}"
+: "${R:=\033[1;31m}"; : "${G:=\033[92;1m}"; : "${NC:=\033[0m}"
+ui_title() { echo -e "${TT}$1${NC}"; }
+ui_end() { :; }
+ui_sep() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_bar_top() { ui_sep; }
+ui_bar_sep() { ui_sep; }
+ui_bar_bot() { ui_sep; }
+ui_section() { echo -e "${GD}▶ $1${NC}"; }
+ui_row() { echo -e " $1"; }
+ui_center() { echo -e " $1"; }
+ui_item() { if [[ "$1" == "0" || "$1" == "00" ]]; then printf '  %b[%2s]%b %s\n' "$RD" "$1" "$NC" "$2"; else printf '  %b[%2s]%b %s\n' "$NM" "$1" "$NC" "$2"; fi; }
+ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_kv_plain() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_divider() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_ok() { printf '%b[OK]%b %s\n' "$GN" "$NC" "$1"; }
+ui_err() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1"; }
+ui_note() { printf '%b%s%b\n' "$GR" "$1" "$NC"; }
+fi
+
+red='\e[1;31m'
+green='\e[0;32m'
+green() { echo -e "\\033[32;1m${*}\\033[0m"; }
+red() { echo -e "\\033[31;1m${*}\\033[0m"; }
+
+clear
+
+NUMBER_OF_CLIENTS=$(grep -c -E "^#! " "/etc/xray/config.json" 2>/dev/null || true)
+	if [[ ${NUMBER_OF_CLIENTS:-0} == '0' ]]; then
+		clear
+ui_title "RENEW TROJAN"
+		echo ""
+		ui_note "You have no existing clients!"
+		echo ""
+		ui_divider
+        read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+        menu
+	fi
+
+	clear
+ui_title "RENEW TROJAN"
+    printf '  %-20s %s\n' "User" "Expired"
+    ui_divider
+  	grep -E "^#! " "/etc/xray/config.json" 2>/dev/null | cut -d ' ' -f 2-3 | column -t | sort | uniq
+    echo ""
+    red "tap enter to go back"
+    ui_divider
+	read -rp "Input Username : " user
+    if [ -z "$user" ]; then
+    menu
+    elif [[ ! "$user" =~ ^[a-zA-Z0-9_]+$ ]]; then
+    ui_err "Username tidak valid (huruf, angka, _ saja)."
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    menu
+    else
+    until [[ "$masaaktif" =~ ^[0-9]{1,3}$ ]] && (( 10#$masaaktif >= 1 && 10#$masaaktif <= 365 )); do
+    read -p "Expired (days): " masaaktif
+    done
+    exp=$(grep -wE "^#! $user" "/etc/xray/config.json" 2>/dev/null | cut -d ' ' -f 3 | sort -u | head -n 1)
+    if [ -z "$exp" ]; then
+    echo "Akun tidak ditemukan: $user"
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    menu
+    else
+    while true; do
+    read -p "Limit User (GB): " Quota
+    [[ -z "$Quota" ]] && break
+    if [[ "$Quota" =~ ^[0-9]{1,6}$ ]] && (( 10#$Quota <= 100000 )); then break; fi
+    echo "Kuota tidak valid (angka 0-100000, kosong = tanpa batas)."
+    done
+    while true; do
+    read -p "Limit User (IP): " iplim
+    [[ -z "$iplim" ]] && break
+    if [[ "$iplim" =~ ^[0-9]{1,4}$ ]] && (( 10#$iplim <= 1000 )); then break; fi
+    echo "Batas IP tidak valid (angka 0-1000, kosong = tanpa batas)."
+    done
+    now=$(date +%Y-%m-%d)
+    d1=$(date -d "$exp" +%s)
+    d2=$(date -d "$now" +%s)
+    exp2=$(( (d1 - d2) / 86400 ))
+    exp3=$(($exp2 + $masaaktif))
+    exp4=`date -d "$exp3 days" +"%Y-%m-%d"`
+    # Pola harus berjangkar + spasi akhir: tanpa itu, renew "ali" ikut
+    # menulis ulang baris "alice" (prefix) dan mengganti namanya.
+    sed -i "/^#! ${user} /c\#! ${user} ${exp4}" /etc/xray/config.json
+    # Perbarui juga DB (pola renewss): kalau tidak, cekakun menampilkan
+    # tanggal lama dan xp bisa menghapus akun yang baru diperpanjang.
+    # Baris mati ke /root/akun/trojan/.trojan.conf dihapus (file tidak ada).
+    if [[ -f /etc/trojan/.trojan.db ]]; then
+    awk -v u="$user" -v ne="$exp4" 'BEGIN{OFS=" "} $1 == "###" && $2 == u {$3 = ne} {print}' /etc/trojan/.trojan.db > /etc/trojan/.trojan.db.tmp && cat /etc/trojan/.trojan.db.tmp > /etc/trojan/.trojan.db
+    rm -f /etc/trojan/.trojan.db.tmp
+    fi
+    # Tulis file kuota/IP SETELAH akun dipastikan ada (dulu dihapus dulu).
+    if [[ -n "$Quota" && "$Quota" != "0" ]]; then
+    d=$((10#$Quota * 1024 * 1024 * 1024))
+    echo "${d}" > "/etc/trojan/${user}"
+    else
+    rm -f "/etc/trojan/${user}"
+    fi
+    mkdir -p /etc/kyt/limit/trojan/ip
+    if [[ -n "$iplim" && "$iplim" != "0" ]]; then
+    echo "${iplim}" > "/etc/kyt/limit/trojan/ip/${user}"
+    else
+    rm -f "/etc/kyt/limit/trojan/ip/${user}"
+    fi
+    if ! systemctl restart xray > /dev/null 2>&1; then
+    echo "Peringatan: xray gagal restart; periksa 'systemctl status xray'."
+    fi
+    clear
+ui_title "TROJAN RENEWED"
+    echo ""
+    ui_kv_plain "Client Name" "$user"
+    ui_kv_plain "Expired On" "$exp4"
+    ui_kv_plain "User Quota" "${Quota:-0}"
+    ui_kv_plain "User Limit IP" "${iplim:-0}"
+    echo ""
+    ui_divider
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    menu
+    fi
+    fi

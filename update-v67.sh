@@ -1,0 +1,401 @@
+#!/usr/bin/env bash
+# update-v67.sh -- Update panel NS TUNNELING VIP yang SUDAH terinstal ke
+# v67: web portal timeout (listening/firewall) + sertifikat + NSDNS.
+#
+# v65: acme --standalone gagal timeout bila A host masih menunjuk IP
+# VPS lama: validasi HTTP pergi ke IP lama. (Koreksi kasus ogn5:
+# IP VPS indo memang 222.167.203.251 dan A sudah cocok; standalone
+# timeout karena port 80 tidak terjangkau -- lihat v67 di bawah.)
+# Sekarang helper
+# menu/ns-cert-lib dipakai fixcert/addhost/setup/update ini:
+# auto-pointing SEMUA record A host ke IP publik VPS ini SEBELUM
+# sertifikat, terbit via DNS-01 Cloudflare bila kredensial tersedia
+# (env NS Installer / prompt fixcert), fallback standalone sesudah
+# propagasi A terlihat. Tanpa kredensial + A terbukti IP lain:
+# berhenti dengan pesan jelas, bukan timeout standalone.
+# Update ini sendiri, bila kredensial Cloudflare env tersedia,
+# langsung memperbaiki A host + menerbitkan/memvalidasi sertifikat.
+# v67: web portal timeout dari luar padahal sertifikat valid
+# (kasus ogn5.nsstorevpn.pp.ua 17 Des 2026): panel lama tidak pernah
+# membuka firewall dan tidak memverifikasi HAProxy/nginx/portal
+# listening. Update ini memasang menu/fixweb + payload media, lalu
+# menjalankannya: sinkron hap.pem, perbaiki config kuno, buka
+# iptables/ufw/firewalld port web, restart portal->nginx->haproxy,
+# verifikasi lokal http/https/portal (WEB_OK=). Lokal OK tetapi luar
+# timeout = firewall provider VPS.
+# v67: WebSocket di VPS NAT (NodeKPT): link akun WS polos/TLS kini
+# memakai port publik NAT (30014/30015) dari env NS_NAT_HTTP_PORT /
+# NS_NAT_HTTPS_PORT (NS Installer) yang dipersist ke
+# /etc/ns-panel/nat.conf; nginx WS timeout 86400s (dulu putus ~60s);
+# fixweb memverifikasi upgrade WS polos + TLS (WS_OK=).
+# Termasuk perbaikan v66 (web), v65 (sertifikat), v64 (404), v63 (mux), v62.
+#
+# Dijalankan DI VPS sebagai root dari hasil ekstrak zip update / zip panel:
+#   bash update-v67.sh
+#
+# Kontrak NS Installer (env, semua opsional):
+#   SLOWDNS_NSDNS_DOMAIN  nama NSDNS yang di-pointing APK
+#   CF_API_TOKEN / CF_EMAIL + CF_API_KEY  kredensial Cloudflare
+#                         (alias CLOUDFLARE_*; untuk auto-pointing
+#                         SlowDNS/NSDNS + A host + sertifikat DNS-01)
+#   SLOWDNS_NSDNS_SKIP=1  lewati pemasangan NSDNS
+#   NS_CERT_SKIP=1        lewati perbaikan A/sertifikat saat update
+#   NS_WEB_SKIP=1         lewati fixweb saat update
+#   NS_NAT_HTTP_PORT / NS_NAT_HTTPS_PORT / NS_NAT_SSH_PORT
+#                         port publik NAT (NodeKPT mis. 30014/30015/10009);
+#                         dipersist ke /etc/ns-panel/nat.conf untuk link akun
+#
+# Keluaran mesin di akhir: NSDNS_NS= / NSDNS_PUBKEY= / NSDNS_POINTED=
+# CERT_OK= / CERT_METHOD= / HOST_A_POINTED= dan WEB_OK= / WEB_HTTP= /
+# WEB_HTTPS= / FIREWALL_OK=
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+PAYLOAD=""
+if [[ -d "$SCRIPT_DIR/menu" ]]; then PAYLOAD="$SCRIPT_DIR"
+elif [[ -d "$SCRIPT_DIR/vip/menu" ]]; then PAYLOAD="$SCRIPT_DIR/vip"
+else
+    echo "[ERROR] Folder menu tidak ditemukan di $SCRIPT_DIR" >&2
+    exit 1
+fi
+ROOT="${NS_UPDATE_ROOT:-}"
+SBIN="$ROOT/usr/local/sbin"
+LIB_MERGED="$ROOT/usr/local/lib/ns-tunneling/slowdns-merged"
+STAGE_DIR="$ROOT/usr/local/lib/ns-tunneling/panel-vip"
+FAILED=""
+ok()   { printf '[OK] %s\n' "$1"; }
+warn() { printf '[PERINGATAN] %s\n' "$1" >&2; }
+fail_add() { FAILED="$FAILED $1"; warn "$1 gagal"; }
+
+if [[ -z "$ROOT" && "$(id -u)" != "0" ]]; then
+    echo "[ERROR] Jalankan sebagai root." >&2; exit 1
+fi
+
+# --- 1) Payload wajib lengkap SEBELUM mengubah apa pun -------------------
+MISSING=""
+for _req in install-nsdns.sh \
+            nsdns/nsdns-server nsdns/server-material.json \
+            nsdns/server-noise.key nsdns/server-pubkey.txt nsdns/nsdns.service \
+            slowdns/multiplexer.py slowdns/slowdns-mux.service \
+            slowdns-merged/cf-lib.sh slowdns-merged/ns-slowdns-rules-apply \
+            slowdns-merged/install-slowdns-merged \
+            menu/ns-slowdns-display menu/m-slowdns menu/pasangdomain \
+            menu/ns-cert-lib menu/fixcert menu/addhost menu/fixweb menu/ns-nat-ports \
+            media/haproxy.cfg media/nginx.conf media/xray.conf \
+            web-portal/ns-tunneling-portal.service web-portal/index.html \
+            web-portal/app.py web-portal/create-account; do
+    [[ -s "$PAYLOAD/$_req" ]] || MISSING="$MISSING $_req"
+done
+_menu_count=0
+for _f in "$PAYLOAD"/menu/*; do [[ -f "$_f" ]] && _menu_count=$((_menu_count + 1)); done
+[[ "$_menu_count" -gt 0 ]] || MISSING="$MISSING menu/*(kosong)"
+if [[ -n "$MISSING" ]]; then
+    echo "[ERROR] Payload update tidak lengkap, kurang:$MISSING" >&2
+    echo "[ERROR] Ekstrak ulang zip update v67 secara utuh lalu jalankan lagi. Tidak ada yang diubah." >&2
+    exit 1
+fi
+# root.key TIDAK BOLEH ada di payload update (material server yang
+# terpasang hanya server-material.json + server-noise.key, sama
+# seperti zip panel v61).
+if find "$PAYLOAD" -name 'root.key' -print -quit 2>/dev/null | grep -q .; then
+    echo "[ERROR] Payload mengandung root.key; update dibatalkan demi keamanan." >&2
+    exit 1
+fi
+
+# --- 2) flock + backup ----------------------------------------------------
+mkdir -p "$ROOT/run/lock" "$SBIN" || { echo "[ERROR] Gagal membuat folder kerja." >&2; exit 1; }
+exec 9>"$ROOT/run/lock/ns-update-v67.lock" || { echo "[ERROR] Gagal membuat lock update." >&2; exit 1; }
+if ! flock -n 9; then
+    echo "[ERROR] Update v67 lain sedang berjalan; tunggu sampai selesai." >&2
+    exit 1
+fi
+TS="$(date +%Y%m%d-%H%M%S)"
+BACKUP_DIR=""
+for _try in 1 2 3 4 5 6 7 8 9 10; do
+    _cand="$ROOT/root/ns-update-v67-backup-$TS-$$-$RANDOM"
+    if mkdir -p "$ROOT/root" 2>/dev/null && mkdir "$_cand" 2>/dev/null; then
+        BACKUP_DIR="$_cand"; break
+    fi
+done
+[[ -n "$BACKUP_DIR" ]] || { echo "[ERROR] Gagal membuat folder backup unik." >&2; exit 1; }
+chmod 0700 "$BACKUP_DIR" 2>/dev/null || true
+echo "== NS TUNNELING VIP: Update ke v67 (sertifikat A basi + NSDNS) =="
+echo "Payload : $PAYLOAD"
+echo "Backup  : $BACKUP_DIR"
+for f in "$SBIN"/*; do
+    [[ -f "$f" ]] || continue
+    cp -a "$f" "$BACKUP_DIR/" 2>/dev/null || fail_add "backup $(basename "$f")"
+done
+for f in "$ROOT/usr/local/lib/ns-tunneling-portal/app.py" \
+         "$LIB_MERGED/cf-lib.sh" "$LIB_MERGED/ns-slowdns-rules-apply" \
+         "$LIB_MERGED/install-slowdns-merged" \
+         "$ROOT/opt/nsdns/nsdns-server" \
+         "$ROOT/etc/systemd/system/nsdns.service" \
+         "$ROOT/etc/nsdns/nsdomain" "$ROOT/etc/nsdns/server.pub" \
+         "$ROOT/root/ns-installer-domains"; do
+    [[ -f "$f" ]] || continue
+    cp -a "$f" "$BACKUP_DIR/$(basename "$f").lama" 2>/dev/null || fail_add "backup $f"
+done
+ok "Backup file lama selesai"
+
+STAGE="$(mktemp -d)" || { echo "[ERROR] Gagal membuat staging." >&2; exit 1; }
+trap 'rm -rf "$STAGE"' EXIT
+install_staged() { # $1=src $2=dst $3=mode $4=label
+    local src="$1" dst="$2" mode="$3" label="$4" tmp
+    tmp="$STAGE/$(basename "$dst").$$.$RANDOM"
+    mkdir -p "$(dirname "$dst")" 2>/dev/null || { fail_add "$label (mkdir)"; return 1; }
+    if cp -f "$src" "$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$dst"; then
+        ok "$label terpasang"
+        return 0
+    fi
+    rm -f "$tmp"
+    fail_add "$label"
+    return 1
+}
+
+# --- 3) Menu + portal + helper merged -------------------------------------
+count=0
+for src in "$PAYLOAD"/menu/*; do
+    [[ -f "$src" ]] || continue
+    name="$(basename "$src")"
+    tmp="$STAGE/$name"
+    if cp -f "$src" "$tmp" && chmod 0755 "$tmp" && mv -f "$tmp" "$SBIN/$name"; then
+        count=$((count + 1))
+    else
+        fail_add "menu/$name"
+    fi
+done
+ok "Script menu terpasang: $count file"
+install_staged "$PAYLOAD/web-portal/app.py" \
+    "$ROOT/usr/local/lib/ns-tunneling-portal/app.py" 0755 "Web portal app.py" || true
+install_staged "$PAYLOAD/web-portal/create-account" \
+    "$SBIN/ns-tunneling-create-user" 0750 "Helper portal create-account" || true
+mkdir -p "$LIB_MERGED" || fail_add "mkdir $LIB_MERGED"
+install_staged "$PAYLOAD/slowdns-merged/cf-lib.sh" "$LIB_MERGED/cf-lib.sh" 0644 "cf-lib.sh" || true
+install_staged "$PAYLOAD/slowdns-merged/ns-slowdns-rules-apply" "$LIB_MERGED/ns-slowdns-rules-apply" 0755 "ns-slowdns-rules-apply (lib)" || true
+install_staged "$PAYLOAD/slowdns-merged/ns-slowdns-rules-apply" "$SBIN/ns-slowdns-rules-apply" 0755 "ns-slowdns-rules-apply" || true
+install_staged "$PAYLOAD/slowdns-merged/install-slowdns-merged" "$LIB_MERGED/install-slowdns-merged" 0755 "install-slowdns-merged (lib)" || true
+install_staged "$PAYLOAD/slowdns-merged/install-slowdns-merged" "$SBIN/ns-slowdns-setup" 0750 "ns-slowdns-setup" || true
+
+# --- 3b) Port publik NAT (link akun WS polos/TLS) -------------------------
+# VPS NAT (NodeKPT): 80/443 di dalam VPS diteruskan ke port publik
+# lain (30014/30015). Env dari NS Installer dipersist supaya menu
+# add*/trial*/portal menulis link dengan port publik yang benar.
+# Tanpa env, file lama dipertahankan (update ulang tidak menghapus).
+if [[ -n "${NS_NAT_HTTP_PORT:-}${NS_NAT_HTTPS_PORT:-}${NS_NAT_SSH_PORT:-}" ]]; then
+    mkdir -p "$ROOT/etc/ns-panel" || fail_add "mkdir /etc/ns-panel"
+    {
+        [[ "${NS_NAT_HTTP_PORT:-}" =~ ^[0-9]{1,5}$ ]] && printf 'NS_NAT_HTTP_PORT=%s\n' "$NS_NAT_HTTP_PORT"
+        [[ "${NS_NAT_HTTPS_PORT:-}" =~ ^[0-9]{1,5}$ ]] && printf 'NS_NAT_HTTPS_PORT=%s\n' "$NS_NAT_HTTPS_PORT"
+        [[ "${NS_NAT_SSH_PORT:-}" =~ ^[0-9]{1,5}$ ]] && printf 'NS_NAT_SSH_PORT=%s\n' "$NS_NAT_SSH_PORT"
+    } > "$ROOT/etc/ns-panel/nat.conf" && chmod 0644 "$ROOT/etc/ns-panel/nat.conf" \
+        && ok "Port publik NAT tersimpan: HTTP=${NS_NAT_HTTP_PORT:-80} HTTPS=${NS_NAT_HTTPS_PORT:-443} SSH=${NS_NAT_SSH_PORT:-22} (link WS memakai port ini)" \
+        || fail_add "menulis /etc/ns-panel/nat.conf"
+fi
+
+# --- 4) Stage payload NSDNS + pasang --------------------------------------
+mkdir -p "$STAGE_DIR/nsdns" "$STAGE_DIR/slowdns-merged" "$STAGE_DIR/menu" "$STAGE_DIR/slowdns" \
+    || fail_add "mkdir staging NSDNS"
+chmod 0700 "$STAGE_DIR" 2>/dev/null || true
+install_staged "$PAYLOAD/install-nsdns.sh" "$STAGE_DIR/install-nsdns.sh" 0750 "install-nsdns.sh (staging)" || true
+install_staged "$PAYLOAD/install-nsdns.sh" "$SBIN/ns-nsdns-setup" 0750 "ns-nsdns-setup" || true
+for f in nsdns-server server-material.json server-noise.key server-pubkey.txt nsdns.service; do
+    _mode=0600; [[ "$f" == "nsdns-server" ]] && _mode=0755
+    install_staged "$PAYLOAD/nsdns/$f" "$STAGE_DIR/nsdns/$f" "$_mode" "nsdns/$f (staging)" || true
+done
+install_staged "$PAYLOAD/slowdns-merged/cf-lib.sh" "$STAGE_DIR/slowdns-merged/cf-lib.sh" 0644 "cf-lib.sh (staging NSDNS)" || true
+install_staged "$PAYLOAD/slowdns-merged/ns-slowdns-rules-apply" "$STAGE_DIR/slowdns-merged/ns-slowdns-rules-apply" 0755 "rules-apply (staging NSDNS)" || true
+install_staged "$PAYLOAD/menu/ns-slowdns-display" "$STAGE_DIR/menu/ns-slowdns-display" 0755 "ns-slowdns-display (staging NSDNS)" || true
+if [[ -s "$PAYLOAD/slowdns/multiplexer.py" && -s "$PAYLOAD/slowdns/slowdns-mux.service" ]]; then
+    install_staged "$PAYLOAD/slowdns/multiplexer.py" "$STAGE_DIR/slowdns/multiplexer.py" 0644 "multiplexer.py (staging NSDNS)" || true
+    install_staged "$PAYLOAD/slowdns/slowdns-mux.service" "$STAGE_DIR/slowdns/slowdns-mux.service" 0644 "slowdns-mux.service (staging NSDNS)" || true
+fi
+
+
+# Stage payload web (config HAProxy/nginx + unit portal) untuk fixweb.
+mkdir -p "$STAGE_DIR/media" "$STAGE_DIR/web-portal" || fail_add "mkdir staging web"
+for f in haproxy.cfg haproxy-1.8.cfg nginx.conf xray.conf; do
+    [[ -s "$PAYLOAD/media/$f" ]] && install_staged "$PAYLOAD/media/$f" "$STAGE_DIR/media/$f" 0644 "media/$f (staging web)" || true
+done
+for f in ns-tunneling-portal.service index.html; do
+    install_staged "$PAYLOAD/web-portal/$f" "$STAGE_DIR/web-portal/$f" 0644 "web-portal/$f (staging web)" || true
+done
+
+NSDNS_SKIPPED=0
+NSDNS_POINTED=""
+if [[ "${SLOWDNS_NSDNS_SKIP:-${NSDNS_SKIP:-0}}" == "1" ]]; then
+    NSDNS_SKIPPED=1
+    warn "NSDNS dilewati (SLOWDNS_NSDNS_SKIP=1). Pasang nanti: menu [05] opsi 21."
+elif [[ -n "$ROOT" ]]; then
+    echo "-- Mode uji (NS_UPDATE_ROOT): pemasangan service NSDNS dilewati --"
+    NSDNS_SKIPPED=1
+else
+    # Nama NSDNS: env NS Installer > kontrak NS_NSDNS > nama lama/acak
+    # (dua terakhir ditangani install-nsdns.sh sendiri).
+    NSDNS_ARG="${SLOWDNS_NSDNS_DOMAIN:-${NSDNS_DOMAIN:-${NS_INSTALLER_NS_NSDNS:-}}}"
+    if [[ -z "$NSDNS_ARG" && -s /root/ns-installer-domains ]]; then
+        NSDNS_ARG="$(grep '^NS_NSDNS=' /root/ns-installer-domains | head -n1 | cut -d= -f2- | tr -d '[:space:]')"
+    fi
+    # slowdns-mux yang belum ada BUKAN kegagalan: install-nsdns.sh
+    # memasang + menjalankan multiplexer dari payload (VPS yang
+    # SlowDNS merged-nya belum dikonfigurasi belum punya service ini).
+    if [[ ! -f /etc/systemd/system/slowdns-mux.service ]]; then
+        echo "slowdns-mux belum ada di VPS ini; akan dipasang dari payload oleh install-nsdns.sh."
+    fi
+    echo "Memasang NSDNS${NSDNS_ARG:+ ($NSDNS_ARG)}..."
+    if [[ -n "$NSDNS_ARG" ]]; then
+        bash "$STAGE_DIR/install-nsdns.sh" "$NSDNS_ARG" | tee /root/install-nsdns.log
+    else
+        bash "$STAGE_DIR/install-nsdns.sh" | tee /root/install-nsdns.log
+    fi
+    _rc="${PIPESTATUS[0]}"
+    NSDNS_POINTED="$(grep '^NSDNS_POINTED=' /root/install-nsdns.log 2>/dev/null | tail -n1 | cut -d= -f2)"
+    if [[ "$_rc" -ne 0 ]]; then
+        fail_add "install-nsdns.sh (exit $_rc, lihat /root/install-nsdns.log)"
+    else
+        ok "NSDNS terpasang (auto-pointed=${NSDNS_POINTED:-?})"
+    fi
+fi
+
+# Kontrak NS Installer: nama NSDNS final selalu tercatat.
+if [[ -z "$ROOT" && -s /etc/nsdns/nsdomain ]]; then
+    _final="$(head -n1 /etc/nsdns/nsdomain | tr -d '[:space:]')"
+    _contract=/root/ns-installer-domains
+    if [[ -f "$_contract" ]]; then
+        if grep -q '^NS_NSDNS=' "$_contract"; then
+            sed -i "s|^NS_NSDNS=.*|NS_NSDNS=$_final|" "$_contract" || fail_add "kontrak NS_NSDNS"
+        else
+            printf 'NS_NSDNS=%s\n' "$_final" >> "$_contract" || fail_add "kontrak NS_NSDNS"
+        fi
+    elif [[ -s /etc/xray/domain ]]; then
+        { printf 'HOST=%s\n' "$(head -n1 /etc/xray/domain | tr -d '[:space:]')"
+          printf 'NS_NSDNS=%s\n' "$_final"; } > "$_contract" || fail_add "kontrak NS_NSDNS"
+    fi
+    [[ -f "$_contract" ]] && chmod 0600 "$_contract"
+fi
+
+# --- 5) App Lock mati + restart + verifikasi -------------------------------
+APPLOCK_OFF=0
+_SLOWDNS_UNIT="$ROOT/etc/systemd/system/slowdns.service"
+if [[ -f "$_SLOWDNS_UNIT" ]] && grep -q '^Environment=SLOWDNS_APP_LOCK=on' "$_SLOWDNS_UNIT"; then
+    if sed -i 's/^Environment=SLOWDNS_APP_LOCK=on/#Environment=SLOWDNS_APP_LOCK=on/' "$_SLOWDNS_UNIT"; then
+        ok "App Lock SlowDNS dimatikan (klien NS Tunnel Pro/Inject Pro boleh konek)"
+        APPLOCK_OFF=1
+    else
+        fail_add "mematikan App Lock SlowDNS"
+    fi
+fi
+if [[ -z "$ROOT" ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || fail_add "systemctl daemon-reload"
+    if systemctl list-unit-files ns-tunneling-portal.service >/dev/null 2>&1; then
+        systemctl restart ns-tunneling-portal >/dev/null 2>&1 \
+            || fail_add "restart ns-tunneling-portal"
+    fi
+    if [[ "$APPLOCK_OFF" == "1" ]]; then
+        systemctl restart slowdns >/dev/null 2>&1 \
+            || fail_add "restart slowdns (sesudah App Lock dimatikan)"
+    fi
+    echo "-- Status service kunci --"
+    KEY_SVCS=""
+    systemctl list-unit-files ns-tunneling-portal.service >/dev/null 2>&1 \
+        && KEY_SVCS="$KEY_SVCS ns-tunneling-portal"
+    if [[ -s /etc/slowdns/nsdomain ]]; then
+        KEY_SVCS="$KEY_SVCS slowdns slowdns-hc"
+    else
+        echo "  slowdns/slowdns-hc     : dilewati (NS merged belum dikonfigurasi)"
+    fi
+    if [[ "$NSDNS_SKIPPED" != "1" ]]; then
+        KEY_SVCS="$KEY_SVCS slowdns-mux nsdns"
+    else
+        echo "  nsdns                  : dilewati"
+    fi
+    for svc in $KEY_SVCS; do
+        _st="$(systemctl is-active "$svc" 2>/dev/null || echo tidak-ada)"
+        printf '  %-22s : %s\n' "$svc" "$_st"
+        [[ "$_st" == "active" ]] || fail_add "service $svc tidak aktif ($_st)"
+    done
+elif [[ -n "$ROOT" ]]; then
+    echo "-- Mode uji (NS_UPDATE_ROOT): restart/verifikasi service dilewati --"
+fi
+
+# --- 6) Perbaiki A host + sertifikat (kasus A basi IP lama) ---------------
+# Bila kredensial Cloudflare env tersedia (NS Installer mengirimnya):
+# auto-pointing A host ke IP VPS ini lalu DNS-01. Tanpa kredensial,
+# jangan prompt di tengah update -- arahkan ke menu fixcert.
+CERT_OK=""; CERT_METHOD=""; HOST_A_POINTED=""
+if [[ -z "$ROOT" && "${NS_CERT_SKIP:-0}" != "1" && -s /etc/xray/domain ]]; then
+    _cert_domain="$(head -n1 /etc/xray/domain | tr -d '[:space:]')"
+    if [[ "$_cert_domain" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] \
+       && [[ -f "$SBIN/ns-cert-lib" ]]; then
+        echo "-- Sertifikat $_cert_domain: cek A record + terbitkan via DNS-01 bila kredensial ada --"
+        # shellcheck disable=SC1091
+        source "$SBIN/ns-cert-lib"
+        if [[ -n "${CF_API_TOKEN:-${CLOUDFLARE_API_TOKEN:-}}" ]] \
+           || { [[ -n "${CF_EMAIL:-${CLOUDFLARE_EMAIL:-}}" ]] && [[ -n "${CF_API_KEY:-${CLOUDFLARE_API_KEY:-}}" ]]; }; then
+            NS_CERT_NO_CF_PROMPT=1 ns_cert_issue "$_cert_domain"
+            _cert_rc=$?
+            HOST_A_POINTED="$NS_CERT_POINTED"
+            if [[ "$_cert_rc" == "0" ]] && ns_cert_install "$_cert_domain"; then
+                CERT_OK=1; CERT_METHOD="$NS_CERT_METHOD"
+                ok "Sertifikat $_cert_domain valid (metode $CERT_METHOD), A host -> $NS_CERT_IP"
+                systemctl restart nginx haproxy xray >/dev/null 2>&1 || true
+            else
+                CERT_OK=0
+                warn "Sertifikat $_cert_domain belum terbit (exit $_cert_rc). A host ter-pointing=$HOST_A_POINTED. Jalankan menu fixcert untuk mengulang."
+            fi
+        else
+            CERT_OK=0
+            echo "Kredensial Cloudflare tidak dikirim saat update ini; A host/sertifikat tidak diubah."
+            echo "Bila sertifikat gagal karena A menunjuk IP lama, jalankan menu fixcert dan isi kredensial Cloudflare di sana."
+        fi
+    fi
+fi
+
+# --- 7) Web portal: listening + firewall + verifikasi lokal -------------
+# Sertifikat valid tidak menjamin web bisa dibuka: HAProxy/nginx/
+# portal harus listen dan firewall harus mengizinkan 80/443.
+WEB_OK=""; WEB_HTTP=""; WEB_HTTPS=""; FIREWALL_OK=""; WS_OK=""; WS_PLAIN_PORT=""; WS_TLS_PORT=""
+if [[ -z "$ROOT" && "${NS_WEB_SKIP:-0}" != "1" && -x "$SBIN/fixweb" ]]; then
+    echo "-- Web portal: fixweb (config + firewall + restart + verifikasi) --"
+    NS_WEB_PAYLOAD="$STAGE_DIR" bash "$SBIN/fixweb" | tee /root/fixweb.log
+    _web_rc="${PIPESTATUS[0]}"
+    WEB_OK="$(grep '^WEB_OK=' /root/fixweb.log 2>/dev/null | tail -n1 | cut -d= -f2)"
+    WEB_HTTP="$(grep '^WEB_HTTP=' /root/fixweb.log 2>/dev/null | tail -n1 | cut -d= -f2)"
+    WEB_HTTPS="$(grep '^WEB_HTTPS=' /root/fixweb.log 2>/dev/null | tail -n1 | cut -d= -f2)"
+    FIREWALL_OK="$(grep '^FIREWALL_OK=' /root/fixweb.log 2>/dev/null | tail -n1 | cut -d= -f2)"
+    WS_OK="$(grep '^WS_OK=' /root/fixweb.log 2>/dev/null | tail -n1 | cut -d= -f2)"
+    WS_PLAIN_PORT="$(grep '^WS_PLAIN_PORT=' /root/fixweb.log 2>/dev/null | tail -n1 | cut -d= -f2)"
+    WS_TLS_PORT="$(grep '^WS_TLS_PORT=' /root/fixweb.log 2>/dev/null | tail -n1 | cut -d= -f2)"
+    if [[ "$WEB_OK" != "1" ]]; then
+        fail_add "web portal belum menjawab lokal (WEB_OK=${WEB_OK:-?}, lihat /root/fixweb.log; jalankan menu fixweb)"
+    elif [[ "$WS_OK" != "1" ]]; then
+        fail_add "WebSocket belum upgrade 101 (WS_OK=${WS_OK:-?}, lihat /root/fixweb.log; cek systemctl status xray nginx)"
+    else
+        ok "Web portal + WebSocket menjawab lokal (http=$WEB_HTTP https=$WEB_HTTPS, WS polos port publik ${WS_PLAIN_PORT:-80}, WS TLS port publik ${WS_TLS_PORT:-443})"
+    fi
+elif [[ -n "$ROOT" ]]; then
+    echo "-- Mode uji (NS_UPDATE_ROOT): fixweb dilewati --"
+fi
+
+echo ""
+if [[ -z "$ROOT" && -s /etc/nsdns/nsdomain ]]; then
+    printf 'NSDNS_NS=%s\n' "$(head -n1 /etc/nsdns/nsdomain | tr -d '[:space:]')"
+    [[ -s /etc/nsdns/server.pub ]] && printf 'NSDNS_PUBKEY=%s\n' "$(head -n1 /etc/nsdns/server.pub | tr -d '[:space:]')"
+    printf 'NSDNS_POINTED=%s\n' "${NSDNS_POINTED:-0}"
+    echo "Akun SlowDNS/SSH lama langsung bisa memakai NS NSDNS di atas (tipe HC)."
+    if [[ "${NSDNS_POINTED:-0}" != "1" && "$NSDNS_SKIPPED" != "1" ]]; then
+        echo "Delegasi NS NSDNS belum terkonfirmasi ter-pointing dari server:"
+        echo "  bila NS Installer sudah membuat record NS-nya, tidak ada yang perlu dilakukan;"
+        echo "  bila belum, jalankan menu [05] opsi 15 (auto-pointing) atau buat record NS manual."
+    fi
+fi
+[[ -n "$CERT_OK" ]] && printf 'CERT_OK=%s\nCERT_METHOD=%s\nHOST_A_POINTED=%s\n' "$CERT_OK" "${CERT_METHOD:-}" "${HOST_A_POINTED:-0}"
+[[ -n "$WEB_OK" ]] && printf 'WEB_OK=%s\nWEB_HTTP=%s\nWEB_HTTPS=%s\nFIREWALL_OK=%s\n' "$WEB_OK" "${WEB_HTTP:-000}" "${WEB_HTTPS:-000}" "${FIREWALL_OK:-0}"
+[[ -n "$WS_OK" ]] && printf 'WS_OK=%s\nWS_PLAIN_PORT=%s\nWS_TLS_PORT=%s\n' "$WS_OK" "${WS_PLAIN_PORT:-80}" "${WS_TLS_PORT:-443}"
+if [[ -n "$FAILED" ]]; then
+    echo "[SELESAI DENGAN PERINGATAN] Gagal:$FAILED"
+    echo "File lama ada di $BACKUP_DIR untuk rollback manual."
+    exit 1
+fi
+echo "[SUKSES] Update v67 selesai. Akun & konfigurasi lama tidak disentuh."
+echo "Backup lama: $BACKUP_DIR"

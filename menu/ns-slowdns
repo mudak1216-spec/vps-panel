@@ -1,0 +1,10 @@
+#!/bin/bash
+# Pembungkus lama: menu SlowDNS kini di m-slowdns (menu utama [05]).
+if [[ -x /usr/local/sbin/m-slowdns ]]; then
+    exec /usr/local/sbin/m-slowdns "$@"
+elif [[ -x "$(dirname "$0")/m-slowdns" ]]; then
+    exec "$(dirname "$0")/m-slowdns" "$@"
+else
+    echo "m-slowdns tidak ditemukan. Jalankan UPDATE MENU dulu." >&2
+    exit 1
+fi

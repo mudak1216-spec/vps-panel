@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""NS TUNNELING VIP - DNS forwarder lokal (UDP+TCP port 53).
+Menjawab DNS yang diarahkan aplikasi tunnel ke server itu sendiri
+(127.0.0.1 / IP publik VPS), yang sebelumnya mati karena port 53 UDP
+di VPS dibelokkan ke SlowDNS (dnstt) dan tidak ada resolver lokal.
+Pemakaian: ns-dnsfwd <ip-bind-1> [ip-bind-2 ...]  (port dari env NS_DNSFWD_PORT, default 53)
+"""
+import os
+import socket
+import struct
+import sys
+import threading
+
+PORT = int(os.environ.get("NS_DNSFWD_PORT", "53"))
+UPSTREAMS = [("8.8.8.8", 53), ("1.1.1.1", 53)]
+
+
+def query_upstream(query):
+    """Kirim query mentah ke upstream via UDP, kembalikan respons mentah."""
+    for up in UPSTREAMS:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(3)
+            s.connect(up)
+            s.send(query)
+            data = s.recv(65535)
+            s.close()
+            if data:
+                return data
+        except OSError:
+            try:
+                s.close()
+            except OSError:
+                pass
+            continue
+    return None
+
+
+def serve_udp(ip, port):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((ip, port))
+    print(f"ns-dnsfwd UDP listening on {ip}:{port}", flush=True)
+    while True:
+        try:
+            data, addr = srv.recvfrom(65535)
+        except OSError:
+            continue
+        threading.Thread(target=answer_udp, args=(srv, data, addr), daemon=True).start()
+
+
+def answer_udp(srv, query, addr):
+    resp = query_upstream(query)
+    if resp:
+        try:
+            srv.sendto(resp, addr)
+        except OSError:
+            pass
+
+
+def read_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def serve_tcp(ip, port):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((ip, port))
+    srv.listen(64)
+    print(f"ns-dnsfwd TCP listening on {ip}:{port}", flush=True)
+    while True:
+        try:
+            conn, addr = srv.accept()
+        except OSError:
+            continue
+        threading.Thread(target=handle_tcp, args=(conn,), daemon=True).start()
+
+
+def handle_tcp(conn):
+    try:
+        while True:
+            hdr = read_exact(conn, 2)
+            if hdr is None:
+                break
+            (n,) = struct.unpack(">H", hdr)
+            query = read_exact(conn, n)
+            if query is None:
+                break
+            resp = query_upstream(query)
+            if resp is None:
+                break
+            conn.sendall(struct.pack(">H", len(resp)) + resp)
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def main():
+    specs = sys.argv[1:] or ["127.0.0.1"]
+    for spec in specs:
+        if spec.count(":") == 1:
+            ip, p = spec.rsplit(":", 1)
+            port = int(p)
+        else:
+            ip, port = spec, PORT
+        for serve in (serve_udp, serve_tcp):
+            threading.Thread(target=serve, args=(ip, port), daemon=True).start()
+    threading.Event().wait()
+
+
+if __name__ == "__main__":
+    main()

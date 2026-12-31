@@ -1,0 +1,136 @@
+#!/bin/bash
+# NS TUNNELING — penegak kuota SHADOWSOCKS.
+# Fail-safe: user/limit/usage/exp tidak valid = lewati, tidak menghapus.
+# Username boleh mengandung strip (panel web / Trial-XXXX).
+NS_XRAY_CONFIG="${NS_XRAY_CONFIG:-/etc/xray/config.json}"
+NS_XRAY_LOCK="${NS_XRAY_LOCK:-/etc/xray/.portal.lock}"
+NS_XRAY_BIN="${NS_XRAY_BIN:-xray}"
+NS_KYT_LIMIT="${NS_KYT_LIMIT:-/etc/kyt/limit}"
+NS_QUOTA_DB="${NS_QUOTA_DB:-/etc/shadowsocks/.shadowsocks.db}"
+NS_QUOTA_DIR="${NS_QUOTA_DIR:-/etc/shadowsocks}"   # file <user> = kuota byte
+NS_USAGE_DIR="${NS_USAGE_DIR:-/etc/limit/shadowsocks}"   # file <user> = usage byte
+NS_QUOTA_SLEEP="${NS_QUOTA_SLEEP:-30}"
+NS_QUOTA_ONCE="${NS_QUOTA_ONCE:-0}"           # 1 = satu putaran (uji)
+PROTO="shadowsocks"
+TAG='#!#'
+
+function send-log(){
+TEXT="
+<code>────────────────────</code>
+<b>⚠️NOTIF QUOTA HABIS SHADOWSOCKS⚠️</b>
+<code>────────────────────</code>
+<code>Username  : </code><code>$user</code>
+<code>limit Quota: </code><code>$total2</code>
+<code>Usage     : </code><code>$total</code>
+<code>────────────────────</code>
+"
+}
+
+function con() {
+    local bytes="$1"
+    [[ "$bytes" =~ ^[0-9]+$ ]] || { echo "0B"; return; }
+    bytes=$((10#$bytes))
+    if [[ $bytes -lt 1024 ]]; then
+        echo "${bytes}B"
+    elif [[ $bytes -lt 1048576 ]]; then
+        echo "$(( (bytes + 1023)/1024 ))KB"
+    elif [[ $bytes -lt 1073741824 ]]; then
+        echo "$(( (bytes + 1048575)/1048576 ))MB"
+    else
+        echo "$(( (bytes + 1073741823)/1073741824 ))GB"
+    fi
+}
+
+_valid_user() { [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$ ]]; }
+_read_uint() { # file -> angka atau kosong bila tidak valid/tidak ada
+    local v=""
+    [[ -f "$1" ]] && v="$(head -n 1 "$1" 2>/dev/null | tr -d '[:space:]')"
+    [[ "$v" =~ ^[0-9]+$ ]] && printf '%s' "$((10#$v))"
+}
+
+# Hapus blok marker+client persis tag/user/exp + baris DB, di bawah kunci.
+_delete_account() {
+    local user="$1" exp="$2"
+    [[ -f "$NS_XRAY_CONFIG" ]] || return 1
+    mkdir -p "$(dirname "$NS_XRAY_LOCK")" 2>/dev/null || return 1
+    (
+        flock -x 9 || exit 1
+        NS_DEL_TAG="$TAG" NS_DEL_USER="$user" NS_DEL_EXP="$exp" \
+        NS_DEL_CONFIG="$NS_XRAY_CONFIG" NS_DEL_DB="$NS_QUOTA_DB" python3 - <<'PYEOF'
+import os, sys
+tag = os.environ["NS_DEL_TAG"]; user = os.environ["NS_DEL_USER"]
+exp = os.environ["NS_DEL_EXP"]; config = os.environ["NS_DEL_CONFIG"]
+db = os.environ["NS_DEL_DB"]
+lines = open(config, encoding="utf-8").read().splitlines()
+out = []; removed = 0; i = 0
+while i < len(lines):
+    parts = lines[i].split()
+    if len(parts) >= 3 and parts[0] == tag and parts[1] == user and parts[2] == exp:
+        if i + 1 >= len(lines):
+            sys.exit(1)
+        removed += 1; i += 2; continue
+    out.append(lines[i]); i += 1
+if not removed:
+    sys.exit(1)
+tmp = config + ".quota.tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(out) + "\n")
+os.chmod(tmp, 0o640); os.replace(tmp, config)
+if db and os.path.exists(db):
+    kept = [l for l in open(db, encoding="utf-8")
+            if not (len(l.split()) >= 3 and l.split()[0] == "###"
+                    and l.split()[1] == user and l.split()[2] == exp)]
+    tmp = db + ".quota.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.writelines(kept)
+    os.chmod(tmp, 0o600); os.replace(tmp, db)
+PYEOF
+    ) 9>"$NS_XRAY_LOCK"
+}
+
+while true; do
+    sleep "$NS_QUOTA_SLEEP"
+    mkdir -p "$NS_USAGE_DIR" 2>/dev/null
+    mapfile -t data < <(awk '$1 == "###" {print $2}' "$NS_QUOTA_DB" 2>/dev/null | sort -u)
+    for user in "${data[@]}"; do
+        _valid_user "$user" || continue
+        checkLimit="$(_read_uint "$NS_QUOTA_DIR/$user")"
+        # Usage tetap diakumulasi walau belum ada kuota, agar kuota yang
+        # ditambahkan belakangan tidak langsung meledak oleh counter lama.
+        if [[ -e "$NS_USAGE_DIR/$user" ]]; then
+            Usage="$(_read_uint "$NS_USAGE_DIR/$user")"
+            # Usage rusak: jangan timpa/reset apa pun putaran ini.
+            [[ -n "$Usage" ]] || continue
+        else
+            Usage=0
+        fi
+        # Ambil + reset counter Xray dalam satu panggilan; bila parse
+        # gagal, delta putaran ini hilang (undercount, aman) dan tidak
+        # ada penghapusan berdasarkan angka tebakan.
+        stats_out="$("$NS_XRAY_BIN" api stats --server=127.0.0.1:10000 \
+            -name "user>>>${user}>>>traffic>>>downlink" -reset 2>/dev/null)"
+        downlink="$(printf '%s\n' "$stats_out" | grep -oE 'value:[[:space:]]*[0-9]+' | head -n 1 | grep -oE '[0-9]+$')"
+        [[ "$downlink" =~ ^[0-9]+$ ]] || continue
+        Usage=$((Usage + 10#$downlink))
+        tmp="$(mktemp "$NS_USAGE_DIR/.usage.XXXXXX" 2>/dev/null)" || continue
+        if printf '%s\n' "$Usage" > "$tmp" && chmod 600 "$tmp" 2>/dev/null \
+           && mv -f "$tmp" "$NS_USAGE_DIR/$user"; then
+            :
+        else
+            rm -f "$tmp"; continue
+        fi
+        if [[ -n "$checkLimit" ]] && (( checkLimit > 0 && Usage > checkLimit )); then
+            exp="$(awk -v t="$TAG" -v u="$user" '$1 == t && $2 == u {print $3; exit}' "$NS_XRAY_CONFIG" 2>/dev/null)"
+            # Fail-safe: exp kosong/tidak valid = jangan hapus.
+            [[ "$exp" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || continue
+            total="$(con "$Usage")"; total2="$(con "$checkLimit")"
+            if _delete_account "$user" "$exp"; then
+                send-log
+                rm -f "$NS_USAGE_DIR/$user" "$NS_KYT_LIMIT/$PROTO/ip/$user" \
+                      "$NS_QUOTA_DIR/$user" "$NS_USAGE_DIR/quota/$user" "/var/www/html/sodosokws-$user.txt" "/var/www/html/sodosokgrpc-$user.txt"
+                systemctl restart xray >> /dev/null 2>&1 || true
+            fi
+        fi
+    done
+    [[ "$NS_QUOTA_ONCE" == "1" ]] && break
+done

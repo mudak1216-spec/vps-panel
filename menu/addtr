@@ -1,0 +1,336 @@
+#!/bin/bash
+umask 077
+FR='\033[38;5;81m'
+TT='\033[1;38;5;81m'
+NM='\033[1;38;5;81m'
+GN='\033[38;5;114m'
+R="\e[1;31m"
+G="\e[92;1m"
+Y="\e[33m"
+B="\e[36m"
+C="\e[36m"
+M="\e[32m"
+W="\e[37;1m"
+NC="\e[0m"
+
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+COLOR_CONF="/etc/autoscript-vip/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+# Helper tampilan bersama (ui-theme); bila tidak ada, pakai fallback di bawah.
+_UI_THEME=""
+for _ui_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+    [[ -f "$_ui_p" ]] && { _UI_THEME="$_ui_p"; break; }
+done
+[[ -n "$_UI_THEME" ]] && . "$_UI_THEME" || true
+unset _ui_p _UI_THEME
+# Fallback tampilan bila ui-theme tidak ditemukan (instalasi lama):
+# fungsi yang sama, gaya polos tanpa kotak. Script tetap jalan.
+if ! type ui_title >/dev/null 2>&1; then
+: "${FR:=\033[38;5;81m}"; : "${GD:=\033[38;5;114m}"; : "${TT:=\033[1;38;5;81m}"
+: "${NM:=\033[1;38;5;81m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+: "${GN:=\033[38;5;114m}"; : "${RD:=\033[38;5;196m}"; : "${GR:=\033[38;5;245m}"
+: "${R:=\033[1;31m}"; : "${G:=\033[92;1m}"; : "${NC:=\033[0m}"
+ui_title() { echo -e "${TT}$1${NC}"; }
+ui_end() { :; }
+ui_sep() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_bar_top() { ui_sep; }
+ui_bar_sep() { ui_sep; }
+ui_bar_bot() { ui_sep; }
+ui_section() { echo -e "${GD}▶ $1${NC}"; }
+ui_group() { echo -e "${GD}▶ $1${NC}"; }
+ui_row() { echo -e " $1"; }
+ui_center() { echo -e " $1"; }
+ui_item() { if [[ "$1" == "0" || "$1" == "00" ]]; then printf '  %b[%2s]%b %s\n' "$RD" "$1" "$NC" "$2"; else printf '  %b[%2s]%b %s\n' "$NM" "$1" "$NC" "$2"; fi; }
+ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_kv_plain() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_divider() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_ok() { printf '%b[OK]%b %s\n' "$GN" "$NC" "$1"; }
+ui_err() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1"; }
+ui_note() { printf '%b%s%b\n' "$GR" "$1" "$NC"; }
+fi
+
+# Keluaran akun polos ramah salin-tempel (WhatsApp/catatan): tanpa kotak
+# garis, tanpa padding label, nilai panjang utuh di baris sendiri.
+# Fallback bila ui-theme lama belum punya helper acct_*.
+if ! type acct_kv >/dev/null 2>&1; then
+acct_title() { printf '%s\n------------------------------\n' "$1"; }
+acct_section() { printf '\n[%s]\n' "$1"; }
+acct_end() { printf '%s\n' '------------------------------'; }
+acct_center() { printf '%s\n' "$1"; }
+acct_row() { printf '%s\n' "$1"; }
+acct_kv() {
+    local _label="$1" _value="${2:-}"
+    case "$_label" in
+        *Link*|*PubKey*|*"Pub Key"*|Payload*|UUID|id|Key|Format*)
+            printf '%s:\n%s\n' "$_label" "${_value:--}"; return ;;
+    esac
+    if (( ${#_value} > 44 )); then
+        printf '%s:\n%s\n' "$_label" "$_value"
+    else
+        printf '%s: %s\n' "$_label" "${_value:--}"
+    fi
+}
+fi
+
+# ---- Helper SlowDNS v11 (port dari slowdns standalone v9) ----
+# dns_tag: sanitasi nama akun jadi label DNS (lowercase, hanya a-z0-9-;
+# strip di ujung dibuang; bila kosong pakai random 6 karakter).
+# url_encode: RFC 3986 pure bash (unreserved dibiarkan, sisanya %XX).
+dns_tag() {
+    local u="${1:-}" t
+    t="$(printf '%s' "$u" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')"
+    while [[ "$t" == -* ]]; do t="${t#-}"; done
+    while [[ "$t" == *- ]]; do t="${t%-}"; done
+    if [[ -z "$t" ]]; then
+        t="$(tr -dc 'a-z0-9' </dev/urandom | head -c6 || true)"
+        [[ -z "$t" ]] && t="dns$(date +%s | tail -c4)"
+    fi
+    printf '%s' "$t"
+}
+url_encode() {
+    local str="$1" out="" c hex i
+    for (( i=0; i<${#str}; i++ )); do
+        c="${str:i:1}"
+        case "$c" in
+            [a-zA-Z0-9.~_-]) out+="$c" ;;
+            *) printf -v hex '%%%02X' "'$c"; out+="$hex" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+FONT="\033[0m"
+GB="\033[42;37m"
+# v11 #7: NS Xray + pubkey 1FTunnel (bukan NS/pubkey SlowDNS lama -- label
+# "Xray Dns" yang lama menyesatkan). Bila 1FTunnel belum dipasang,
+# keduanya "-" dan SlowDNS Link tidak ditampilkan.
+# v58.5 merged: NS Xray + pubkey dnstt dari file merged (fallback v11).
+XRAY_NS="$(head -n1 /etc/slowdns/xray-domain 2>/dev/null | tr -d '[:space:]')"
+[[ -z "$XRAY_NS" ]] && XRAY_NS="$(head -n1 /etc/dnstt-1ftunnel/xray-domain 2>/dev/null | tr -d '[:space:]')"
+FT_PUB="$(head -n1 /etc/slowdns/server.pub 2>/dev/null | tr -d '[:space:]')"
+[[ -z "$FT_PUB" ]] && FT_PUB="$(head -n1 /etc/dnstt-1ftunnel/server.pub 2>/dev/null | tr -d '[:space:]')"
+# Helper tampilan merged (3-path + ports + footer, v58.5).
+[[ -f /usr/local/sbin/ns-slowdns-display ]] && . /usr/local/sbin/ns-slowdns-display || true
+type nsd_load >/dev/null 2>&1 && nsd_load || true
+[[ -n "$XRAY_NS" ]] || XRAY_NS="-"
+[[ -n "$FT_PUB" ]] || FT_PUB="-"
+
+RB="\033[41;37m"
+OK="${G}--->${FONT}"
+ERROR="${R}[ERROR]${FONT}"
+DF='\e[39m'
+Bold='\e[1m'
+Blink='\e[5m'
+red() { echo -e "\\033[32;1m${*}\\033[0m"; }
+clear
+MYIP=$(curl -sS ipv4.icanhazip.com)
+echo -e "\e[32mloading...\e[0m"
+clear
+ipsaya=$(curl -sS ipv4.icanhazip.com)
+
+clear
+domain=$(cat /etc/xray/domain 2>/dev/null | tr -d '[:space:]')
+# v11 #1: Host = domain Host VPS; bila kosong, pakai IP VPS (MYIP sudah diambil di atas).
+[[ -z "$domain" ]] && domain="${MYIP:-$(hostname -I 2>/dev/null | awk '{print $1}')}"
+# Port publik WS: NAT (NodeKPT 30014/30015) vs IP publik (80/443).
+for _np in "$(dirname "${BASH_SOURCE[0]:-$0}")/ns-nat-ports" /usr/local/sbin/ns-nat-ports; do
+    [[ -f "$_np" ]] && { . "$_np"; break; }
+done
+: "${NS_WS_PLAIN_PORT:=80}" "${NS_WS_TLS_PORT:=443}" "${NS_SSH_PUBLIC_PORT:=22}"
+: "${NS_TLS_PORTS_DISPLAY:=443, 8443, 2087, 2096}" "${NS_PLAIN_PORTS_DISPLAY:=80, 8080, 8880, 2082}"
+# Helper link OneRing (v72): sni=onering:<host>:<bug> untuk WS-TLS.
+for _or in "$(dirname "${BASH_SOURCE[0]:-$0}")/ns-onering-link" /usr/local/sbin/ns-onering-link; do
+    [[ -f "$_or" ]] && { . "$_or"; break; }
+done
+unset _or
+
+until [[ $user =~ ^[A-Za-z_][A-Za-z0-9_-]{1,31}$ && ${user_EXISTS} == '0' ]]; do
+ui_title "CREATE TROJAN ACCOUNT"
+		read -rp "User: " -e user
+		if [[ ! $user =~ ^[A-Za-z_][A-Za-z0-9_-]{1,31}$ ]]; then
+			continue
+		fi
+		# Hitung berjangkar per protokol (pola addss): grep -w tanpa anchor
+		# cocok juga dengan potongan UUID, dan tiap akun cocok 4 baris
+		# sehingga uji == '1' tidak pernah benar.
+		user_EXISTS=$(grep -cE "^#! ${user} " /etc/xray/config.json 2>/dev/null || true)
+
+		if [[ ${user_EXISTS:-0} != '0' ]]; then
+clear
+ui_title "CREATE TROJAN ACCOUNT"
+			echo ""
+			ui_err "A client with the specified name was already created, please choose another name."
+			echo ""
+			ui_divider
+			read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+			m-trojan
+		fi
+	done
+
+uuid=$(cat /proc/sys/kernel/random/uuid)
+# Validasi (pola addss): tanpa ini, masa aktif kosong/garbage membuat `date`
+# gagal lalu exp kosong, dan kuota raksasa meluber di aritmetika bash.
+until [[ "$masaaktif" =~ ^[0-9]{1,3}$ ]] && (( 10#$masaaktif >= 1 && 10#$masaaktif <= 365 )); do
+read -p "Expired (days): " masaaktif
+done
+while true; do
+read -p "Limit User (GB): " Quota
+[[ -z "$Quota" ]] && { Quota="0"; break; }
+[[ "$Quota" =~ ^[0-9]{1,6}$ ]] && (( 10#$Quota <= 100000 )) && break
+echo "Limit harus angka 0-100000."
+done
+while true; do
+read -p "Limit User (IP): " iplimit
+[[ -z "$iplimit" ]] && { iplimit="0"; break; }
+[[ "$iplimit" =~ ^[0-9]{1,4}$ ]] && (( 10#$iplimit <= 1000 )) && break
+echo "Limit harus angka 0-1000."
+done
+# Tanpa marker, sed di bawah diam-diam tidak menyisipkan apa-apa lalu akun
+# hanya tercatat di DB (hantu: cekakun menampilkannya, xray tidak mengenalnya).
+if ! grep -q '^#trojanws$' /etc/xray/config.json 2>/dev/null || ! grep -q '^#trojangrpc$' /etc/xray/config.json 2>/dev/null; then
+ui_err "Marker Trojan (#trojanws/#trojangrpc) tidak ditemukan di /etc/xray/config.json. Akun tidak dibuat."
+read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+exec menu
+exit 0
+fi
+# v72: bug host OneRing (Enter = config/env/domain; isian disimpan
+# ke /etc/ns-panel/onering.conf untuk trial/portal/cekakun).
+NS_ONERING_BUG_EFF=""
+if type ns_onering_prompt_bug >/dev/null 2>&1; then
+    ns_onering_prompt_bug "$domain"
+fi
+tgl=$(date -d "$masaaktif days" +"%d")
+bln=$(date -d "$masaaktif days" +"%b")
+thn=$(date -d "$masaaktif days" +"%Y")
+expe="$tgl $bln, $thn"
+tgl2=$(date +"%d")
+bln2=$(date +"%b")
+thn2=$(date +"%Y")
+tnggl="$tgl2 $bln2, $thn2"
+exp=`date -d "$masaaktif days" +"%Y-%m-%d"`
+sed -i '/#trojanws$/a\#! '"$user $exp"'\
+},{"password": "'""$uuid""'","email": "'""$user""'"' /etc/xray/config.json
+sed -i '/#trojangrpc$/a\#! '"$user $exp"'\
+},{"password": "'""$uuid""'","email": "'""$user""'"' /etc/xray/config.json
+
+if ! systemctl restart xray; then
+  # Kembalikan config seperti semula (akun belum ditulis ke DB).
+  sed -i "/^#! ${user} ${exp}/,/^},{/d" /etc/xray/config.json
+  ui_err "Gagal restart xray; perubahan dibatalkan."
+  read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+  menu
+  exit 0
+fi
+trojanlink1="trojan://${uuid}@${domain}:${NS_WS_TLS_PORT}?security=tls&sni=${domain}&type=grpc&serviceName=trojan-grpc&mode=gun#${user}-gRPC"
+trojanlink="trojan://${uuid}@${domain}:${NS_WS_TLS_PORT}?security=tls&sni=${domain}&type=ws&host=${domain}&path=%2Ftrojan-ws#${user}-WS"
+trojanlink2="trojan://${uuid}@${domain}:${NS_WS_PLAIN_PORT}?security=none&type=ws&host=${domain}&path=%2Ftrojan-ws#${user}-WS-NTLS"
+
+cat >/var/www/html/trojan-$user.txt <<-END
+Trojan account information
+==============================
+Username : $user
+Domain   : $domain
+
+This public file intentionally does not contain passwords, UUIDs, keys,
+or connection links. Retrieve credentials from the administrator output
+Use the administrator output shown when the account is created.
+END
+
+TEXT="
+<code>◇━━━━━━━━━━━━━━━━━◇</code>
+<code>Link Akun Trojan </code>
+<code>◇━━━━━━━━━━━━━━━━━◇</code>
+<code>Link WS          : </code>
+<code>${trojanlink}</code>
+<code>◇━━━━━━━━━━━━━━━━━◇</code>
+<code>Link NTLS        : </code>
+<code>${trojanlink2}</code>
+<code>◇━━━━━━━━━━━━━━━━━◇</code>
+<code>Link GRPC        : </code>
+<code>${trojanlink1}</code>
+<code>◇━━━━━━━━━━━━━━━━━◇</code>
+"
+
+
+
+systemctl restart xray
+systemctl reload nginx
+service cron restart
+trojanlink="trojan://${uuid}@${domain}:${NS_WS_TLS_PORT}?security=tls&sni=${domain}&type=ws&host=${domain}&path=%2Ftrojan-ws#${user}-WS"
+trojanlink2="trojan://${uuid}@${domain}:${NS_WS_PLAIN_PORT}?security=none&type=ws&host=${domain}&path=%2Ftrojan-ws#${user}-WS-NTLS"
+trojanlink1="trojan://${uuid}@${domain}:${NS_WS_TLS_PORT}?security=tls&sni=${domain}&type=grpc&serviceName=trojan-grpc&mode=gun#${user}-gRPC"
+# v11 #11/#12: SlowDNS Link Trojan (port 80, slowdns + slowdnskey) -- pola v9 xray_link.
+DNS_TAG="$(dns_tag "$user")"
+slowdnslink=""
+if [[ "$XRAY_NS" != "-" && "$FT_PUB" != "-" ]]; then
+    slowdnslink="trojan://${uuid}@${domain}:80?security=none&type=ws&host=${domain}&path=%2Ftrojan-ws&slowdns=${XRAY_NS}&slowdnskey=$(url_encode "$FT_PUB")#${user}"
+fi
+# v72: Link OneRing WS-TLS (sni=onering:<host>:<bug>, port publik NAT).
+oneringlink=""
+if type ns_onering_link_trojan >/dev/null 2>&1; then
+    oneringlink="$(ns_onering_link_trojan "$uuid" "$domain" "$NS_WS_TLS_PORT" "$user" "${NS_ONERING_BUG_EFF:-}")"
+fi
+if [ ! -e /etc/trojan ]; then
+  mkdir -p /etc/trojan
+fi
+
+if [[ $iplimit -gt 0 ]]; then
+mkdir -p /etc/kyt/limit/trojan/ip
+echo -e "$iplimit" > /etc/kyt/limit/trojan/ip/$user
+else
+echo > /dev/null
+fi
+
+if [ -z ${Quota} ]; then
+  Quota="0"
+fi
+
+c=$(echo "${Quota}" | sed 's/[^0-9]*//g')
+d=$((${c} * 1024 * 1024 * 1024))
+
+if [[ ${c} != "0" ]]; then
+  echo "${d}" >/etc/trojan/${user}
+fi
+# Hapus baris DB lama user ini bila ada (dedup sebelum append). Pola lama
+# sed /\buser\b/ bisa menghapus baris user lain (segmen UUID dipisah "-").
+awk -v u="$user" '!($1 == "###" && $2 == u)' /etc/trojan/.trojan.db > /etc/trojan/.trojan.db.tmp 2>/dev/null && cat /etc/trojan/.trojan.db.tmp > /etc/trojan/.trojan.db || true
+rm -f /etc/trojan/.trojan.db.tmp
+echo "### ${user} ${exp} ${uuid} ${Quota} ${iplimit}" >>/etc/trojan/.trojan.db
+clear
+echo -e ""
+acct_title "CREATE TROJAN ACCOUNT"
+acct_kv "Remarks" "${user}"
+acct_kv "Host" "${domain}" "$CY"
+acct_kv "User Quota" "${Quota} GB"
+acct_kv "User Ip" "${iplimit} IP"
+acct_kv "port" "$NS_TLS_PORTS_DISPLAY"
+acct_kv "Key" "${uuid}"
+if [[ "$XRAY_NS" != "-" ]]; then acct_kv "DNS" "8.8.8.8:53#${DNS_TAG}"; fi
+acct_kv "Path" "/trojan-ws"
+acct_kv "ServiceName" "trojan-grpc"
+acct_end
+# Seksi SlowDNS merged (helper bersama; NS Xray paling atas, tetap lengkap).
+if type nsd_show_3path >/dev/null 2>&1; then
+    nsd_show_3path xray
+fi
+acct_section "LINK & INFO"
+acct_kv "Link WS" "${trojanlink}" "$CY"
+if [[ -n "$oneringlink" ]]; then
+    acct_kv "Link OneRing" "${oneringlink}" "$CY"
+fi
+acct_kv "Link NTLS" "${trojanlink2}" "$CY"
+acct_kv "Link GRPC" "${trojanlink1}" "$CY"
+if [[ -n "$slowdnslink" ]]; then
+    acct_kv "SlowDNS Link" "${slowdnslink}" "$CY"
+fi
+acct_kv "Info Publik" "https://${domain}:81/trojan-$user.txt" "$CY"
+acct_end
+acct_section "MASA AKTIF"
+acct_kv "Aktif Selama" "$masaaktif Hari"
+acct_kv "Dibuat Pada" "$tnggl"
+acct_kv "Berakhir Pada" "$expe"
+acct_center "NS TUNNELING VIP"
+acct_end
+echo ""
+read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+exec menu

@@ -1,0 +1,33 @@
+CATATAN -- BINARY SUDAH ADA DI PAKET INI (SlowDNS MERGED v58.5)
+================================================================
+
+Binary dnstt (dnstt-server-linux-amd64 dan dnstt-server-linux-arm64)
+SUDAH dibundel dalam paket ini, begitu juga binary server HC
+(slowdns-hc). Dipasang sebagai /usr/local/bin/dnstt-slowdns dan
+/usr/local/bin/slowdns-hc oleh install-slowdns-merged.
+
+Asal: modul KLMPK SlowDNS yang diunggah user — dnstt-server prebuilt
+v1.20260501.0+sc-fast25 (pengganti sc-fast22) + paket HC resmi vendor.
+Verifikasi: `sha256sum -c SHA256SUMS` di direktori ini — ketiga baris
+harus "OK" (dnstt amd64 92bc27da…, dnstt arm64 3d76fc0c…, HC slowdns-hc
+4a455c89…). Binary TIDAK menyimpan rahasia apa pun; yang rahasia hanya
+`server.key` milik masing-masing VPS (dibuat saat pemasangan, jangan
+dibagikan).
+
+Perbedaan dari v11: HANYA SATU dnstt yang dipasang (dnstt-slowdns,
+bind :5300 semua interface, 3 jalur SSH + Xray + HC). TIDAK ADA lagi
+dnstt kedua (dnstt-1ftunnel), TIDAK ADA dispatcher UDP :53 (diganti
+REDIRECT :53 -> :5300), dan TIDAK ADA turunan domain nsx.<parent> /
+slow.<parent> -- keempat nama (Host, ns-xxxx, slow-xxxx, nsx-xxxx)
+berasal dari form awal / kontrak NS Installer (lihat MERGE_NOTES.md).
+
+sc-fast25 vs sc-fast22 (verifikasi statis 2026-12-05, VM build):
+flag sama persis + satu flag baru -seal-upstream (TIDAK dipakai panel
+— tidak ada API AutoSC yang jalan); prologue Noise dan app-lock
+identik; Go 1.27.3 sama. sc-fast25 TIDAK menambah apa pun untuk
+browsing — perbaikan DNS tetap intersepsi di ns-udpgw (v7).
+
+Kunci dnstt merged = kunci SlowDNS LAMA (/etc/slowdns/server.key)
+yang dipakai ulang saat upgrade, supaya akun yang sudah dibuat tetap
+jalan tanpa ganti pubkey. Kunci HC relay tetap terpisah
+(/etc/slowdns-hc/server.key), seperti standalone.

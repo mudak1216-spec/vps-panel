@@ -1,0 +1,252 @@
+#!/bin/bash
+# Pasang Domain (Cloudflare) -- buat 5 domain SlowDNS + nameserver.
+# v58.5 merged: Host + NS 1FTunnel (ns-xxxx) + NS HC (slow-xxxx) + NS Xray
+# (nsx-xxxx) + NS NSDNS (nsinject-xxxx, SlowDNS sendiri), semua random di
+# bawah zona yang dipilih. Pola NS -> Host VPS
+# (BUKAN self-NS -- self-NS terbukti SERVFAIL 2026-12-06).
+# 8 record: A Host + (A + NS) x 3 domain terowongan + NS NSDNS, DNS-only.
+# Kredensial Cloudflare (email + API Key) dimasukkan saat jalan, TIDAK
+# tertulis di script dan TIDAK disimpan.
+FR='\033[38;5;81m'
+TT='\033[1;38;5;81m'
+NM='\033[1;38;5;81m'
+GN='\033[38;5;114m'
+R='\033[1;31m'
+G='\033[1;32m'
+NC='\033[0m'
+
+COLOR_CONF="/etc/autoscript-vip/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+clear
+echo -e "${FR}┌─────────────────────────────────────────────────┐${NC}"
+echo -e "${FR}│${NC}           ${TT}✦ PASANG DOMAIN ✦${NC}                   ${FR}│${NC}"
+echo -e "${FR}└─────────────────────────────────────────────────┘${NC}"
+echo -e ""
+echo -e "${GN}Host + 4 domain SlowDNS (1FTunnel, HC, Xray, NSDNS)${NC}"
+echo -e "${GN}dibuat otomatis di Cloudflare (nama acak).${NC}"
+echo -e ""
+
+command -v jq >/dev/null 2>&1 || apt install -y jq
+command -v curl >/dev/null 2>&1 || apt install -y curl
+
+random_suffix() {
+    local out="" alpha="abcdefghijklmnopqrstuvwxyz0123456789"
+    if [[ -r /dev/urandom ]]; then
+        out="$(tr -dc "$alpha" < /dev/urandom | head -c 4 || true)"
+    fi
+    while (( ${#out} < 4 )); do
+        out+="${alpha:$(( RANDOM % ${#alpha} )):1}"
+    done
+    printf '%s' "$out"
+}
+random_host_label() {
+    local a b
+    a="$(tr -dc 'a-z' < /dev/urandom | head -c 2 || true)"
+    b="$(tr -dc 'a-z0-9' < /dev/urandom | head -c 2 || true)"
+    printf '%s%s' "$a" "$b"
+}
+
+# Validasi hostname: dulu domain apa pun dipakai di URL query Cloudflare
+# dan ditulis ke /etc/xray/domain.
+until [[ "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; do
+read -r -p "Domain Cloudflare [vpntun.web.id]: " DOMAIN
+DOMAIN="${DOMAIN:-vpntun.web.id}"
+done
+read -r -p "Email Cloudflare: " CF_ID
+read -r -s -p "API Key Cloudflare (Global API Key): " CF_KEY
+echo ""
+echo ""
+
+if [[ -z "$CF_KEY" || -z "$CF_ID" || -z "$DOMAIN" ]]; then
+    echo -e "${R}[ERROR]${NC} Cloudflare API Key, Email, atau Domain kosong!"
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    menu
+fi
+
+IP=""
+ZONE=""
+
+IP=$(curl -4 -fsS https://ipv4.icanhazip.com) || {
+    echo -e "${R}[ERROR]${NC} Gagal mengambil IP VPS!"
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    menu
+}
+
+HOST_LABEL="$(random_host_label)"
+HOST_DOMAIN="${HOST_LABEL}.${DOMAIN}"
+NS_TUNNEL="ns-$(random_suffix).${DOMAIN}"
+NS_HC="slow-$(random_suffix).${DOMAIN}"
+NS_XRAY="nsx-$(random_suffix).${DOMAIN}"
+NS_NSDNS="nsinject-$(random_suffix).${DOMAIN}"
+
+echo -e "Host VPS        : ${G}${HOST_DOMAIN}${NC}"
+echo -e "NS 1FTunnel     : ${G}${NS_TUNNEL}${NC}"
+echo -e "NS HC           : ${G}${NS_HC}${NC}"
+echo -e "NS Xray         : ${G}${NS_XRAY}${NC}"
+echo -e "NS NSDNS        : ${G}${NS_NSDNS}${NC}"
+echo -e "IP VPS          : ${G}${IP}${NC}"
+echo ""
+
+CF_HEADER=(
+    -H "X-Auth-Email: ${CF_ID}"
+    -H "X-Auth-Key: ${CF_KEY}"
+    -H "Content-Type: application/json"
+)
+
+ZONE=$(curl -fsS \
+    "https://api.cloudflare.com/client/v4/zones?name=${DOMAIN}&status=active" \
+    "${CF_HEADER[@]}" |
+    jq -r '.result[0].id // empty') || {
+        echo -e "${R}[ERROR]${NC} Gagal mengambil Zone ID!"
+        echo ""
+        read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+        menu
+    }
+
+if [[ -z "$ZONE" ]]; then
+    echo -e "${R}[ERROR]${NC} Zone Cloudflare tidak ditemukan!"
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    menu
+fi
+
+upsert_record() {
+    local TYPE="$1"
+    local NAME="$2"
+    local CONTENT="$3"
+    local ID DATA RESPONSE
+
+    ID=$(curl -fsS \
+        "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records?type=${TYPE}&name=${NAME}" \
+        "${CF_HEADER[@]}" |
+        jq -r '.result[0].id // empty') || return 1
+
+    if [[ "$TYPE" == "NS" ]]; then
+        DATA=$(jq -n \
+            --arg n "$NAME" \
+            --arg c "$CONTENT" \
+            '{type:"NS",name:$n,content:$c,ttl:1}')
+    else
+        DATA=$(jq -n \
+            --arg n "$NAME" \
+            --arg c "$CONTENT" \
+            '{type:"A",name:$n,content:$c,ttl:1,proxied:false}')
+    fi
+
+    if [[ -n "$ID" ]]; then
+        RESPONSE=$(curl -fsS -X PUT \
+            "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records/${ID}" \
+            "${CF_HEADER[@]}" \
+            --data "$DATA") || return 1
+    else
+        RESPONSE=$(curl -fsS -X POST \
+            "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records" \
+            "${CF_HEADER[@]}" \
+            --data "$DATA") || return 1
+    fi
+
+    if ! echo "$RESPONSE" | jq -e '.success == true' >/dev/null; then
+        echo -e "${R}[ERROR]${NC} Gagal membuat record ${TYPE}: ${NAME}"
+        echo "$RESPONSE" | jq -r '.errors[]?.message'
+        return 1
+    fi
+
+    echo -e "${G}Berhasil:${NC} ${TYPE} ${NAME} -> ${CONTENT}"
+}
+
+echo "Membuat A record Host..."
+upsert_record "A" "$HOST_DOMAIN" "$IP" || {
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    menu
+}
+echo ""
+echo "Membuat record 3 domain terowongan (A + NS -> Host VPS)..."
+for d in "$NS_TUNNEL" "$NS_HC" "$NS_XRAY"; do
+    upsert_record "A" "$d" "$IP" || {
+        echo ""
+        read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+        menu
+    }
+    upsert_record "NS" "$d" "$HOST_DOMAIN" || {
+        echo ""
+        read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+        menu
+    }
+done
+echo "Membuat record NS NSDNS (SlowDNS sendiri)..."
+upsert_record "NS" "$NS_NSDNS" "$HOST_DOMAIN" || {
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    menu
+}
+
+mkdir -p /etc/xray /etc/slowdns /var/lib/klmpk
+
+echo "$HOST_DOMAIN" > /etc/xray/domain
+echo "$NS_TUNNEL" > /etc/xray/dns
+echo "$HOST_DOMAIN" > /root/domain
+echo "$NS_TUNNEL" > /root/nsdomain
+echo "$NS_TUNNEL" > /etc/slowdns/nsdomain
+echo "$NS_HC" > /etc/slowdns/hc-domain
+echo "$NS_XRAY" > /etc/slowdns/xray-domain
+{
+    printf 'HOST=%s\n' "$HOST_DOMAIN"
+    printf 'NS_TUNNEL=%s\n' "$NS_TUNNEL"
+    printf 'NS_HC=%s\n' "$NS_HC"
+    printf 'NS_XRAY=%s\n' "$NS_XRAY"
+    printf 'NS_NSDNS=%s\n' "$NS_NSDNS"
+} > /root/ns-installer-domains
+chmod 0600 /root/ns-installer-domains
+
+touch /var/lib/klmpk/ipvps.conf
+sed -i '/^IP=/d' /var/lib/klmpk/ipvps.conf
+echo "IP=$IP" >> /var/lib/klmpk/ipvps.conf
+
+echo ""
+echo -e "${FR}───────────────────────────────────────────────────${NC}"
+echo -e "       ${G}DOMAIN BERHASIL DIBUAT${NC}"
+echo -e "${FR}───────────────────────────────────────────────────${NC}"
+echo -e "Host VPS        : ${G}${HOST_DOMAIN}${NC}"
+echo -e "NS 1FTunnel     : ${G}${NS_TUNNEL}${NC}"
+echo -e "NS HC           : ${G}${NS_HC}${NC}"
+echo -e "NS Xray         : ${G}${NS_XRAY}${NC}"
+echo -e "NS NSDNS        : ${G}${NS_NSDNS}${NC}"
+echo -e "IP VPS          : ${G}${IP}${NC}"
+echo ""
+# Tawarkan langsung pasang SlowDNS merged dengan nama baru ini.
+if [[ -x /usr/local/sbin/ns-slowdns-setup ]]; then
+    read -rp "Pasang SlowDNS merged sekarang dengan nama di atas? [Y/n]: " _go
+    case "${_go:-Y}" in
+        [Yy]*|"")
+            /usr/local/sbin/ns-slowdns-setup install "$NS_TUNNEL" "$NS_HC" "$NS_XRAY"
+            ;;
+        *)
+            echo -e "${GN}Lanjut manual: menu [05] opsi 10 (Konfigurasi NS / Domain Terowongan).${NC}"
+            ;;
+    esac
+else
+    echo -e "${GN}Lanjut: menu [05] opsi 10 (Konfigurasi NS / Domain Terowongan).${NC}"
+fi
+# Pasang NSDNS dengan nama baru ini (kredensial yang barusan dipakai
+# diteruskan lewat env, tidak disimpan). Tanpa installer NSDNS, nama
+# tetap tersimpan di kontrak untuk update v62 / menu [05] opsi 21.
+echo ""
+if [[ -x /usr/local/sbin/ns-nsdns-setup ]]; then
+    echo -e "${GN}Memasang NSDNS ${NS_NSDNS}...${NC}"
+    CF_AUTH_MODE=key CF_EMAIL="$CF_ID" CF_API_KEY="$CF_KEY" \
+        /usr/local/sbin/ns-nsdns-setup "$NS_NSDNS" || \
+        echo -e "${GN}NSDNS belum terpasang; ulangi lewat menu [05] opsi 21.${NC}"
+elif [[ -f /usr/local/lib/ns-tunneling/panel-vip/install-nsdns.sh ]]; then
+    CF_AUTH_MODE=key CF_EMAIL="$CF_ID" CF_API_KEY="$CF_KEY" \
+        bash /usr/local/lib/ns-tunneling/panel-vip/install-nsdns.sh "$NS_NSDNS" || \
+        echo -e "${GN}NSDNS belum terpasang; ulangi lewat menu [05] opsi 21.${NC}"
+else
+    echo -e "${GN}Installer NSDNS belum ada (panel lama). Jalankan update v62, lalu menu [05] opsi 21 dengan nama ${NS_NSDNS}.${NC}"
+fi
+unset CF_KEY
+echo ""
+read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+exec menu

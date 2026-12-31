@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# ns-nat-ports -- port publik WebSocket untuk VPS NAT (mis. NodeKPT).
+#
+# Di VPS NAT, port 80/443 di dalam VPS diteruskan provider ke port
+# publik lain (contoh NodeKPT: HTTP 30014 -> 80, HTTPS 30015 -> 443).
+# Link akun yang menulis :80/:443 tidak akan pernah konek dari luar;
+# yang benar port publiknya. Helper ini dibaca semua pembuat link
+# (menu add*/trial*/cekakun, portal create-account) supaya:
+#   WS polos (tanpa TLS) -> $NS_WS_PLAIN_PORT  (default 80)
+#   WS TLS  (WSS)        -> $NS_WS_TLS_PORT    (default 443)
+#   SSH publik           -> $NS_SSH_PUBLIC_PORT (default 22)
+#
+# Sumber nilai (prioritas): env NS_NAT_HTTP_PORT / NS_NAT_HTTPS_PORT /
+# NS_NAT_SSH_PORT (dikirim NS Installer saat instal/update), lalu file
+# /etc/ns-panel/nat.conf (ditulis update-v67/setup dari env itu,
+# persisten sesudah reboot), lalu default 80/443/22 untuk VPS IP
+# publik biasa (perilaku lama tidak berubah).
+#
+# Pakai:  . /usr/local/sbin/ns-nat-ports   (atau path menu/ saat dev)
+# Jalankan langsung untuk mencetak nilai efektif.
+_ns_nat_conf="${NS_NAT_CONF:-/etc/ns-panel/nat.conf}"
+_ns_nat_http="${NS_NAT_HTTP_PORT:-}"
+_ns_nat_https="${NS_NAT_HTTPS_PORT:-}"
+_ns_nat_ssh="${NS_NAT_SSH_PORT:-}"
+if [[ -r "$_ns_nat_conf" ]]; then
+    while IFS='=' read -r _k _v; do
+        _v="${_v//[[:space:]]/}"
+        case "$_k" in
+            NS_NAT_HTTP_PORT)  [[ -z "$_ns_nat_http" ]]  && _ns_nat_http="$_v" ;;
+            NS_NAT_HTTPS_PORT) [[ -z "$_ns_nat_https" ]] && _ns_nat_https="$_v" ;;
+            NS_NAT_SSH_PORT)   [[ -z "$_ns_nat_ssh" ]]   && _ns_nat_ssh="$_v" ;;
+        esac
+    done < "$_ns_nat_conf"
+fi
+_ns_nat_valid() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+NS_WS_PLAIN_PORT=80
+NS_WS_TLS_PORT=443
+NS_SSH_PUBLIC_PORT=22
+_ns_nat_valid "$_ns_nat_http"  && NS_WS_PLAIN_PORT=$((10#$_ns_nat_http))
+_ns_nat_valid "$_ns_nat_https" && NS_WS_TLS_PORT=$((10#$_ns_nat_https))
+_ns_nat_valid "$_ns_nat_ssh"   && NS_SSH_PUBLIC_PORT=$((10#$_ns_nat_ssh))
+# Daftar port tampilan: di NAT hanya port publik yang benar-benar
+# terjangkau; port alternatif 8443/8080 dll hanya ada di IP publik.
+if [[ "$NS_WS_TLS_PORT" == "443" ]]; then
+    NS_TLS_PORTS_DISPLAY="443, 8443, 2087, 2096"
+else
+    NS_TLS_PORTS_DISPLAY="$NS_WS_TLS_PORT"
+fi
+if [[ "$NS_WS_PLAIN_PORT" == "80" ]]; then
+    NS_PLAIN_PORTS_DISPLAY="80, 8080, 8880, 2082"
+else
+    NS_PLAIN_PORTS_DISPLAY="$NS_WS_PLAIN_PORT"
+fi
+export NS_WS_PLAIN_PORT NS_WS_TLS_PORT NS_SSH_PUBLIC_PORT \
+       NS_TLS_PORTS_DISPLAY NS_PLAIN_PORTS_DISPLAY
+unset _ns_nat_conf _ns_nat_http _ns_nat_https _ns_nat_ssh _k _v
+if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
+    printf 'WS_PLAIN_PORT=%s\nWS_TLS_PORT=%s\nSSH_PUBLIC_PORT=%s\n' \
+        "$NS_WS_PLAIN_PORT" "$NS_WS_TLS_PORT" "$NS_SSH_PUBLIC_PORT"
+fi

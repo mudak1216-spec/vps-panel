@@ -1,0 +1,22 @@
+[Unit]
+Description=NS TUNNELING authenticated web account portal
+After=network.target nginx.service
+Wants=nginx.service
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/usr/local/lib/ns-tunneling-portal
+ExecStart=/usr/bin/python3 /usr/local/lib/ns-tunneling-portal/app.py
+Restart=on-failure
+RestartSec=3
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

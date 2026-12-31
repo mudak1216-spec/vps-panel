@@ -1,0 +1,20 @@
+[Unit]
+Description=SlowDNS Protocol Multiplexer (SSH & Xray)
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /etc/slowdns/multiplexer.py
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=2s
+# v73: dulu tanpa limit (soft NOFILE bawaan systemd 1024) padahal mux
+# melayani SEMUA stream SlowDNS standar + NSDNS; reconnect beruntun
+# bisa menghabiskan FD dan stream baru gagal dibuka.
+LimitNOFILE=65535
+LimitNPROC=65535
+TasksMax=8192
+
+[Install]
+WantedBy=multi-user.target

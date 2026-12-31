@@ -1,0 +1,86 @@
+#!/bin/bash
+# Anti ledakan proses: submenu hanya untuk terminal interaktif.
+[[ -t 0 ]] || exit 0
+FR='\033[38;5;81m'
+TT='\033[1;38;5;81m'
+NM='\033[1;38;5;81m'
+GN='\033[38;5;114m'
+R="\e[1;31m"
+G="\e[92;1m"
+Y="\e[33m"
+B="\e[36m"
+C="\e[36m"
+M="\e[32m"
+W="\e[37;1m"
+NC="\e[0m"
+
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+COLOR_CONF="/etc/autoscript-vip/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+
+BIWhite='\033[1;97m'  
+red() { echo -e "\\033[31;1m${*}\\033[0m"; }
+clear
+clear
+
+function clean() {
+clear
+#!/bin/bash
+
+clear
+data=(`find /var/log/ -name '*.log'`);
+for log in "${data[@]}"
+do
+echo "$log clear"
+echo > $log
+done
+data=(`find /var/log/ -name '*.err'`);
+for log in "${data[@]}"
+do
+echo "$log clear"
+echo > $log
+done
+data=(`find /var/log/ -name 'mail.*'`);
+for log in "${data[@]}"
+do
+echo "$log clear"
+echo > $log
+done
+echo > /var/log/syslog
+echo > /var/log/btmp
+echo > /var/log/messages
+echo > /var/log/debug
+bcc=`date`
+echo ""
+echo "Successsfully clean log at $bcc"
+sleep 0.5
+clear
+echo ""
+
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    exec menu-backup
+    
+}
+clear
+echo -e "${FR}┌─────────────────────────────────────────────────┐${NC}"
+echo -e "${FR}│${NC}                 ${TT}✦ BACKUP MENU ✦${NC}                 ${FR}│${NC}"
+echo -e "${FR}├─────────────────────────────────────────────────┤${NC}"
+echo -e "${FR}│${NC}   ${NM}[1]${NC}  Backup Data                              ${FR}│${NC}"
+echo -e "${FR}│${NC}   ${NM}[2]${NC}  Restore Data                             ${FR}│${NC}"
+echo -e "${FR}│${NC}   ${NM}[3]${NC}  Auto Backup Data                         ${FR}│${NC}"
+echo -e "${FR}│${NC}   ${NM}[4]${NC}  Cleaner Data                             ${FR}│${NC}"
+echo -e "${FR}│${NC}   ${NM}[5]${NC}  Pulihkan Akun (Backup Instal Ulang)      ${FR}│${NC}"
+echo -e "${FR}│${NC}   ${NM}[0]${NC}  Back To Menu                             ${FR}│${NC}"
+echo -e "${FR}└─────────────────────────────────────────────────┘${NC}"
+printf '%b Select menu › %b' "$GN" "$NC"
+read -r opt || exit 0
+case $opt in
+1) clear ; backup ;;
+2) clear ; restore ;;
+3) clear ; autobackup ;;
+4) clear ; clean ;;
+5) clear ; restore-backup ;;
+0) clear ; menu ;;
+x) exit ;;
+*) echo -e "" ; echo "Tekan tombol apa saja untuk kembali ke menu" ; sleep 1 ; menu ;;
+esac

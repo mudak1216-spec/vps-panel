@@ -1,0 +1,292 @@
+#!/bin/bash
+# Anti ledakan proses: submenu hanya untuk terminal interaktif.
+[[ -t 0 ]] || exit 0
+# NS TUNNELING VIP -- menu SLOWDNS (gabungan, v58.5 MERGED).
+#
+# Menu [23] SLOWDNS 1FTUNNEL DIHAPUS -- semua fungsinya pindah ke sini:
+#   info koneksi, status/restart, auto-pointing, dan App Lock kini opsi
+#   13-16 di menu ini. Akun (buat/trial/hapus/perpanjang) tetap lewat
+#   perintah yang sama seperti sebelumnya (menu [05] lama).
+# Struktur: SATU dnstt :5300 (3 jalur SSH + Xray + HC), SATU kunci dnstt
+# (kunci lama dipakai ulang), HC relay kunci terpisah. Lihat MERGE_NOTES.md.
+FR='\033[38;5;81m'
+TT='\033[1;38;5;81m'
+NM='\033[1;38;5;81m'
+GN='\033[38;5;114m'
+R='\033[1;31m'
+G='\033[1;32m'
+NC='\033[0m'
+
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+COLOR_CONF="/etc/autoscript-vip/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+# Helper tampilan bersama (ui-theme); bila tidak ada, pakai fallback di bawah.
+_UI_THEME=""
+for _ui_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+    [[ -f "$_ui_p" ]] && { _UI_THEME="$_ui_p"; break; }
+done
+[[ -n "$_UI_THEME" ]] && . "$_UI_THEME" || true
+unset _ui_p _UI_THEME
+# Fallback tampilan bila ui-theme tidak ditemukan (instalasi lama):
+if ! type ui_title >/dev/null 2>&1; then
+: "${FR:=\033[38;5;81m}"; : "${GD:=\033[38;5;114m}"; : "${TT:=\033[1;38;5;81m}"
+: "${NM:=\033[1;38;5;81m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+: "${GN:=\033[38;5;114m}"; : "${RD:=\033[38;5;196m}"; : "${GR:=\033[38;5;245m}"
+: "${R:=\033[1;31m}"; : "${G:=\033[92;1m}"; : "${NC:=\033[0m}"
+ui_title() { echo -e "${TT}$1${NC}"; }
+ui_end() { :; }
+ui_sep() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_bar_top() { ui_sep; }
+ui_bar_sep() { ui_sep; }
+ui_bar_bot() { ui_sep; }
+ui_section() { echo -e "${GD}▶ $1${NC}"; }
+ui_row() { echo -e " $1"; }
+ui_center() { echo -e " $1"; }
+ui_item() { if [[ "$1" == "0" || "$1" == "00" ]]; then printf '  %b[%2s]%b %s\n' "$RD" "$1" "$NC" "$2"; else printf '  %b[%2s]%b %s\n' "$NM" "$1" "$NC" "$2"; fi; }
+ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_kv_plain() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_divider() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_ok() { printf '%b[OK]%b %s\n' "$GN" "$NC" "$1"; }
+ui_err() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1"; }
+ui_note() { printf '%b%s%b\n' "$GR" "$1" "$NC"; }
+fi
+
+HELPER='/usr/local/sbin/ns-slowdns-setup'
+ensure_helper() {
+    if [[ -x "$HELPER" ]]; then return 0; fi
+    for src in /usr/local/lib/ns-tunneling/slowdns-merged/install-slowdns-merged "${VIP_DIR:-/root/vip}/slowdns-merged/install-slowdns-merged"; do
+        if [[ -f "$src" ]]; then
+            install -o root -g root -m 0750 "$src" "$HELPER" && return 0
+        fi
+    done
+    ui_err "Installer SlowDNS merged tidak ditemukan. Pasang dulu update-slowdns-merged.sh atau setup.sh v58.5."
+    return 1
+}
+first_line() { [[ -s "$1" ]] && head -n1 "$1" | tr -d '[:space:]' || echo ""; }
+svc_dot() { systemctl is-active --quiet "$1" 2>/dev/null && echo "aktif" || echo "MATI"; }
+
+show_info() {
+    local host tun hc xray pub hpub
+    host="$(first_line /etc/xray/domain)"
+    tun="$(first_line /etc/slowdns/nsdomain)"
+    hc="$(first_line /etc/slowdns/hc-domain)"
+    xray="$(first_line /etc/slowdns/xray-domain)"
+    pub="$(first_line /etc/slowdns/server.pub)"
+    hpub="$(first_line /etc/slowdns-hc/server.pub)"
+    if [[ -z "$tun" || -z "$pub" ]]; then
+        ui_err "SlowDNS merged belum dipasang. Pilih opsi 10 dulu."
+        return 1
+    fi
+    ui_kv_plain "Host VPS" "${host:-'-'}"
+    ui_kv_plain "NS 1FTunnel" "$tun"
+    ui_kv_plain "PubKey dnstt" "$pub"
+    [[ -n "$hc" ]] && { ui_kv_plain "NS HC" "$hc"; ui_kv_plain "PubKey HC" "${hpub:-'-'}"; }
+    [[ -n "$xray" ]] && ui_kv_plain "NS Xray" "$xray"
+    local nsdns npub
+    nsdns="$(first_line /etc/nsdns/nsdomain)"; npub="$(first_line /etc/nsdns/server.pub)"
+    [[ -n "$nsdns" ]] && { ui_kv_plain "NS NSDNS" "$nsdns"; ui_kv_plain "PubKey NSDNS" "${npub:-'-'}"; }
+    echo ""
+    ui_note "Isi di aplikasi 1FTunnel (>= 0.7.22), Metode koneksi SlowDNS:"
+    ui_row "NS         : $tun"
+    ui_row "Public key : $pub"
+    ui_row "Resolver   : otomatis"
+    ui_row "Tipe       : Otomatis"
+    [[ -n "$hc" ]] && { echo ""; ui_note "Isi di HTTP Custom (mode SLOWDNS, Automatic):"; ui_row "NS         : $hc"; ui_row "Public key : ${hpub:-'-'}"; }
+    if [[ -n "$nsdns" ]]; then
+        echo ""; ui_note "Isi di NS Inject Pro / NS Tunnel Pro (SlowDNS HC, root sendiri):"
+        ui_row "NS         : $nsdns"; ui_row "Public key : ${npub:-'-'}"; ui_row "Tipe       : HC"
+    else
+        echo ""; ui_note "NSDNS (SlowDNS sendiri) belum terpasang: pilih opsi 21."
+    fi
+    return 0
+}
+
+clear
+ui_title "SLOWDNS MENU"
+# Info ringkas di atas menu (Host + 3 NS + status service).
+_host="$(first_line /etc/xray/domain)"
+_tun="$(first_line /etc/slowdns/nsdomain)"
+_hc="$(first_line /etc/slowdns/hc-domain)"
+_xray="$(first_line /etc/slowdns/xray-domain)"
+_nsdns="$(first_line /etc/nsdns/nsdomain)"
+[[ -n "$_host" ]] && ui_kv_plain "Host" "$_host"
+[[ -n "$_tun" ]] && ui_kv_plain "NS 1FTunnel" "$_tun"
+[[ -n "$_hc" ]] && ui_kv_plain "NS HC" "$_hc"
+[[ -n "$_xray" ]] && ui_kv_plain "NS Xray" "$_xray"
+[[ -n "$_nsdns" ]] && ui_kv_plain "NS NSDNS" "$_nsdns"
+ui_row "Service SlowDNS: $(svc_dot slowdns) | HC: $(svc_dot slowdns-hc) | Mux: $(svc_dot slowdns-mux) | NSDNS: $(svc_dot nsdns)"
+ui_end
+ui_item 1 "Create Slowdns Account"
+ui_item 2 "Trial Slowdns Account"
+ui_item 3 "Delete Slowdns Account"
+ui_item 4 "Perpanjang Slowdns Account"
+ui_item 5 "Cek User Login Slowdns"
+ui_item 6 "Cek User Multi Log"
+ui_item 7 "Auto Del User Exp"
+ui_item 8 "Cek All Member Slowdns"
+ui_item 9 "Tendang User Multi"
+ui_item 10 "Konfigurasi NS / Domain Terowongan"
+ui_item 11 "Cek Akun Slowdns"
+ui_item 12 "Pasang Domain (Cloudflare)"
+ui_item 13 "Info Koneksi SlowDNS"
+ui_item 14 "Status / Restart Service"
+ui_item 15 "Auto-Pointing DNS (Cloudflare)"
+ui_item 16 "Toggle App Lock (hanya 1FTunnel >= 0.7.22)"
+ui_item 17 "Lock Account Slowdns"
+ui_item 18 "Unlock Account Slowdns"
+ui_item 19 "Kill User Slowdns"
+ui_item 20 "Ganti Password Slowdns"
+ui_item 21 "Pasang/Update NSDNS (SlowDNS Sendiri) + Auto-Pointing"
+ui_item 0 "Back To Menu"
+ui_end
+printf '%b Select menu › %b' "$GN" "$NC"
+read -r opt || exit 0
+echo -e ""
+case $opt in
+1) clear ; addslowdns ;;
+2) clear ; trialslowdns ;;
+3) clear ; delslowdns ;;
+4) clear ; renewslowdns ;;
+5) clear ; cekloginslowdns ;;
+6) clear ; ceklimslowdns ;;
+7) clear ; delexpslowdns ;;
+8) clear ; memberslowdns ;;
+9) clear ; tendangslowdns ;;
+10)
+    clear
+    cur_tun="$(first_line /etc/slowdns/nsdomain)"
+    cur_hc="$(first_line /etc/slowdns/hc-domain)"
+    cur_xray="$(first_line /etc/slowdns/xray-domain)"
+    [[ -n "$cur_tun" ]] && ui_kv_plain "NS 1FTunnel saat ini" "$cur_tun"
+    [[ -n "$cur_hc" ]] && ui_kv_plain "NS HC saat ini" "$cur_hc"
+    [[ -n "$cur_xray" ]] && ui_kv_plain "NS Xray saat ini" "$cur_xray"
+    echo ""
+    ui_note "Kosongkan = pakai yang saat ini. Nama baru harus sudah di-pointing ke Host VPS."
+    read -rp 'NS 1FTunnel (ns-xxxx): ' NEW_TUN
+    read -rp 'NS HC (slow-xxxx): ' NEW_HC
+    read -rp 'NS Xray (nsx-xxxx): ' NEW_XRAY
+    NEW_TUN="$(printf '%s' "${NEW_TUN:-$cur_tun}" | tr -d '[:space:]')"
+    NEW_HC="$(printf '%s' "${NEW_HC:-$cur_hc}" | tr -d '[:space:]')"
+    NEW_XRAY="$(printf '%s' "${NEW_XRAY:-$cur_xray}" | tr -d '[:space:]')"
+    for d in "$NEW_TUN" "$NEW_HC" "$NEW_XRAY"; do
+        if ! [[ "$d" =~ ^[A-Za-z0-9.-]+$ && "$d" == *.* && "$d" != .* && "$d" != *. && "$d" != *..* ]]; then
+            ui_err "Nama domain tidak valid: ${d:-'(kosong)'}."
+            echo ""
+            read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+            exec menu
+        fi
+    done
+    ensure_helper || { echo ""; read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"; menu; }
+    ui_note "Memasang SlowDNS merged untuk ${NEW_TUN} / ${NEW_HC} / ${NEW_XRAY}..."
+    "$HELPER" install "$NEW_TUN" "$NEW_HC" "$NEW_XRAY"
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    exec menu
+    ;;
+11) clear ; cekakun slowdns ;;
+12) clear ; pasangdomain ;;
+13)
+    clear
+    show_info
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    exec menu
+    ;;
+14)
+    clear
+    for svc in slowdns slowdns-hc slowdns-mux xray nsdns; do
+        if systemctl is-active --quiet "$svc" 2>/dev/null; then
+            ui_ok "$svc aktif"
+        else
+            ui_err "$svc TIDAK aktif"
+        fi
+    done
+    echo ""
+    ui_note "begin session terakhir (dnstt merged):"
+    journalctl -u slowdns.service -n 200 --no-pager 2>/dev/null | grep "begin session" | tail -3 || echo "(belum ada sesi masuk)"
+    echo ""
+    read -rp "Restart service SlowDNS (slowdns + slowdns-hc)? [y/N] " ans
+    if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
+        systemctl restart slowdns.service slowdns-hc.service
+        sleep 1
+        for svc in slowdns slowdns-hc; do
+            if systemctl is-active --quiet "$svc" 2>/dev/null; then ui_ok "$svc aktif"; else ui_err "$svc TIDAK aktif"; fi
+        done
+    fi
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    exec menu
+    ;;
+15)
+    clear
+    ensure_helper || { echo ""; read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"; menu; }
+    "$HELPER" auto-point
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    exec menu
+    ;;
+16)
+    clear
+    UNIT=/etc/systemd/system/slowdns.service
+    if [[ ! -f "$UNIT" ]]; then
+        ui_err "SlowDNS merged belum dipasang. Pilih opsi 10 dulu."
+        echo ""
+        read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+        exec menu
+    fi
+    if grep -q '^Environment=SLOWDNS_APP_LOCK=on' "$UNIT"; then
+        sed -i 's/^Environment=SLOWDNS_APP_LOCK=on/#Environment=SLOWDNS_APP_LOCK=on/' "$UNIT"
+        systemctl daemon-reload
+        systemctl restart slowdns.service
+        ui_ok "App Lock DIMATIKAN -- klien dnstt lain boleh tersambung lagi."
+    elif grep -q '^#Environment=SLOWDNS_APP_LOCK=on' "$UNIT"; then
+        sed -i 's/^#Environment=SLOWDNS_APP_LOCK=on/Environment=SLOWDNS_APP_LOCK=on/' "$UNIT"
+        systemctl daemon-reload
+        systemctl restart slowdns.service
+        ui_ok "App Lock DINYALAKAN -- hanya 1FTunnel >= 0.7.22 yang bisa tersambung."
+        echo ""
+        ui_note "Log (harus ada 'app lock on'):"
+        journalctl -u slowdns.service -n 20 --no-pager 2>/dev/null | grep -i "app lock" || echo "(baris 'app lock on' belum muncul -- cek journalctl -u slowdns.service)"
+    else
+        ui_err "Baris SLOWDNS_APP_LOCK tidak ditemukan di $UNIT -- unit mungkin sudah diubah manual."
+    fi
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    exec menu
+    ;;
+17) clear ; lock ;;
+18) clear ; unlock ;;
+19) clear ; killuser ;;
+20) clear ; editpass slowdns ;;
+21)
+    clear
+    _inst=""
+    for _cand in /usr/local/sbin/ns-nsdns-setup \
+                 /usr/local/lib/ns-tunneling/panel-vip/install-nsdns.sh \
+                 "${VIP_DIR:-/root/vip}/install-nsdns.sh" /root/vip/install-nsdns.sh; do
+        [[ -f "$_cand" ]] && { _inst="$_cand"; break; }
+    done
+    if [[ -z "$_inst" ]]; then
+        ui_err "Installer NSDNS tidak ditemukan. Jalankan update panel v62 dulu."
+    else
+        _cur="$(first_line /etc/nsdns/nsdomain)"
+        [[ -n "$_cur" ]] && ui_kv_plain "NS NSDNS saat ini" "$_cur"
+        ui_note "Kosongkan = pakai nama saat ini / otomatis nsinject-XXXX.<host>."
+        ui_note "Kredensial Cloudflare akan ditanyakan untuk auto-pointing (boleh kosong = manual)."
+        read -rp 'NS NSDNS (nsinject-xxxx.domain): ' NEW_NSDNS
+        NEW_NSDNS="$(printf '%s' "${NEW_NSDNS:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+        if [[ -n "$NEW_NSDNS" && ! "$NEW_NSDNS" =~ ^nsinject-[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
+            ui_err "Nama NSDNS tidak valid: harus nsinject-XXXX.<zona>."
+        elif [[ -n "$NEW_NSDNS" ]]; then
+            bash "$_inst" "$NEW_NSDNS"
+        else
+            bash "$_inst"
+        fi
+    fi
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    exec m-slowdns
+    ;;
+0) clear ; menu ;;
+*) echo -e "" ; echo "Tekan tombol apa saja untuk kembali ke menu" ; sleep 1 ; menu ;;
+esac

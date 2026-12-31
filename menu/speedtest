@@ -1,0 +1,120 @@
+#!/bin/bash
+# NS TUNNELING VIP v58.3 — Speedtest by Ookla.
+# v58.3: repo packagecloud Ookla TIDAK punya paket untuk Ubuntu 24.04
+# (noble) — apt-get update mengembalikan 404 dan `apt-get install speedtest`
+# tidak akan pernah berhasil di VPS ini. Jadi pemasangan beralih ke arsip
+# resmi Ookla (tarball, teruji di Ubuntu 24.04, versi 1.2.0.84), dan file
+# repo mati dihapus supaya apt-get update tidak lagi error 404.
+# Tiap langkah menampilkan progres + dibatasi timeout; bila gagal,
+# 20 baris terakhir log ditampilkan (bukan layar kosong).
+clear
+SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+LOG="/tmp/speedtest-install.log"
+: > "$LOG" 2>/dev/null || LOG="/tmp/speedtest-install-$$.log"
+TARBALL_VER="1.2.0"
+
+is_ookla_speedtest() {
+    local bin="$1"
+    [ -x "$bin" ] || return 1
+    [ "$(readlink -f "$bin" 2>/dev/null || echo "$bin")" != "$SELF" ] || return 1
+    "$bin" --version 2>&1 | grep -qi "Ookla"
+}
+
+run_ookla_speedtest() {
+    local bin
+    for bin in /usr/bin/speedtest /usr/local/bin/speedtest /bin/speedtest /snap/bin/speedtest; do
+        if is_ookla_speedtest "$bin"; then
+            "$bin" --accept-license --accept-gdpr
+            return $?
+        fi
+    done
+    return 1
+}
+
+step() { echo "[*] $1"; echo "=== $1 ===" >> "$LOG"; }
+
+# apt sedang dipakai proses lain? Kalau ya, jangan mulai — laporkan,
+# lalu berhenti (bukan menggantung).
+apt_lock_holder() {
+    command -v fuser >/dev/null 2>&1 || return 1
+    fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock 2>/dev/null
+}
+
+install_ookla_speedtest() {
+    export DEBIAN_FRONTEND=noninteractive
+    echo "Menginstall Speedtest by Ookla (arsip resmi, v${TARBALL_VER})..."
+    echo "(log lengkap: $LOG)"
+    echo ""
+
+    if apt_lock_holder; then
+        echo "[ERROR] apt sedang dipakai proses lain (mis. update otomatis)."
+        echo "        Tunggu proses itu selesai, lalu jalankan lagi menu Speedtest."
+        echo "        Cek pemegang kunci: ps aux | grep -E 'apt|dpkg' | grep -v grep"
+        return 1
+    fi
+
+    # Repo packagecloud tidak punya paket noble — hapus supaya apt-get
+    # update tidak lagi error 404 setiap kali.
+    if [ -f /etc/apt/sources.list.d/ookla_speedtest-cli.list ]; then
+        step "0/5 Menghapus repo Ookla yang mati (404 di Ubuntu 24.04)..."
+        rm -f /etc/apt/sources.list.d/ookla_speedtest-cli.list
+        timeout 120 apt-get update -y >>"$LOG" 2>&1 || true
+    fi
+
+    step "1/5 Menghapus speedtest-cli lama (Python, bukan Ookla)..."
+    timeout 60 apt-get remove --purge -y speedtest-cli >>"$LOG" 2>&1 || true
+
+    step "2/5 Memastikan curl + tar ada (maks 120 dtk)..."
+    timeout 120 apt-get install -y curl ca-certificates tar >>"$LOG" 2>&1 || echo "[!] Gagal memasang curl/tar — lanjut ke langkah berikut."
+
+    if ! run_ookla_speedtest >/dev/null 2>&1; then
+        _arch="x86_64"; [ "$(uname -m)" = "aarch64" ] && _arch="aarch64"
+        _tgz="/tmp/ookla-speedtest-${TARBALL_VER}-linux-${_arch}.tgz"
+        step "3/5 Mengunduh arsip resmi Ookla (maks 60 dtk)..."
+        if timeout 60 curl --connect-timeout 10 --max-time 60 -fsSL "https://install.speedtest.net/app/cli/ookla-speedtest-${TARBALL_VER}-linux-${_arch}.tgz" -o "$_tgz" >>"$LOG" 2>&1; then
+            step "4/5 Mengekstrak + memasang ke /usr/local/bin/speedtest..."
+            rm -rf /tmp/ookla-speedtest && mkdir -p /tmp/ookla-speedtest
+            if tar -xzf "$_tgz" -C /tmp/ookla-speedtest speedtest >>"$LOG" 2>&1 && [ -x /tmp/ookla-speedtest/speedtest ]; then
+                install -m 0755 /tmp/ookla-speedtest/speedtest /usr/local/bin/speedtest >>"$LOG" 2>&1
+                echo "[OK] Terpasang: $(/usr/local/bin/speedtest --version 2>&1 | head -n 1)"
+            else
+                echo "[ERROR] Arsip rusak / tidak berisi binary speedtest."
+            fi
+            rm -rf /tmp/ookla-speedtest "$_tgz"
+        else
+            echo "[ERROR] Tidak bisa mengunduh arsip dari install.speedtest.net."
+            echo "        Cek manual: curl -sS -o /dev/null -w '%{http_code} %{time_total}s\n' --max-time 15 https://install.speedtest.net/app/cli/"
+        fi
+    fi
+    return 0
+}
+
+if run_ookla_speedtest; then
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu..."
+    menu
+    exit 0
+fi
+
+install_ookla_speedtest
+clear
+if run_ookla_speedtest; then
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu..."
+    menu
+    exit 0
+fi
+
+clear
+echo "Speedtest by Ookla belum berhasil dipasang."
+echo "20 baris terakhir log ($LOG):"
+echo "------------------------------------------------------------"
+tail -n 20 "$LOG" 2>/dev/null || echo "(log tidak ditemukan)"
+echo "------------------------------------------------------------"
+echo "Atau jalankan manual:"
+echo "  curl -fLO https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-x86_64.tgz"
+echo "  tar -xzf ookla-speedtest-1.2.0-linux-x86_64.tgz"
+echo "  install -m 0755 speedtest /usr/local/bin/speedtest"
+echo ""
+read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu..."
+exec menu

@@ -1,0 +1,94 @@
+#!/bin/bash
+# NS TUNNELING VIP - Tendang user SlowDNS yang login melebihi batas.
+# Batas tiap user diambil dari file limit IP-nya bila ada, kalau tidak 1.
+# Sesi dihitung dari log auth + proses Dropbear/OpenSSH yang sedang jalan,
+# sama seperti menu tendang SSH; yang ditendang hanya akun SlowDNS.
+FR='\033[38;5;81m'
+TT='\033[1;38;5;81m'
+NM='\033[1;38;5;81m'
+GN='\033[38;5;114m'
+R="\e[1;31m"
+G="\e[92;1m"
+NC="\e[0m"
+
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+COLOR_CONF="/etc/autoscript-vip/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+
+MARKER="${SLOWDNS_USERS_FILE:-/etc/ns-tunneling/slowdns-users}"
+LIMIT_LOG="${SLOWDNS_LIMIT_LOG:-/root/log-limit.txt}"
+IP_LIMIT_DIR="${SLOWDNS_IP_LIMIT_DIR:-/etc/kyt/limit/ssh/ip}"
+if [[ -n "${SLOWDNS_AUTH_LOG:-}" ]]; then
+    LOG="$SLOWDNS_AUTH_LOG"
+elif [[ -e "/var/log/auth.log" ]]; then
+    LOG="/var/log/auth.log"
+elif [[ -e "/var/log/secure" ]]; then
+    LOG="/var/log/secure"
+else
+    LOG="/var/log/auth.log"
+fi
+
+clear
+echo -e "${FR}┌─────────────────────────────────────────┐${NC}"
+echo -e "${FR}│${NC}      ${TT}✦ Tendang User Multi SlowDNS ✦${NC}      ${FR}│${NC}"
+echo -e "${FR}└─────────────────────────────────────────┘${NC}"
+if [[ ! -f "$MARKER" ]] || ! grep -q . "$MARKER" 2>/dev/null; then
+    echo "Belum ada akun SlowDNS."
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    menu
+    exit 0
+fi
+
+# Kumpulkan PID sesi aktif per user (Dropbear + OpenSSH).
+declare -A count pidlist
+if [[ -f "$LOG" ]]; then
+    grep -i dropbear "$LOG" | grep -i "Password auth succeeded" > /tmp/log-db-sldns.txt 2>/dev/null || true
+    proc=( $(ps aux | grep -i dropbear | awk '{print $2}') )
+    for PID in "${proc[@]}"; do
+        grep "dropbear\[$PID\]" /tmp/log-db-sldns.txt > /tmp/log-db-sldns-pid.txt 2>/dev/null || true
+        NUM=$(wc -l < /tmp/log-db-sldns-pid.txt)
+        USER=$(awk -F"for " '{print $2}' /tmp/log-db-sldns-pid.txt | awk '{print $1}')
+        if [[ "$NUM" -eq 1 && -n "$USER" ]] && grep -qxF "$USER" "$MARKER" 2>/dev/null; then
+            count["$USER"]=$(( ${count["$USER"]:-0} + 1 ))
+            pidlist["$USER"]="${pidlist["$USER"]:-} $PID"
+        fi
+    done
+    grep -i sshd "$LOG" | grep -i "Accepted password for" > /tmp/log-db-sldns.txt 2>/dev/null || true
+    data=( $(ps aux | grep "\[priv\]" | sort -k 72 | awk '{print $2}') )
+    for PID in "${data[@]}"; do
+        grep "sshd\[$PID\]" /tmp/log-db-sldns.txt > /tmp/log-db-sldns-pid.txt 2>/dev/null || true
+        NUM=$(wc -l < /tmp/log-db-sldns-pid.txt)
+        USER=$(awk -F"for " '{print $2}' /tmp/log-db-sldns-pid.txt | awk '{print $1}')
+        if [[ "$NUM" -eq 1 && -n "$USER" ]] && grep -qxF "$USER" "$MARKER" 2>/dev/null; then
+            count["$USER"]=$(( ${count["$USER"]:-0} + 1 ))
+            pidlist["$USER"]="${pidlist["$USER"]:-} $PID"
+        fi
+    done
+fi
+
+kicked=0
+while read -r user; do
+    [[ -n "$user" ]] || continue
+    max=1
+    if [[ -s "$IP_LIMIT_DIR/$user" ]]; then
+        lim="$(head -n 1 "$IP_LIMIT_DIR/$user" | tr -d '[:space:]')"
+        [[ "$lim" =~ ^[0-9]+$ ]] && (( lim > 0 )) && max="$lim"
+    fi
+    n="${count["$user"]:-0}"
+    if (( n > max )); then
+        date_now="$(date +"%Y-%m-%d %X")"
+        echo "$date_now - $user - $n"
+        echo "$date_now - $user - $n" >> "$LIMIT_LOG"
+        # shellcheck disable=SC2086
+        kill ${pidlist["$user"]} 2>/dev/null || true
+        kicked=$((kicked + 1))
+    fi
+done < "$MARKER"
+
+if (( kicked == 0 )); then
+    echo "Tidak ada user SlowDNS yang melebihi batas login."
+fi
+echo ""
+read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+exec menu

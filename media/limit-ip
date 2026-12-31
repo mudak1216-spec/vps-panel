@@ -1,0 +1,523 @@
+#!/bin/bash
+# NS TUNNELING — penegak limit IP/kuota.
+#   vmip|vlip|trip|ssip : limit IP Xray (VMess/VLESS/Trojan/Shadowsocks)
+#   hyip|hyquota        : limit IP + kuota Hysteria2
+#   sship               : limit IP SSH/Dropbear per-user (tendang sesi
+#                         kelebihan, akun TIDAK dihapus)
+#
+# Prinsip fail-safe di semua penegak: data tidak valid / log kosong /
+# akun tidak ditemukan = TIDAK menindak siapa pun. access.log Xray
+# bersama TIDAK PERNAH di-truncate (dulu vmip/vlip/trip/ssip saling
+# menghapus bukti satu sama lain); tiap penegak membaca jendela log
+# baru lewat offset tersimpan (inode+offset) miliknya sendiri.
+
+# Path bisa dioverride lewat env (untuk uji sandbox); default = path VPS.
+NS_XRAY_CONFIG="${NS_XRAY_CONFIG:-/etc/xray/config.json}"
+NS_XRAY_ACCESS_LOG="${NS_XRAY_ACCESS_LOG:-/var/log/xray/access.log}"
+NS_XRAY_LOCK="${NS_XRAY_LOCK:-/etc/xray/.portal.lock}"
+NS_KYT_LIMIT="${NS_KYT_LIMIT:-/etc/kyt/limit}"
+NS_LIMIT_STATE_DIR="${NS_LIMIT_STATE_DIR:-/var/lib/ns-tunneling/limit-ip}"
+NS_SS_DB="${NS_SS_DB:-/etc/shadowsocks/.shadowsocks.db}"
+NS_SSH_DB="${NS_SSH_DB:-/etc/ssh/.ssh.db}"
+NS_SSH_AUTH_LOG="${NS_SSH_AUTH_LOG:-}"
+NS_SSH_PS_FILE="${NS_SSH_PS_FILE:-}"     # uji: file output `ps -eo pid=,uid=,comm=,args=`
+NS_SSH_SS_FILE="${NS_SSH_SS_FILE:-}"     # uji: file output `ss -tnp state established`
+NS_SSH_DRY_RUN="${NS_SSH_DRY_RUN:-0}"    # 1 = hanya cetak sesi yang akan ditendang
+NS_SSH_LOG_LIMIT="${NS_SSH_LOG_LIMIT:-/root/log-limit.txt}"
+NS_HY_CONF="${NS_HY_CONF:-/etc/hysteria/config.yaml}"
+NS_HY_DB="${NS_HY_DB:-/etc/hysteria/.hysteria.db}"
+NS_HY_DIR="${NS_HY_DIR:-/etc/hysteria}"
+NS_HY_USAGE_DIR="${NS_HY_USAGE_DIR:-/etc/limit/hysteria}"
+NS_HY_SECRET_FILE="${NS_HY_SECRET_FILE:-/etc/hysteria/.traffic-secret}"
+# Ambil TANPA clear dulu; clear adalah request terpisah SETELAH parse
+# sukses (lihat hyquota). URL lama yang memuat clear=1 dinormalkan.
+NS_HY_STATS_URL="${NS_HY_STATS_URL:-http://127.0.0.1:10099/traffic}"
+NS_HY_STATS_URL="${NS_HY_STATS_URL%%\?*}"
+NS_HY_STATS_CLEAR_URL="${NS_HY_STATS_CLEAR_URL:-${NS_HY_STATS_URL}?clear=1}"
+NS_HY_LOG_CMD="${NS_HY_LOG_CMD:-}"   # perintah log kustom (uji); kosong = journalctl
+NS_XRAY_DELAY="${NS_XRAY_DELAY:-5}"
+NS_SSIP_DELAY="${NS_SSIP_DELAY:-$NS_XRAY_DELAY}"
+NS_HY_DELAY="${NS_HY_DELAY:-30}"
+NS_SSH_DELAY="${NS_SSH_DELAY:-30}"
+
+# Username panel: menu terminal ^[a-zA-Z0-9_]+$, web mengizinkan strip
+# (Trial-XXXX dsb). Penegak menerima gabungannya.
+_ns_valid_user() { [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$ ]]; }
+_ns_valid_limit() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 > 0 && 10#$1 <= 1000 )); }
+_ns_valid_exp() { [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; }
+
+function send_log(){
+TEXT="
+<code>────────────────────</code>
+<b>⚠️ NOTIFICATIONS MULTI LOGIN ⚠️</b>
+<code>────────────────────</code>
+<code>Username  : </code><code>$user</code>
+<code>Limit Ip    : </code><code>$iplimit</code>
+<code>────────────────────</code>
+"
+}
+
+# --- Jendela access.log via offset (tanpa truncate) -------------------
+# Cetak pasangan "user ip" unik dari baris log yang BARU sejak offset
+# tersimpan penegak ini, setelah menunggu jendela pengamatan. State
+# (inode offset) ditulis atomik. State hilang/rusak/rotasi = mulai
+# dari EOF sekarang (baris lama tidak pernah dipakai menindak).
+# Return non-zero / output kosong = tidak ada bukti -> jangan menindak.
+_ns_xray_window_pairs() {
+    local proto="$1" delay="$2"
+    [[ -f "$NS_XRAY_ACCESS_LOG" ]] || return 1
+    mkdir -p "$NS_LIMIT_STATE_DIR" 2>/dev/null || return 1
+    local state="$NS_LIMIT_STATE_DIR/${proto}.offset"
+    local start_inode start_offset
+    read -r start_inode start_offset <<< "$(
+        NS_STATE="$state" NS_LOG="$NS_XRAY_ACCESS_LOG" python3 - <<'PYEOF'
+import os, time
+log = os.environ["NS_LOG"]; state = os.environ["NS_STATE"]
+try:
+    st = os.stat(log)
+except OSError:
+    print("0 0"); raise SystemExit
+inode, size = st.st_ino, st.st_size
+start = size  # default fail-safe: hanya baris sesudah sekarang
+try:
+    with open(state, encoding="utf-8") as fh:
+        fields = fh.read().split()
+    s_inode, s_offset = int(fields[0]), int(fields[1])
+    s_ts = int(fields[2]) if len(fields) > 2 else 0
+    # Offset basi (penegak lama mati): baris selama mati tidak boleh
+    # dihitung sebagai multi-login sekarang.
+    if s_inode == inode and 0 <= s_offset <= size and time.time() - s_ts <= 600:
+        start = s_offset
+except Exception:
+    pass
+print(inode, start)
+PYEOF
+    )"
+    [[ "$start_inode" =~ ^[0-9]+$ && "$start_offset" =~ ^[0-9]+$ ]] || return 1
+    sleep "$delay"
+    NS_STATE="$state" NS_LOG="$NS_XRAY_ACCESS_LOG" \
+    NS_START_INODE="$start_inode" NS_START_OFFSET="$start_offset" python3 - <<'PYEOF'
+import os, re, sys, time
+log = os.environ["NS_LOG"]; state = os.environ["NS_STATE"]
+start_inode = int(os.environ["NS_START_INODE"])
+start = int(os.environ["NS_START_OFFSET"])
+MAX_BYTES = 10 * 1024 * 1024
+try:
+    st = os.stat(log)
+except OSError:
+    sys.exit(1)
+inode, size = st.st_ino, st.st_size
+if inode != start_inode or size < start:
+    # Rotasi/truncate oleh pihak lain selama jendela: isi file sekarang
+    # adalah baris baru; baca dari awal (dibatasi MAX_BYTES terakhir).
+    start = 0
+if size - start > MAX_BYTES:
+    start = size - MAX_BYTES
+try:
+    with open(log, "rb") as fh:
+        fh.seek(start)
+        data = fh.read(MAX_BYTES)
+        end = fh.tell()
+except OSError:
+    sys.exit(1)
+# Simpan offset baru secara atomik SEBELUM memproses: kegagalan proses
+# sesudah ini tidak membuat baris yang sama ditindak dua kali.
+tmp = state + ".tmp"
+try:
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("%d %d %d\n" % (inode, end, int(time.time())))
+    os.replace(tmp, state)
+except OSError:
+    pass
+user_re = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$")
+ip_re = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+email_re = re.compile(r"email:\s*([A-Za-z0-9_-]+)")
+seen = set()
+for line in data.decode("utf-8", "replace").splitlines():
+    if "accepted" not in line:
+        continue
+    head = line.split("accepted", 1)[0]
+    m_ip = ip_re.search(head)
+    if not m_ip:
+        continue
+    ip = m_ip.group(1)
+    if any(int(octet) > 255 for octet in ip.split(".")):
+        continue
+    m_email = email_re.search(line)
+    if m_email:
+        users = [m_email.group(1)]
+    else:
+        # Format lama tanpa email: user harus token persis (bukan
+        # substring), dan IP diambil dari sebelum kata "accepted".
+        users = [tok.strip("[],") for tok in line.split()]
+    for user in users:
+        if user_re.match(user) and (user, ip) not in seen:
+            seen.add((user, ip))
+            print(user, ip)
+PYEOF
+}
+
+# Hapus blok akun Xray (baris marker + baris client sesudahnya) untuk
+# tag/user/exp yang PERSIS, di bawah kunci config bersama helper web.
+# Return 1 tanpa mengubah apa pun bila marker tidak ditemukan.
+_ns_xray_delete() {
+    local tag="$1" user="$2" exp="$3" db="$4"
+    [[ -f "$NS_XRAY_CONFIG" ]] || return 1
+    mkdir -p "$(dirname "$NS_XRAY_LOCK")" 2>/dev/null || return 1
+    (
+        flock -x 9 || exit 1
+        NS_DEL_TAG="$tag" NS_DEL_USER="$user" NS_DEL_EXP="$exp" \
+        NS_DEL_CONFIG="$NS_XRAY_CONFIG" NS_DEL_DB="$db" python3 - <<'PYEOF'
+import os, sys
+tag = os.environ["NS_DEL_TAG"]; user = os.environ["NS_DEL_USER"]
+exp = os.environ["NS_DEL_EXP"]; config = os.environ["NS_DEL_CONFIG"]
+db = os.environ["NS_DEL_DB"]
+lines = open(config, encoding="utf-8").read().splitlines()
+out = []; removed = 0; i = 0
+while i < len(lines):
+    parts = lines[i].split()
+    if len(parts) >= 3 and parts[0] == tag and parts[1] == user and parts[2] == exp:
+        if i + 1 >= len(lines):
+            sys.exit(1)  # marker tanpa client: jangan tebak, batalkan
+        removed += 1
+        i += 2
+        continue
+    out.append(lines[i]); i += 1
+if not removed:
+    sys.exit(1)
+tmp = config + ".limit-ip.tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(out) + "\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, config)
+if db and os.path.exists(db):
+    kept = [l for l in open(db, encoding="utf-8")
+            if not (len(l.split()) >= 3 and l.split()[0] == "###"
+                    and l.split()[1] == user and l.split()[2] == exp)]
+    tmp = db + ".limit-ip.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.writelines(kept)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, db)
+PYEOF
+    ) 9>"$NS_XRAY_LOCK"
+}
+
+# Penegak limit IP Xray generik: vmess/vless/trojan/shadowsocks.
+# $1=proto $2=tag config $3=db $4=delay
+_ns_xray_ip_enforce() {
+    local proto="$1" tag="$2" db="$3" delay="$4"
+    local limit_dir="$NS_KYT_LIMIT/${proto}/ip"
+    if [[ ! -d "$limit_dir" ]]; then sleep "$delay"; return 0; fi
+    local pairs
+    pairs="$(_ns_xray_window_pairs "$proto" "$delay")" || return 0
+    # Log kosong/tidak ada baris baru = tidak menindak siapa pun.
+    [[ -n "$pairs" ]] || return 0
+    local user iplimit count exp
+    for user in "$limit_dir"/*; do
+        [[ -f "$user" ]] || continue
+        user="$(basename "$user")"
+        _ns_valid_user "$user" || continue
+        iplimit="$(head -n 1 "$limit_dir/$user" 2>/dev/null | tr -d '[:space:]')"
+        _ns_valid_limit "$iplimit" || continue
+        count="$(printf '%s\n' "$pairs" | awk -v u="$user" '$1 == u {print $2}' | sort -u | wc -l)"
+        count="${count//[[:space:]]/}"
+        [[ "$count" =~ ^[0-9]+$ ]] || continue
+        if (( count > 10#$iplimit )); then
+            exp="$(awk -v t="$tag" -v u="$user" '$1 == t && $2 == u {print $3; exit}' "$NS_XRAY_CONFIG" 2>/dev/null)"
+            # Fail-safe: exp kosong/tidak valid = akun tidak ditemukan
+            # di config = jangan hapus apa pun.
+            _ns_valid_exp "$exp" || continue
+            if _ns_xray_delete "$tag" "$user" "$exp" "$db"; then
+                systemctl restart xray >> /dev/null 2>&1 || true
+                rm -f "$limit_dir/$user"
+                send_log
+            fi
+        fi
+    done
+}
+
+function vmip(){ _ns_xray_ip_enforce vmess '###' "${NS_VMESS_DB:-/etc/vmess/.vmess.db}" "$NS_XRAY_DELAY"; }
+function vlip(){ _ns_xray_ip_enforce vless '#&' "${NS_VLESS_DB:-/etc/vless/.vless.db}" "$NS_XRAY_DELAY"; }
+function trip(){ _ns_xray_ip_enforce trojan '#!' "${NS_TROJAN_DB:-/etc/trojan/.trojan.db}" "$NS_XRAY_DELAY"; }
+function ssip(){ _ns_xray_ip_enforce shadowsocks '#!#' "$NS_SS_DB" "$NS_SSIP_DELAY"; }
+
+# Hapus akun Hysteria (config + DB + file turunan) — pola delhy.
+# Return 1 (tanpa menghapus) bila user tidak ada di DB/config.
+_ns_hy_delete() {
+    local user="$1"
+    _ns_valid_user "$user" || return 1
+    [[ -f "$NS_HY_DB" && -f "$NS_HY_CONF" ]] || return 1
+    awk -v u="$user" '$1 == "###" && $2 == u {found=1} END {exit !found}' "$NS_HY_DB" || return 1
+    grep -qE "^    ${user}: " "$NS_HY_CONF" || return 1
+    mkdir -p "$NS_HY_DIR" 2>/dev/null || return 1
+    (
+        flock -x 9 || exit 1
+        sed -i "/^    ${user}: /d" "$NS_HY_CONF" || exit 1
+        awk -v u="$user" '!($1 == "###" && $2 == u)' "$NS_HY_DB" > "$NS_HY_DB.limit-ip.tmp" \
+            && cat "$NS_HY_DB.limit-ip.tmp" > "$NS_HY_DB" || exit 1
+        rm -f "$NS_HY_DB.limit-ip.tmp"
+    ) 9>"$NS_HY_DIR/.portal.lock" || return 1
+    rm -f "$NS_HY_DIR/$user" "$NS_KYT_LIMIT/hysteria/ip/$user" "$NS_HY_USAGE_DIR/$user"
+    systemctl restart hysteria-server >> /dev/null 2>&1 || true
+    return 0
+}
+
+function hyip(){
+    local limit_dir="$NS_KYT_LIMIT/hysteria/ip"
+    [[ -d "$limit_dir" ]] || { sleep "$NS_HY_DELAY"; return 0; }
+    local logdata=""
+    if [[ -n "$NS_HY_LOG_CMD" ]]; then
+    else
+        logdata="$(journalctl -u hysteria-server --since '10 minutes ago' --no-pager -o cat 2>/dev/null)"
+    fi
+    # Fail-safe: log kosong/tak terbaca = tidak menindak siapa pun.
+    [[ -n "$logdata" ]] || { sleep "$NS_HY_DELAY"; return 0; }
+    # Parser toleran: baris "client connected" Hysteria2 memuat
+    # {"addr": "IP:port", "id": "user"}. Format lain diabaikan.
+    local pairs
+    pairs="$(printf '%s\n' "$logdata" | python3 -c '
+import sys, re
+for line in sys.stdin:
+    if "client connected" not in line:
+        continue
+    m_id = re.search(r"\"id\"\s*:\s*\"([A-Za-z0-9_-]+)\"", line)
+    m_addr = re.search(r"\"addr\"\s*:\s*\"\[?([0-9A-Fa-f:.]+)\]?:[0-9]+\"", line)
+    if m_id and m_addr:
+        print(m_id.group(1), m_addr.group(1))
+' 2>/dev/null)"
+    [[ -n "$pairs" ]] || { sleep "$NS_HY_DELAY"; return 0; }
+    local user iplimit count
+    for user in "$limit_dir"/*; do
+        [[ -f "$user" ]] || continue
+        user="$(basename "$user")"
+        _ns_valid_user "$user" || continue
+        iplimit="$(head -n 1 "$limit_dir/$user" 2>/dev/null | tr -d '[:space:]')"
+        _ns_valid_limit "$iplimit" || continue
+        count=$(printf '%s\n' "$pairs" | awk -v u="$user" '$1 == u {print $2}' | sort -u | wc -l)
+        count="${count//[[:space:]]/}"
+        if [[ "$count" =~ ^[0-9]+$ ]] && (( count > 10#$iplimit )); then
+            if _ns_hy_delete "$user"; then
+                send_log
+            fi
+        fi
+    done
+    sleep "$NS_HY_DELAY"
+}
+
+function hyquota(){
+    # Kuota Hysteria via trafficStats API (127.0.0.1:10099, secret root-only).
+    # Akumulasi usage di $NS_HY_USAGE_DIR/<user>; kuota byte di $NS_HY_DIR/<user>.
+    # Urutan aman: ambil TANPA clear -> parse & validasi -> clear terpisah
+    # -> akumulasi atomik. Parse gagal = counter server TIDAK di-clear,
+    # jadi usage tidak hilang. Clear gagal = tidak mengakumulasi (agar
+    # tidak dobel hitung pada putaran berikutnya).
+    [[ -s "$NS_HY_SECRET_FILE" ]] || { sleep "$NS_HY_DELAY"; return 0; }
+    local secret resp rows rc
+    secret="$(head -n 1 "$NS_HY_SECRET_FILE" 2>/dev/null | tr -d '[:space:]')"
+    [[ -n "$secret" ]] || { sleep "$NS_HY_DELAY"; return 0; }
+    resp="$(curl -fsS --max-time 5 -H "Authorization: $secret" "$NS_HY_STATS_URL" 2>/dev/null)"
+    [[ -n "$resp" ]] || { sleep "$NS_HY_DELAY"; return 0; }
+    rows="$(printf '%s' "$resp" | python3 -c '
+import sys, json, re, math
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+for user, v in data.items():
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,31}", str(user)):
+        continue
+    if not isinstance(v, dict):
+        continue
+    tx, rx = v.get("tx", 0), v.get("rx", 0)
+    if (isinstance(tx, (int, float)) and isinstance(rx, (int, float))
+            and math.isfinite(tx) and math.isfinite(rx) and tx >= 0 and rx >= 0):
+        print(user, int(tx) + int(rx))
+' 2>/dev/null)"
+    rc=$?
+    if (( rc != 0 )); then
+        sleep "$NS_HY_DELAY"; return 0
+    fi
+    # Parse sukses (termasuk dict kosong): baru clear counter server.
+    if ! curl -fsS --max-time 5 -H "Authorization: $secret" "$NS_HY_STATS_CLEAR_URL" >/dev/null 2>&1; then
+        sleep "$NS_HY_DELAY"; return 0
+    fi
+    [[ -n "$rows" ]] || { sleep "$NS_HY_DELAY"; return 0; }
+    mkdir -p "$NS_HY_USAGE_DIR" 2>/dev/null || { sleep "$NS_HY_DELAY"; return 0; }
+    local user delta quota used total tmp
+    while read -r user delta; do
+        _ns_valid_user "$user" || continue
+        [[ "$delta" =~ ^[0-9]+$ ]] || continue
+        quota="$(head -n 1 "$NS_HY_DIR/$user" 2>/dev/null | tr -d '[:space:]')"
+        # Usage tetap diakumulasi walau belum ada kuota (lihat penegak Xray).
+        used="$(head -n 1 "$NS_HY_USAGE_DIR/$user" 2>/dev/null | tr -d '[:space:]')"
+        [[ "$used" =~ ^[0-9]+$ ]] || used=0
+        total=$((10#$used + 10#$delta))
+        # Tulis akumulasi secara atomik (tmp + rename di direktori sama).
+        tmp="$(mktemp "$NS_HY_USAGE_DIR/.usage.XXXXXX" 2>/dev/null)" || continue
+        if printf '%s\n' "$total" > "$tmp" && chmod 600 "$tmp" 2>/dev/null \
+           && mv -f "$tmp" "$NS_HY_USAGE_DIR/$user"; then
+            if [[ "$quota" =~ ^[0-9]+$ ]] && (( 10#$quota > 0 && total > 10#$quota )); then
+                _ns_hy_delete "$user" || true
+            fi
+        else
+            rm -f "$tmp"
+        fi
+    done <<< "$rows"
+    sleep "$NS_HY_DELAY"
+}
+
+# --- Penegak limit IP SSH/Dropbear per-user ---------------------------
+# Membaca /etc/kyt/limit/ssh/ip/<user>. Sesi aktif dipetakan dari log
+# auth (Accepted password/publickey sshd, auth succeeded dropbear),
+# lalu DIVERIFIKASI: PID masih hidup sebagai sshd/dropbear, pemilik
+# proses root (privsep) atau user itu sendiri (UID>=1000, tercatat di
+# DB SSH), dan ada socket established milik PID itu dengan IP peer yang
+# sama dengan IP di log. Bukti kurang = sesi tidak dihitung/ditendang.
+# Yang ditendang hanya sesi dari IP kelebihan (TERM ke PID sesi);
+# akun tidak pernah dihapus/dikunci di sini.
+# Catatan kuota SSH: tidak ditegakkan di sini — panel tidak punya
+# pencatat usage per-user SSH (file /etc/limit/ssh/<user> tidak pernah
+# ditulis penegak mana pun), dan trafik forwarding SSH/WS-bridge tidak
+# bisa diatribusikan per user dengan aman tanpa accounting kernel.
+function sship(){
+    local limit_dir="$NS_KYT_LIMIT/ssh/ip"
+    [[ -d "$limit_dir" ]] || { sleep "$NS_SSH_DELAY"; return 0; }
+    local auth_log="$NS_SSH_AUTH_LOG"
+    if [[ -z "$auth_log" ]]; then
+        if [[ -e /var/log/auth.log ]]; then auth_log=/var/log/auth.log
+        elif [[ -e /var/log/secure ]]; then auth_log=/var/log/secure
+        else sleep "$NS_SSH_DELAY"; return 0; fi
+    fi
+    [[ -f "$auth_log" && -f "$NS_SSH_DB" ]] || { sleep "$NS_SSH_DELAY"; return 0; }
+    local ps_data ss_data
+    if [[ -n "$NS_SSH_PS_FILE" ]]; then
+        ps_data="$(cat "$NS_SSH_PS_FILE" 2>/dev/null)"
+    else
+        ps_data="$(ps -eo pid=,uid=,comm=,args= 2>/dev/null)"
+    fi
+    if [[ -n "$NS_SSH_SS_FILE" ]]; then
+        ss_data="$(cat "$NS_SSH_SS_FILE" 2>/dev/null)"
+    else
+        ss_data="$(ss -tnp state established 2>/dev/null)"
+    fi
+    # Tanpa tabel proses/socket, tidak ada verifikasi -> jangan menindak.
+    [[ -n "$ps_data" && -n "$ss_data" ]] || { sleep "$NS_SSH_DELAY"; return 0; }
+    local ps_tmp ss_tmp sessions
+    ps_tmp="$(mktemp)" || { sleep "$NS_SSH_DELAY"; return 0; }
+    ss_tmp="$(mktemp)" || { rm -f "$ps_tmp"; sleep "$NS_SSH_DELAY"; return 0; }
+    printf '%s\n' "$ps_data" > "$ps_tmp"
+    printf '%s\n' "$ss_data" > "$ss_tmp"
+    sessions="$(NS_AUTH_LOG="$auth_log" NS_SSH_DB_FILE="$NS_SSH_DB" \
+        NS_PS_FILE="$ps_tmp" NS_SS_FILE="$ss_tmp" python3 - <<'PYEOF'
+import os, re
+# User sah: tercatat di DB SSH panel.
+db_users = set()
+try:
+    for line in open(os.environ["NS_SSH_DB_FILE"], encoding="utf-8", errors="replace"):
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "#ssh#":
+            db_users.add(parts[1])
+except OSError:
+    raise SystemExit
+if not db_users:
+    raise SystemExit
+# Tabel proses: pid -> (uid, teks comm+args)
+procs = {}
+for line in open(os.environ["NS_PS_FILE"], encoding="utf-8", errors="replace"):
+    m = re.match(r"\s*(\d+)\s+(\d+)\s+(\S+)\s*(.*)$", line)
+    if m:
+        procs[int(m.group(1))] = (int(m.group(2)), m.group(3) + " " + m.group(4))
+# Socket established: pid -> set IP peer
+sockets = {}
+for line in open(os.environ["NS_SS_FILE"], encoding="utf-8", errors="replace"):
+    pids = [int(p) for p in re.findall(r"pid=(\d+)", line)]
+    if not pids:
+        continue
+    addrs = re.findall(r"\[?([0-9A-Fa-f:.]+)\]?:\d+(?:\s|$)", line)
+    if len(addrs) < 2:
+        continue
+    peer = addrs[1]
+    for pid in pids:
+        sockets.setdefault(pid, set()).add(peer)
+# Sesi dari log auth (baris terakhir per PID), ekor file saja.
+try:
+    with open(os.environ["NS_AUTH_LOG"], "rb") as fh:
+        fh.seek(0, 2)
+        size = fh.tell()
+        fh.seek(max(0, size - 5 * 1024 * 1024))
+        log = fh.read().decode("utf-8", "replace")
+except OSError:
+    raise SystemExit
+pat_sshd = re.compile(r"sshd\[(\d+)\]: Accepted (?:password|publickey) for ([A-Za-z0-9_-]+) from ([0-9A-Fa-f:.]+) port \d+")
+pat_drop = re.compile(r"dropbear\[(\d+)\]: (?:Password|Pubkey) auth succeeded for '([A-Za-z0-9_-]+)' from \[?([0-9A-Fa-f:.]+)\]?:\d+")
+by_pid = {}
+for line in log.splitlines():
+    m = pat_sshd.search(line) or pat_drop.search(line)
+    if m:
+        by_pid[int(m.group(1))] = (m.group(2), m.group(3))
+for pid, (user, ip) in sorted(by_pid.items()):
+    if user not in db_users or pid <= 1:
+        continue
+    proc = procs.get(pid)
+    if not proc:
+        continue
+    uid, text = proc
+    if "sshd" not in text and "dropbear" not in text:
+        continue
+    # Pemilik proses: root (monitor privsep) atau user sesi sendiri.
+    # UID user sesi dicek di bash (id -u) sebelum menendang.
+    if ip not in sockets.get(pid, set()):
+        continue
+    print(user, ip, pid, uid)
+PYEOF
+    )"
+    rm -f "$ps_tmp" "$ss_tmp"
+    [[ -n "$sessions" ]] || { sleep "$NS_SSH_DELAY"; return 0; }
+    local user iplimit uid
+    for user in "$limit_dir"/*; do
+        [[ -f "$user" ]] || continue
+        user="$(basename "$user")"
+        _ns_valid_user "$user" || continue
+        iplimit="$(head -n 1 "$limit_dir/$user" 2>/dev/null | tr -d '[:space:]')"
+        _ns_valid_limit "$iplimit" || continue
+        uid="$(id -u "$user" 2>/dev/null)" || continue
+        [[ "$uid" =~ ^[0-9]+$ ]] && (( 10#$uid >= 1000 )) || continue
+        # IP unik urut kemunculan; sesi dari IP ke-(limit+1) dst ditendang.
+        local excess
+        excess="$(printf '%s\n' "$sessions" | awk -v u="$user" -v lim="$iplimit" -v uid="$uid" '
+            $1 == u && ($4 == 0 || $4 == uid) {
+                if (!($2 in seen)) { seen[$2] = ++n }
+                if (seen[$2] > lim) print $3, $2
+            }')"
+        [[ -n "$excess" ]] || continue
+        local pid ip comm
+        while read -r pid ip; do
+            [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 && pid != $$ )) || continue
+            if [[ "$NS_SSH_DRY_RUN" == "1" ]]; then
+                printf 'sship: would kick user=%s ip=%s pid=%s limit=%s\n' "$user" "$ip" "$pid" "$iplimit"
+                continue
+            fi
+            # Cek ulang identitas proses tepat sebelum kill (anti PID reuse).
+            comm="$(cat "/proc/$pid/comm" 2>/dev/null)"
+            [[ "$comm" == *sshd* || "$comm" == *dropbear* ]] || continue
+            printf '%s - %s - sship ip=%s pid=%s limit=%s\n' \
+                "$(date '+%Y-%m-%d %X')" "$user" "$ip" "$pid" "$iplimit" >> "$NS_SSH_LOG_LIMIT" 2>/dev/null || true
+            kill -TERM "$pid" 2>/dev/null || true
+        done <<< "$excess"
+    done
+    sleep "$NS_SSH_DELAY"
+}
+
+case "${1:-}" in
+    vmip) vmip ;;
+    vlip) vlip ;;
+    trip) trip ;;
+    ssip) ssip ;;
+    hyip) hyip ;;
+    hyquota) hyquota ;;
+    sship) sship ;;
+    *) echo "usage: $0 {vmip|vlip|trip|ssip|hyip|hyquota|sship}" >&2; exit 2 ;;
+esac

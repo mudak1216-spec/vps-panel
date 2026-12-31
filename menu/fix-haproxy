@@ -1,0 +1,68 @@
+#!/bin/bash
+FR='\033[38;5;81m'
+TT='\033[1;38;5;81m'
+NM='\033[1;38;5;81m'
+GN='\033[38;5;114m'
+
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+COLOR_CONF="/etc/vps-panel/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+
+VIP_DIR="${VIP_DIR:-/root/vip}"
+if [ ! -d "$VIP_DIR" ]; then
+    VIP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)"
+fi
+REPO="https://raw.githubusercontent.com/mudak1216-spec/vps-panel/main/media/"
+
+fetch_m() {
+    local name="$1"
+    local dst="$2"
+    mkdir -p "$(dirname "$dst")"
+    if [ -f "${VIP_DIR}/media/${name}" ]; then
+        cp -f "${VIP_DIR}/media/${name}" "$dst"
+    else
+        local _tmp="${dst}.tmp.$$"
+        if { wget -q -O "$_tmp" "${REPO}${name}" || curl -fsSL "${REPO}${name}" -o "$_tmp"; } && [[ -s "$_tmp" ]]; then
+            mv -f "$_tmp" "$dst"
+        else
+            rm -f "$_tmp"
+            return 1
+        fi
+    fi
+}
+clear
+echo -e "${FR}┌─────────────────────────┐${NC}"
+echo -e "${FR}│${NC} ${TT}✦ Fix Haproxy & Nginx ✦${NC} ${FR}│${NC}"
+echo -e "${FR}└─────────────────────────┘${NC}"
+echo -e ""
+echo -e ""
+read -p " Masukkan Domainnya : " -e domain
+if [[ ! "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]; then echo "Domain tidak valid"; exit 1; fi
+
+haproxy_cfg_file() {
+    local v maj
+    v=$(haproxy -v 2>/dev/null | head -n1 | awk '{print $3}')
+    maj="${v%%.*}"
+    if [[ "$maj" =~ ^[0-9]+$ ]] && [ "$maj" -lt 2 ]; then
+        echo "haproxy-1.8.cfg"
+    else
+        echo "haproxy.cfg"
+    fi
+}
+
+rm -fr /etc/xray/domain
+echo "${domain}" > /etc/xray/domain
+systemctl stop haproxy
+systemctl stop nginx
+fetch_m "$(haproxy_cfg_file)" "/etc/haproxy/haproxy.cfg" >/dev/null 2>&1
+fetch_m "xray.conf" "/etc/nginx/conf.d/xray.conf" >/dev/null 2>&1
+sed -i "s/xxx/${domain}/g" /etc/haproxy/haproxy.cfg
+sed -i "s/xxx/${domain}/g" /etc/nginx/conf.d/xray.conf
+fetch_m "nginx.conf" "/etc/nginx/nginx.conf"
+
+(umask 077; cat /etc/xray/xray.crt /etc/xray/xray.key > /etc/haproxy/hap.pem)
+chown root:root /etc/haproxy/hap.pem
+chmod 0600 /etc/haproxy/hap.pem
+
+systemctl restart nginx
+systemctl restart haproxy

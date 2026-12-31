@@ -1,0 +1,28 @@
+# NS TUNNELING VIP — Hysteria2 server config (template).
+# Dipasang setup.sh -> /etc/hysteria/config.yaml.
+# Placeholder __HY_SEED_PASSWORD__ diganti password acak saat instalasi;
+# JANGAN isi password manual di template ini.
+#
+# Port: UDP 443. Alasan: haproxy hanya bind TCP 443/8443/2087/2096
+# (mode tcp, tanpa bind UDP) dan nginx tidak bind 443 sama sekali,
+# jadi UDP 443 bebas dipakai Hysteria2.
+listen: :443
+
+tls:
+  cert: /etc/xray/xray.crt
+  key: /etc/xray/xray.key
+  alpn: h3
+
+auth:
+  type: userpass
+  userpass:
+    admin: __HY_SEED_PASSWORD__
+
+# Masquerade/proxy MATI secara default (Hysteria2 menjawab 404 untuk
+# HTTP biasa). Aktifkan manual bila perlu, dengan blok masquerade.
+
+# Traffic stats API (penegak kuota hyquota). Hanya localhost + secret acak
+# dari installer (/etc/hysteria/.traffic-secret, root-only).
+trafficStats:
+  listen: 127.0.0.1:10099
+  secret: __HY_TRAFFIC_SECRET__
