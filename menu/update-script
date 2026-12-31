@@ -1,0 +1,207 @@
+#!/bin/bash
+# NS Panel - update script satu perintah.
+# Mengunduh semua file menu/* + helper media/* dari repo ke staging,
+# memeriksa sintaks tiap script (bash -n + shebang), mencadangkan versi
+# lama ke /root/backup-menu-YYYYMMDD-HHMMSS, lalu memasang secara atomik
+# (tmp di direktori tujuan + mv). update-script & menu dipasang TERAKHIR
+# lewat mv (inode baru) supaya file yang sedang dieksekusi bash / induknya
+# tidak pernah ditimpa di tempat.
+# Bila ada unduhan/pemeriksaan yang gagal, update DIBATALKAN seluruhnya
+# (tidak ada menu setengah ter-update); pakai --force-partial untuk tetap
+# memasang yang berhasil. Timer yang sudah aktif di-restart agar unit baru
+# terbaca; status aktif/nonaktif timer tidak diubah oleh update ini.
+# Pemakaian: update-script [--yes] [--dry-run] [--force-partial] [--menu]
+umask 077
+BASE="${NS_UPDATE_BASE:-${REPO:-https://raw.githubusercontent.com/mudak1216-spec/vps-panel/main/}}"
+[[ "$BASE" == */ ]] || BASE="$BASE/"
+SBIN_DIR="${NS_SBIN_DIR:-/usr/local/sbin}"
+SYSTEMD_DIR="${NS_SYSTEMD_DIR:-/etc/systemd/system}"
+BACKUP_ROOT="${NS_BACKUP_DIR:-/root}"
+
+# Daftar menu sama dengan update-menu, ditambah menu baru.
+MENU_FILES="addhost addhy addss addssh addslowdns addtr addvless addws edit-quota autobackup autokill autoreboot backup bw cek-keamanan cekakun cekhy ceklim ceklimslowdns cekloginslowdns cekss cekssh cektr cekvless cekws change-color clearcache clearlog delexp delexpslowdns delhy delss delssh delslowdns deltr delvless delws fixcert cek-udp fix-haproxy limitspeed lock m-hy m-sshws m-slowdns ns-slowdns-display m-ssws m-system m-trojan m-vless m-vmess member memberslowdns menu menu-backup ns-slowdns pasangdomain prot renewhy renewss renewssh renewslowdns renewtr renewvless renewws restart restore restore-backup run sdo speedtest tendang tendangslowdns killuser lockxray editpass trial trialhy trialss trialtr trialvless trialws trialslowdns udepe ui-theme unlock update-menu web-accounts xp fixweb ns-cert-lib ns-nat-ports ns-onering-link telegram backup-otomatis cek-sertifikat limit-login laporan-bandwidth update-script"
+# Helper media -> /usr/local/sbin, unit media -> /etc/systemd/system.
+HELPER_FILES="ns-telegram ns-backup-run ns-cert-check ns-limit-login"
+UNIT_FILES="ns-security.service ns-security.timer ns-limit-login.service ns-limit-login.timer ns-backup.service ns-backup.timer ns-cert.service ns-cert.timer"
+
+R="\e[1;31m"; G="\e[92;1m"; Y="\e[1;33m"; C="\e[36m"; W="\e[37;1m"; NC="\e[0m"
+COLOR_CONF="/etc/autoscript-vip/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+
+YES=0; DRY_RUN=0; FORCE_PARTIAL=0; RETURN_MENU=0
+for a in "$@"; do case "$a" in
+    -y|--yes) YES=1 ;;
+    --dry-run) DRY_RUN=1 ;;
+    --force-partial) FORCE_PARTIAL=1 ;;
+    --menu) RETURN_MENU=1 ;;
+    -h|--help)
+        echo "Pemakaian: update-script [--yes] [--dry-run] [--force-partial] [--menu]"
+        echo "  --yes           tanpa konfirmasi"
+        echo "  --dry-run       unduh + cek sintaks saja, tidak memasang"
+        echo "  --force-partial pasang yang berhasil walau ada yang gagal"
+        echo "  --menu          kembali ke menu utama setelah selesai"
+        exit 0 ;;
+    *) echo -e "${R}Argumen tidak dikenal: $a${NC}"; exit 2 ;;
+esac; done
+
+[[ $EUID -eq 0 ]] || { echo -e "${R}Harus root.${NC}"; exit 1; }
+command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 \
+    || { echo -e "${R}curl/wget tidak ditemukan.${NC}"; exit 1; }
+
+# Satu update dalam satu waktu.
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"/run/ns-update-script.lock" 2>/dev/null || true
+    flock -n 9 2>/dev/null || { echo -e "${R}Update lain sedang berjalan.${NC}"; exit 1; }
+fi
+
+echo -e "${Y}──────────────────────────────────────────${NC}"
+echo -e "        ${W}NS TUNNELING · UPDATE SCRIPT${NC}"
+echo -e "${Y}──────────────────────────────────────────${NC}"
+echo -e "Sumber : $BASE"
+echo -e "Tujuan : $SBIN_DIR (menu+helper), $SYSTEMD_DIR (unit)"
+[[ $DRY_RUN -eq 1 ]] && echo -e "${Y}Mode dry-run: tidak ada file yang dipasang.${NC}"
+if [[ $YES -eq 0 && -t 0 ]]; then
+    read -rp "Lanjutkan update? [y/N]: " jawab || jawab=""
+    [[ "$jawab" =~ ^[Yy]$ ]] || { echo "Dibatalkan."; exit 0; }
+fi
+
+STAGE_DIR="$(mktemp -d /tmp/ns-update-script.XXXXXX)" || exit 1
+trap 'rm -rf "$STAGE_DIR"' EXIT
+mkdir -p "$STAGE_DIR/menu" "$STAGE_DIR/media"
+
+download() { # $1=url $2=tujuan-staging
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 15 --max-time 60 -o "$2" "$1" 2>/dev/null
+    else
+        wget -q -T 60 -O "$2" "$1" 2>/dev/null
+    fi
+}
+check_script() { # file script: tidak kosong, shebang shell, bash -n lolos
+    [[ -s "$1" ]] || return 1
+    head -n1 "$1" | grep -qE '^#!.*(bash|sh)([[:space:]]|$)' || return 1
+    bash -n "$1" 2>/dev/null
+}
+check_unit() { # file unit: tidak kosong dan punya section systemd
+    [[ -s "$1" ]] && grep -q '^\[Unit\]' "$1" \
+        && grep -qE '^\[(Service|Timer)\]' "$1"
+}
+
+FAILED=""; OK_COUNT=0; TOTAL=0
+fetch_all() { # $1=daftar $2=subdir-repo $3=jenis(script|unit)
+    local f
+    for f in $1; do
+        TOTAL=$((TOTAL+1))
+        printf '\r  Mengunduh %s/%s ...' "$2" "$f"
+        if ! download "${BASE}$2/$f" "$STAGE_DIR/$2/$f"; then
+            FAILED="$FAILED $2/$f(unduh)"; rm -f "$STAGE_DIR/$2/$f"; continue
+        fi
+        if [[ "$3" == "unit" ]]; then
+            check_unit "$STAGE_DIR/$2/$f" || { FAILED="$FAILED $2/$f(unit)"; continue; }
+        else
+            check_script "$STAGE_DIR/$2/$f" || { FAILED="$FAILED $2/$f(sintaks)"; continue; }
+        fi
+        OK_COUNT=$((OK_COUNT+1))
+    done
+    printf '\r%-60s\r' ""
+}
+fetch_all "$MENU_FILES" menu script
+fetch_all "$HELPER_FILES" media script
+fetch_all "$UNIT_FILES" media unit
+
+echo -e "Terunduh & lolos cek: ${G}$OK_COUNT${NC}/$TOTAL"
+if [[ -n "$FAILED" ]]; then
+    echo -e "${R}Gagal:$FAILED${NC}"
+    if [[ $FORCE_PARTIAL -eq 0 ]]; then
+        echo -e "${R}Update dibatalkan; tidak ada file yang diubah.${NC}"
+        echo -e "Perbaiki sumber di atas, atau jalankan ulang dengan --force-partial."
+        exit 1
+    fi
+    echo -e "${Y}--force-partial: hanya file yang lolos cek yang dipasang.${NC}"
+fi
+if [[ $DRY_RUN -eq 1 ]]; then
+    echo -e "${G}Dry-run selesai; semua file yang terunduh lolos cek.${NC}"
+    [[ -z "$FAILED" ]] && exit 0 || exit 1
+fi
+
+# Cadangkan versi lama sebelum memasang apa pun.
+BACKUP_DIR="$BACKUP_ROOT/backup-menu-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BACKUP_DIR/sbin" "$BACKUP_DIR/systemd" || {
+    echo -e "${R}Gagal membuat direktori backup $BACKUP_DIR${NC}"; exit 1; }
+chmod 700 "$BACKUP_DIR" 2>/dev/null || true
+{
+    echo "Backup sebelum update-script $(date '+%F %T')"
+    echo "Sumber: $BASE"
+} > "$BACKUP_DIR/MANIFEST.txt"
+backup_one() { # $1=file-tujuan $2=subdir-backup
+    if [[ -e "$1" ]]; then
+        cp -a "$1" "$BACKUP_DIR/$2/$(basename "$1")" 2>/dev/null \
+            && echo "ada: $1" >> "$BACKUP_DIR/MANIFEST.txt" \
+            || echo "GAGAL backup: $1" >> "$BACKUP_DIR/MANIFEST.txt"
+    else
+        echo "belum-ada: $1" >> "$BACKUP_DIR/MANIFEST.txt"
+    fi
+}
+for f in $MENU_FILES $HELPER_FILES; do backup_one "$SBIN_DIR/$f" sbin; done
+for f in $UNIT_FILES; do backup_one "$SYSTEMD_DIR/$f" systemd; done
+echo -e "Backup versi lama: ${C}$BACKUP_DIR${NC}"
+
+mkdir -p "$SBIN_DIR" "$SYSTEMD_DIR"
+INSTALLED=""; INSTALL_FAILED=""
+install_one() { # $1=file-staging $2=file-tujuan $3=mode ; atomik tmp+mv
+    local tmp
+    [[ -s "$1" ]] || return 1
+    tmp="$(mktemp "$(dirname "$2")/.ns-update.XXXXXX")" || return 1
+    if cp -f "$1" "$tmp" && chmod "$3" "$tmp" && mv -f "$tmp" "$2"; then
+        INSTALLED="$INSTALLED $(basename "$2")"
+        return 0
+    fi
+    rm -f "$tmp"
+    INSTALL_FAILED="$INSTALL_FAILED $(basename "$2")"
+    return 1
+}
+mode_for() { # ns-cert-lib adalah library yang di-source, bukan dieksekusi
+    if [[ "$1" == "ns-cert-lib" ]]; then echo 644; else echo 755; fi
+}
+# Semua file dulu; update-script & menu paling akhir (sedang berjalan).
+for f in $MENU_FILES; do
+    [[ "$f" == "update-script" || "$f" == "menu" ]] && continue
+    [[ -s "$STAGE_DIR/menu/$f" ]] && install_one "$STAGE_DIR/menu/$f" "$SBIN_DIR/$f" "$(mode_for "$f")"
+done
+for f in $HELPER_FILES; do
+    [[ -s "$STAGE_DIR/media/$f" ]] && install_one "$STAGE_DIR/media/$f" "$SBIN_DIR/$f" 755
+done
+for f in $UNIT_FILES; do
+    [[ -s "$STAGE_DIR/media/$f" ]] && install_one "$STAGE_DIR/media/$f" "$SYSTEMD_DIR/$f" 644
+done
+for f in menu update-script; do
+    [[ -s "$STAGE_DIR/menu/$f" ]] && install_one "$STAGE_DIR/menu/$f" "$SBIN_DIR/$f" 755
+done
+
+if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    # Timer yang sudah aktif di-restart agar unit baru terbaca;
+    # timer nonaktif dibiarkan nonaktif (update tidak mengubah status).
+    for t in ns-security.timer ns-limit-login.timer ns-backup.timer ns-cert.timer; do
+        if systemctl is-active --quiet "$t" 2>/dev/null; then
+            systemctl restart "$t" >/dev/null 2>&1 || true
+        fi
+    done
+fi
+
+echo -e "${Y}──────────────────────────────────────────${NC}"
+# shellcheck disable=SC2086
+set -- $INSTALLED
+echo -e "${G}Berhasil dipasang: $# file${NC}"
+echo -e " $INSTALLED" | fold -s -w 76 | sed 's/^/  /'
+if [[ -n "$FAILED" || -n "$INSTALL_FAILED" ]]; then
+    [[ -n "$FAILED" ]] && echo -e "${R}Gagal unduh/cek:$FAILED${NC}"
+    [[ -n "$INSTALL_FAILED" ]] && echo -e "${R}Gagal pasang:$INSTALL_FAILED${NC}"
+    echo -e "${Y}Rollback: salin kembali dari $BACKUP_DIR/{sbin,systemd}${NC}"
+    exit 1
+fi
+echo -e "${G}Update script selesai tanpa kegagalan.${NC}"
+echo -e "Rollback bila perlu: salin kembali dari $BACKUP_DIR/{sbin,systemd}"
+if [[ $RETURN_MENU -eq 1 ]] && command -v menu >/dev/null 2>&1; then
+    exec menu
+fi
+exit 0
