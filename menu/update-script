@@ -67,7 +67,7 @@ fi
 
 STAGE_DIR="$(mktemp -d /tmp/ns-update-script.XXXXXX)" || exit 1
 trap 'rm -rf "$STAGE_DIR"' EXIT
-mkdir -p "$STAGE_DIR/menu" "$STAGE_DIR/media" "$STAGE_DIR/slowdns-merged"
+mkdir -p "$STAGE_DIR/menu" "$STAGE_DIR/media" "$STAGE_DIR/slowdns-merged" "$STAGE_DIR/nsdns"
 
 download() { # $1=url $2=tujuan-staging
     if command -v curl >/dev/null 2>&1; then
@@ -120,6 +120,15 @@ fetch_all "slowdns.service slowdns-hc.service slowdns-rules.service" slowdns-mer
 # ns-udpgw (python, /usr/local/bin): dulu tidak ikut update, jadi
 # perbaikan protokol UDPGW tidak pernah sampai ke VPS.
 fetch_all "ns-udpgw" media python
+# Binary NSDNS server cepat (batch EDNS besar)
+for f in nsdns-server nsdns-server-arm64; do
+    TOTAL=$((TOTAL+1))
+    if download "${BASE}nsdns/$f" "$STAGE_DIR/nsdns/$f" && [[ -s "$STAGE_DIR/nsdns/$f" ]]; then
+        OK_COUNT=$((OK_COUNT+1))
+    else
+        FAILED="$FAILED nsdns/$f(unduh)"
+    fi
+done
 # Binary dnstt accept-payload 1FTunnel + SHA256SUMS
 for f in dnstt-server-linux-amd64 dnstt-server-linux-arm64 SHA256SUMS; do
     TOTAL=$((TOTAL+1))
@@ -211,6 +220,13 @@ for f in dnstt-server-linux-amd64 dnstt-server-linux-arm64; do
     [[ -s "$STAGE_DIR/slowdns-merged/$f" ]] && install_one "$STAGE_DIR/slowdns-merged/$f" "$MERGED_LIB/$f" 755
 done
 [[ -s "$STAGE_DIR/slowdns-merged/SHA256SUMS" ]] && install_one "$STAGE_DIR/slowdns-merged/SHA256SUMS" "$MERGED_LIB/SHA256SUMS" 644
+# Pasang NSDNS server baru + restart bila terpasang
+case "$(uname -m)" in aarch64|arm64) NSDNS_NEW=nsdns-server-arm64;; *) NSDNS_NEW=nsdns-server;; esac
+if [[ -s "$STAGE_DIR/nsdns/$NSDNS_NEW" && -d /opt/nsdns ]]; then
+    install_one "$STAGE_DIR/nsdns/$NSDNS_NEW" "/opt/nsdns/nsdns-server" 755
+    systemctl restart nsdns.service >/dev/null 2>&1 || true
+    echo -e "${G}NSDNS server terupdate & restart.${NC}"
+fi
 mkdir -p /usr/local/bin 2>/dev/null || true
 [[ -s "$STAGE_DIR/media/ns-udpgw" ]] && install_one "$STAGE_DIR/media/ns-udpgw" "/usr/local/bin/ns-udpgw" 755
 # SlowDNS merged sudah terpasang: jalankan installer barunya supaya
