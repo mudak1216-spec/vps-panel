@@ -44,7 +44,7 @@ EOF
 
 clear
 echo -e "${Y}┌──────────────────────────────────────────────────────────────┐${NC}"
-echo -e "${Y}│${NC}                      ${W}NS TUNNELING VIP v85${NC}                  ${Y}│${NC}"
+echo -e "${Y}│${NC}                      ${W}NS TUNNELING VIP v86${NC}                  ${Y}│${NC}"
 echo -e "${Y}└──────────────────────────────────────────────────────────────┘${NC}"
 
 if [ "${EUID}" -ne 0 ]; then
@@ -272,6 +272,327 @@ load_installer_domains() {
     done < "$f"
 }
 
+# --- Auto-pointing Cloudflare di alur domain (v86) ---------------------
+# Kredensial Cloudflare diminta tersembunyi dan OPSIONAL: pilihan
+# 1) API Token (izin Zone.DNS Edit, disarankan) atau 2) Email +
+# Global API Key (akses PENUH akun, ada peringatan di layar).
+# Enter/kosong = pointing manual. Kredensial tidak dicetak/di-log dan tidak
+# disimpan ke disk, kecuali user menyetujui penyimpanan ke
+# /etc/ns-panel/cloudflare.conf (0600). Kegagalan Cloudflare TIDAK
+# menggagalkan instalasi: record yang gagal dilaporkan + instruksi
+# manual ditampilkan, instalasi lanjut.
+CF_API_BASE="${CF_API_BASE:-https://api.cloudflare.com/client/v4}"
+CF_LAST_ERROR=""
+
+cf_json_success() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import json,sys
+try: sys.exit(0 if json.load(sys.stdin).get("success") is True else 1)
+except Exception: sys.exit(1)' <<<"$1" 2>/dev/null
+        return $?
+    fi
+    grep -qE '"success"[[:space:]]*:[[:space:]]*true' <<<"$1"
+}
+cf_json_ids() { # semua .result[].id, satu per baris
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import json,sys
+try:
+    for r in json.load(sys.stdin).get("result") or []:
+        if isinstance(r, dict) and r.get("id"): print(r["id"])
+except Exception: pass' <<<"$1" 2>/dev/null
+        return 0
+    fi
+    if command -v jq >/dev/null 2>&1; then
+        jq -r '.result[]? | .id // empty' <<<"$1" 2>/dev/null || true
+        return 0
+    fi
+    grep -oE '"id"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$1" \
+        | sed -E 's/.*"id"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/' || true
+}
+cf_json_error() {
+    local out=""
+    if command -v python3 >/dev/null 2>&1; then
+        out="$(python3 -c 'import json,sys
+try:
+    errs = json.load(sys.stdin).get("errors") or []
+    print(errs[0].get("message","") if errs else "")
+except Exception: print("")' <<<"$1" 2>/dev/null || true)"
+    fi
+    if [[ -z "$out" ]]; then
+        out="$(grep -oE '"message"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$1" | head -n1 \
+            | sed -E 's/.*"message"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/' || true)"
+    fi
+    printf '%s' "$out"
+}
+cf_api() { # $1=method $2=path $3=data-json (opsional); kredensial hanya di header
+    local method="$1" path="$2" data="${3:-}"
+    local -a hdr=( -H "Content-Type: application/json" )
+    if [[ "${CF_AUTH_MODE:-token}" == "key" ]]; then
+        hdr+=( -H "X-Auth-Email: $CF_EMAIL" -H "X-Auth-Key: $CF_API_KEY" )
+    else
+        hdr+=( -H "Authorization: Bearer $CF_API_TOKEN" )
+    fi
+    if [[ -n "$data" ]]; then
+        curl -sS --max-time 30 --retry 1 -X "$method" "${hdr[@]}" \
+            --data "$data" "$CF_API_BASE$path" 2>/dev/null
+    else
+        curl -sS --max-time 30 --retry 1 -X "$method" "${hdr[@]}" \
+            "$CF_API_BASE$path" 2>/dev/null
+    fi
+}
+# Zona untuk sebuah nama: coba nama penuh lalu suffix yang makin pendek
+# (vip.example.co.id -> example.co.id -> co.id) sampai API menemukan
+# zona aktif. Hasil di-cache per nama di array asosiatif pemanggil
+# lewat variabel global CF_ZONE_ID_RESULT/CF_ZONE_NAME_RESULT.
+cf_zone_for_name() { # $1=nama host
+    local cand="${1,,}" orig="${1,,}"
+    CF_ZONE_ID_RESULT=""; CF_ZONE_NAME_RESULT=""
+    while [[ "$cand" == *.* ]]; do
+        if [[ -n "${CF_ZONE_CACHE[$cand]:-}" ]]; then
+            CF_ZONE_ID_RESULT="${CF_ZONE_CACHE[$cand]}"
+            CF_ZONE_NAME_RESULT="$cand"
+            return 0
+        fi
+        local body zid
+        body="$(cf_api GET "/zones?name=$cand&status=active" || true)"
+        if [[ -n "$body" ]] && cf_json_success "$body"; then
+            zid="$(cf_json_ids "$body" | head -n1)"
+            if [[ -n "$zid" ]]; then
+                CF_ZONE_CACHE["$cand"]="$zid"
+                CF_ZONE_CACHE["$orig"]="$zid"
+                CF_ZONE_ID_RESULT="$zid"
+                CF_ZONE_NAME_RESULT="$cand"
+                return 0
+            fi
+        elif [[ -n "$body" ]]; then
+            CF_LAST_ERROR="$(cf_json_error "$body")"
+        else
+            CF_LAST_ERROR="tidak ada jawaban dari API Cloudflare (jaringan/timeout)"
+        fi
+        cand="${cand#*.}"
+    done
+    return 1
+}
+cf_upsert_record() { # $1=tipe $2=nama $3=content
+    local type="$1" name="${2,,}" content="${3,,}" data body ids id ok=1
+    CF_LAST_ERROR=""
+    if ! cf_zone_for_name "$name"; then
+        [[ -n "$CF_LAST_ERROR" ]] || CF_LAST_ERROR="zona Cloudflare untuk $name tidak ditemukan (token tidak punya akses?)"
+        return 1
+    fi
+    if [[ "$type" == "NS" ]]; then
+        data="{\"type\":\"NS\",\"name\":\"$name\",\"content\":\"$content\",\"ttl\":1}"
+    else
+        data="{\"type\":\"A\",\"name\":\"$name\",\"content\":\"$content\",\"ttl\":1,\"proxied\":false}"
+    fi
+    body="$(cf_api GET "/zones/$CF_ZONE_ID_RESULT/dns_records?type=$type&name=$name&per_page=100" || true)"
+    if [[ -z "$body" ]] || ! cf_json_success "$body"; then
+        CF_LAST_ERROR="$(cf_json_error "$body")"
+        [[ -n "$CF_LAST_ERROR" ]] || CF_LAST_ERROR="gagal membaca record $type $name dari API"
+        return 1
+    fi
+    ids="$(cf_json_ids "$body")"
+    if [[ -n "$ids" ]]; then
+        # Semua record sejenis+senama diperbarui (duplikat IP lama
+        # membuat resolusi/validasi kadang pergi ke alamat lama).
+        while IFS= read -r id; do
+            [[ -n "$id" ]] || continue
+            body="$(cf_api PUT "/zones/$CF_ZONE_ID_RESULT/dns_records/$id" "$data" || true)"
+            if ! cf_json_success "$body"; then
+                ok=0
+                CF_LAST_ERROR="$(cf_json_error "$body")"
+            fi
+        done <<<"$ids"
+        [[ "$ok" == "1" ]] && return 0
+        [[ -n "$CF_LAST_ERROR" ]] || CF_LAST_ERROR="gagal memperbarui record $type $name"
+        return 1
+    fi
+    body="$(cf_api POST "/zones/$CF_ZONE_ID_RESULT/dns_records" "$data" || true)"
+    if cf_json_success "$body"; then
+        return 0
+    fi
+    CF_LAST_ERROR="$(cf_json_error "$body")"
+    [[ -n "$CF_LAST_ERROR" ]] || CF_LAST_ERROR="gagal membuat record $type $name"
+    return 1
+}
+cf_manual_instructions() { # $1=ip
+    echo -e "${Y} Pointing manual di panel DNS (Cloudflare: proxy DNS only / awan abu-abu):${NC}"
+    echo "   A   $DOMAIN_VIP -> $1"
+    local _ns
+    for _ns in "${NS_TUNNEL:-}" "${NS_HC:-}" "${NS_XRAY:-}"; do
+        [[ -n "$_ns" ]] || continue
+        echo "   A   $_ns -> $1"
+        echo "   NS  $_ns -> $DOMAIN_VIP"
+    done
+    [[ -n "${NS_NSDNS:-}" ]] && echo "   NS  $NS_NSDNS -> $DOMAIN_VIP"
+}
+# Tawarkan + jalankan auto-pointing. $1 = tty untuk prompt (boleh kosong).
+# Selalu return 0: kegagalan DNS tidak boleh menggagalkan instalasi.
+cloudflare_autopoint() {
+    local tty_in="${1:-}" token="" email="" apikey="" cred_source="" ip="" save_ans="" choice=""
+    [[ -n "${DOMAIN_VIP:-}" ]] || return 0
+    ip="$(printf '%s' "${IP:-}" | tr -d '[:space:]')"
+    if [[ ! "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        ip="$(curl -4 -fsS --max-time 10 https://ipv4.icanhazip.com 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
+    if [[ ! "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    fi
+    # Kredensial: env > file tersimpan (persetujuan instalasi
+    # sebelumnya) > prompt pilihan metode. Dua metode didukung:
+    # token (Bearer) dan email + Global API Key (X-Auth-*).
+    token="$(printf '%s' "${CF_API_TOKEN:-${CLOUDFLARE_API_TOKEN:-}}" | tr -d '[:space:]')"
+    email="$(printf '%s' "${CF_EMAIL:-${CLOUDFLARE_EMAIL:-}}" | tr -d '[:space:]')"
+    apikey="$(printf '%s' "${CF_API_KEY:-${CLOUDFLARE_API_KEY:-}}" | tr -d '[:space:]')"
+    if [[ -n "$email" && -n "$apikey" && "${CF_AUTH_MODE:-}" == "key" ]]; then
+        cred_source="env"
+    elif [[ -n "$token" ]]; then
+        CF_AUTH_MODE="token"; cred_source="env"
+    elif [[ -n "$email" && -n "$apikey" ]]; then
+        CF_AUTH_MODE="key"; cred_source="env"
+    fi
+    if [[ -z "$cred_source" && -r /etc/ns-panel/cloudflare.conf ]]; then
+        token="$(sed -n 's/^CF_API_TOKEN=//p' /etc/ns-panel/cloudflare.conf | head -n1 | tr -d '[:space:]')"
+        email="$(sed -n 's/^CF_EMAIL=//p' /etc/ns-panel/cloudflare.conf | head -n1 | tr -d '[:space:]')"
+        apikey="$(sed -n 's/^CF_API_KEY=//p' /etc/ns-panel/cloudflare.conf | head -n1 | tr -d '[:space:]')"
+        if [[ -n "$email" && -n "$apikey" ]]; then
+            CF_AUTH_MODE="key"; cred_source="tersimpan"
+        elif [[ -n "$token" ]]; then
+            CF_AUTH_MODE="token"; cred_source="tersimpan"
+        fi
+    fi
+    if [[ -z "$cred_source" ]]; then
+        if [[ ! -t 0 && -z "$tty_in" ]]; then
+            echo -e "${Y} Auto-pointing Cloudflare dilewati (non-interaktif, kredensial tidak ada).${NC}"
+            cf_manual_instructions "${ip:-IP-VPS}"
+            return 0
+        fi
+        echo ""
+        echo -e "${G}Auto-pointing Cloudflare (opsional):${NC}"
+        echo "  1) API Token (izin Zone.DNS Edit, disarankan)"
+        echo "  2) Email + Global API Key (akses PENUH akun Cloudflare)"
+        echo "  Enter/kosong = pointing manual. Kredensial tidak ditampilkan"
+        echo "  dan tidak disimpan kecuali Anda menyetujui."
+        if [[ -t 0 ]]; then
+            read -rp "  Pilihan metode [Enter=manual]: " choice || choice=""
+        else
+            read -rp "  Pilihan metode [Enter=manual]: " choice < "$tty_in" || choice=""
+        fi
+        choice="$(printf '%s' "$choice" | tr -d '[:space:]')"
+        case "$choice" in
+            1)
+                if [[ -t 0 ]]; then
+                    read -rsp "  API Token Cloudflare: " token || token=""
+                else
+                    read -rsp "  API Token Cloudflare: " token < "$tty_in" || token=""
+                fi
+                echo ""
+                token="$(printf '%s' "$token" | tr -d '[:space:]')"
+                if [[ -z "$token" ]]; then
+                    echo -e "${Y} Token kosong; pointing manual dipilih.${NC}"
+                    cf_manual_instructions "${ip:-IP-VPS}"
+                    return 0
+                fi
+                CF_AUTH_MODE="token"; cred_source="prompt"
+                ;;
+            2)
+                echo -e "${Y}  PERINGATAN: Global API Key memberi akses PENUH ke akun Cloudflare Anda.${NC}"
+                echo -e "${Y}  Jangan bagikan ke siapa pun. API Token terbatas lebih aman.${NC}"
+                if [[ -t 0 ]]; then
+                    read -rp "  Email Cloudflare: " email || email=""
+                    read -rsp "  Global API Key: " apikey || apikey=""
+                else
+                    read -rp "  Email Cloudflare: " email < "$tty_in" || email=""
+                    read -rsp "  Global API Key: " apikey < "$tty_in" || apikey=""
+                fi
+                echo ""
+                email="$(printf '%s' "$email" | tr -d '[:space:]')"
+                apikey="$(printf '%s' "$apikey" | tr -d '[:space:]')"
+                if [[ -z "$email" || -z "$apikey" ]]; then
+                    echo -e "${Y} Email/Global API Key kosong; pointing manual dipilih.${NC}"
+                    cf_manual_instructions "${ip:-IP-VPS}"
+                    return 0
+                fi
+                CF_AUTH_MODE="key"; cred_source="prompt"
+                ;;
+            *)
+                echo -e "${Y} Pointing manual dipilih.${NC}"
+                cf_manual_instructions "${ip:-IP-VPS}"
+                return 0
+                ;;
+        esac
+    fi
+    if [[ ! "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo -e "${Y} IP publik VPS tidak terdeteksi; auto-pointing dilewati.${NC}"
+        cf_manual_instructions "IP-VPS"
+        return 0
+    fi
+    # Ekspor agar tahap auto-point SlowDNS/NSDNS di akhir instalasi
+    # memakai kredensial yang sama (idempoten) tanpa prompt kedua.
+    CF_API_TOKEN="$token"; CF_EMAIL="$email"; CF_API_KEY="$apikey"
+    export CF_API_TOKEN CF_EMAIL CF_API_KEY CF_AUTH_MODE
+    declare -gA CF_ZONE_CACHE=()
+    echo -e "${G} Auto-pointing Cloudflare untuk $DOMAIN_VIP -> $ip ...${NC}"
+    local ok=0 fail_n=0 _ns
+    if cf_upsert_record A "$DOMAIN_VIP" "$ip"; then
+        ok=$((ok+1)); echo -e "${G}  [OK] A   $DOMAIN_VIP -> $ip (DNS only)${NC}"
+    else
+        fail_n=$((fail_n+1)); echo -e "${R}  [GAGAL] A   $DOMAIN_VIP -> $ip: ${CF_LAST_ERROR:-tidak diketahui}${NC}"
+    fi
+    for _ns in "${NS_TUNNEL:-}" "${NS_HC:-}" "${NS_XRAY:-}"; do
+        [[ -n "$_ns" ]] || continue
+        if cf_upsert_record A "$_ns" "$ip"; then
+            ok=$((ok+1)); echo -e "${G}  [OK] A   $_ns -> $ip (DNS only)${NC}"
+        else
+            fail_n=$((fail_n+1)); echo -e "${R}  [GAGAL] A   $_ns -> $ip: ${CF_LAST_ERROR:-tidak diketahui}${NC}"
+        fi
+        if cf_upsert_record NS "$_ns" "$DOMAIN_VIP"; then
+            ok=$((ok+1)); echo -e "${G}  [OK] NS  $_ns -> $DOMAIN_VIP${NC}"
+        else
+            fail_n=$((fail_n+1)); echo -e "${R}  [GAGAL] NS  $_ns -> $DOMAIN_VIP: ${CF_LAST_ERROR:-tidak diketahui}${NC}"
+        fi
+    done
+    if [[ -n "${NS_NSDNS:-}" ]]; then
+        if cf_upsert_record NS "$NS_NSDNS" "$DOMAIN_VIP"; then
+            ok=$((ok+1)); echo -e "${G}  [OK] NS  $NS_NSDNS -> $DOMAIN_VIP${NC}"
+        else
+            fail_n=$((fail_n+1)); echo -e "${R}  [GAGAL] NS  $NS_NSDNS -> $DOMAIN_VIP: ${CF_LAST_ERROR:-tidak diketahui}${NC}"
+        fi
+    fi
+    echo " Auto-pointing selesai: $ok berhasil, $fail_n gagal."
+    if (( fail_n > 0 )); then
+        echo -e "${Y} Instalasi tetap dilanjutkan. Buat/perbaiki record yang gagal secara manual:${NC}"
+        cf_manual_instructions "$ip"
+    else
+        echo -e "${G} Semua record dibuat. Tunggu propagasi DNS 1-5 menit.${NC}"
+    fi
+    # Simpan kredensial hanya atas persetujuan eksplisit (untuk update nanti).
+    if [[ "$cred_source" == "prompt" ]] && { [[ -t 0 ]] || [[ -n "$tty_in" ]]; }; then
+        if [[ -t 0 ]]; then
+            read -rp "  Simpan kredensial ke /etc/ns-panel/cloudflare.conf (0600) untuk update berikutnya? [y/N]: " save_ans || save_ans=""
+        else
+            read -rp "  Simpan kredensial ke /etc/ns-panel/cloudflare.conf (0600) untuk update berikutnya? [y/N]: " save_ans < "$tty_in" || save_ans=""
+        fi
+        save_ans="$(printf '%s' "$save_ans" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+        if [[ "$save_ans" == "y" || "$save_ans" == "ya" ]]; then
+            if install -d -o root -g root -m 0700 /etc/ns-panel 2>/dev/null \
+                && ( umask 077; { printf 'CF_AUTH_MODE=%s\n' "$CF_AUTH_MODE"; \
+                        [[ "$CF_AUTH_MODE" == "key" ]] && printf 'CF_EMAIL=%s\nCF_API_KEY=%s\n' "$email" "$apikey"; \
+                        [[ "$CF_AUTH_MODE" == "token" ]] && printf 'CF_API_TOKEN=%s\n' "$token"; \
+                    } > /etc/ns-panel/cloudflare.conf ) \
+                && chmod 0600 /etc/ns-panel/cloudflare.conf; then
+                echo -e "${G} Kredensial tersimpan (0600, root saja).${NC}"
+            else
+                echo -e "${Y} Kredensial gagal disimpan; instalasi tetap dilanjutkan.${NC}"
+            fi
+        else
+            echo " Kredensial tidak disimpan."
+        fi
+    fi
+    unset token apikey
+    return 0
+}
+
 input_domain_ns() {
     clear
     echo -e "${Y}┌──────────────────────────────────────────┐${NC}"
@@ -430,6 +751,7 @@ input_domain_ns() {
         validate_domains || exit 1
         NS_SKIP_SETUP=1
         echo -e "${Y} Mode domain utama saja: SlowDNS dilewati, bisa diatur nanti dari menu [05].${NC}"
+        cloudflare_autopoint "$tty_in"
         pasang_domain
         return 0
     fi
@@ -444,7 +766,7 @@ input_domain_ns() {
         NS_HC="ns2.$DOMAIN_VIP"
         NS_XRAY="ns3.$DOMAIN_VIP"
         echo -e "${Y} NS otomatis: $NS_TUNNEL, $NS_HC, $NS_XRAY${NC}"
-        echo -e "${Y} PENTING: buat record NS/A untuk ns1, ns2, ns3 di DNS provider domain Anda, mengarah ke IP VPS ini (${IP:-IP VPS}), agar SlowDNS berfungsi.${NC}"
+        echo -e "${Y} Record A/NS ns1, ns2, ns3 bisa dibuat otomatis lewat Cloudflare di langkah berikutnya, atau manual di DNS provider mengarah ke IP VPS ini (${IP:-IP VPS}).${NC}"
     fi
     # NS: ketiga-tiganya wajib bila SlowDNS dipasang; ketiganya kosong =
     # lewati SlowDNS (atur nanti lewat menu [05] opsi 10).
@@ -474,6 +796,7 @@ input_domain_ns() {
             else
                 echo -e "${Y} NS SlowDNS dilewati. Anda dapat mengaturnya nanti melalui menu [05].${NC}"
             fi
+            cloudflare_autopoint "$tty_in"
             pasang_domain
             return 0
         fi
@@ -507,6 +830,7 @@ input_domain_ns() {
         fi
     fi
     echo ""
+    cloudflare_autopoint "$tty_in"
     pasang_domain
 }
 input_domain_ns
