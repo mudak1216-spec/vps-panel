@@ -44,7 +44,7 @@ EOF
 
 clear
 echo -e "${Y}┌──────────────────────────────────────────────────────────────┐${NC}"
-echo -e "${Y}│${NC}                      ${W}NS TUNNELING VIP v82${NC}                  ${Y}│${NC}"
+echo -e "${Y}│${NC}                      ${W}NS TUNNELING VIP v83${NC}                  ${Y}│${NC}"
 echo -e "${Y}└──────────────────────────────────────────────────────────────┘${NC}"
 
 if [ "${EUID}" -ne 0 ]; then
@@ -1583,6 +1583,14 @@ print_install "Memasang SSHD"
 cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.bak-v82 2>/dev/null || true
 fetch_file "media/sshd" "/etc/ssh/sshd_config" >/dev/null 2>&1
 chmod 600 /etc/ssh/sshd_config
+# Root hanya key (prohibit-password). Bila root belum punya key,
+# jangan kunci diri sendiri: longgarkan + peringatkan keras.
+if [[ ! -s /root/.ssh/authorized_keys ]]; then
+  sed -i 's/^PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+  echo -e "${Y} PERINGATAN: root belum punya SSH key, login password root sementara diizinkan. Pasang key lalu ubah PermitRootLogin prohibit-password.${NC}"
+fi
+chmod 440 /etc/sudoers 2>/dev/null || true
+chmod 440 /etc/sudoers.d/* 2>/dev/null || true
 if sshd -t 2>/dev/null; then
   /etc/init.d/ssh restart || systemctl restart ssh || true
 else
@@ -1830,6 +1838,32 @@ print_install "Menginstall SSH WS Bridge (Enhanced + OneRing)"
 print_success "SSH WS Bridge OneRing"
 }
 
+function ins_security(){
+clear
+print_install "Memasang Watchdog Keamanan"
+fetch_file "menu/cek-keamanan" "/usr/local/sbin/cek-keamanan" >/dev/null 2>&1 || true
+fetch_file "menu/cek-keamanan" "/usr/local/sbin/ns-security" >/dev/null 2>&1 || true
+chmod 700 /usr/local/sbin/cek-keamanan /usr/local/sbin/ns-security 2>/dev/null || true
+fetch_file "media/ns-security.service" "/etc/systemd/system/ns-security.service" >/dev/null 2>&1 || true
+fetch_file "media/ns-security.timer" "/etc/systemd/system/ns-security.timer" >/dev/null 2>&1 || true
+mkdir -p /etc/ns-panel/security-baseline /etc/ns-panel/security-quarantine
+chmod 700 /etc/ns-panel/security-baseline /etc/ns-panel/security-quarantine
+touch /var/log/ns-security.log; chmod 600 /var/log/ns-security.log
+cat >/etc/logrotate.d/ns-security <<'EOF'
+/var/log/ns-security.log {
+    weekly
+    rotate 8
+    compress
+    missingok
+    notifempty
+    create 600 root root
+}
+EOF
+systemctl daemon-reload >/dev/null 2>&1 || true
+systemctl enable --now ns-security.timer >/dev/null 2>&1 || true
+print_success "Watchdog Keamanan (cek tiap 15 menit)"
+}
+
 function ins_restart(){
 clear
 print_install "Restarting  All Packet"
@@ -1867,7 +1901,7 @@ function menu(){
     clear
     print_install "Memasang Menu Packet"
     mkdir -p /usr/local/sbin
-    MENU_FILES="addhost addhy addss addssh addslowdns addtr addvless addws edit-quota autobackup autokill autoreboot backup bw cekakun cekhy ceklim ceklimslowdns cekloginslowdns cekss cekssh cektr cekvless cekws change-color clearcache clearlog delexp delexpslowdns delhy delss delssh delslowdns deltr delvless delws fixcert fixweb ns-cert-lib ns-nat-ports ns-onering-link cek-udp fix-haproxy limitspeed lock m-hy m-sshws m-slowdns ns-slowdns-display m-ssws m-system m-trojan m-vless m-vmess member memberslowdns menu menu-backup ns-slowdns pasangdomain prot renewhy renewss renewssh renewslowdns renewtr renewvless renewws restart restore-backup restore run sdo speedtest tendang tendangslowdns killuser lockxray editpass trial trialhy trialss trialtr trialvless trialws trialslowdns udepe ui-theme unlock update-menu web-accounts xp"
+    MENU_FILES="addhost addhy addss addssh addslowdns addtr addvless addws edit-quota autobackup autokill autoreboot backup bw cek-keamanan cekakun cekhy ceklim ceklimslowdns cekloginslowdns cekss cekssh cektr cekvless cekws change-color clearcache clearlog delexp delexpslowdns delhy delss delssh delslowdns deltr delvless delws fixcert fixweb ns-cert-lib ns-nat-ports ns-onering-link cek-udp fix-haproxy limitspeed lock m-hy m-sshws m-slowdns ns-slowdns-display m-ssws m-system m-trojan m-vless m-vmess member memberslowdns menu menu-backup ns-slowdns pasangdomain prot renewhy renewss renewssh renewslowdns renewtr renewvless renewws restart restore-backup restore run sdo speedtest tendang tendangslowdns killuser lockxray editpass trial trialhy trialss trialtr trialvless trialws trialslowdns udepe ui-theme unlock update-menu web-accounts xp"
     local missing=""
     for file in $MENU_FILES; do
         if fetch_file "menu/$file" "/usr/local/sbin/$file" >/dev/null 2>&1; then
@@ -2383,6 +2417,8 @@ clear
         echo -e "${Y} Peringatan: API pembuatan akun portal (POST /api/v1/accounts) belum aktif — instalasi tetap dilanjutkan; portal web tetap jalan. Aktifkan manual nanti dengan memastikan api_key di /etc/ns-tunneling/portal.json lalu restart ns-tunneling-portal.${NC}"
     fi
     profile
+    ins_security
+    /usr/local/sbin/ns-security --baseline || true
     enable_services
     restart_system
 }
