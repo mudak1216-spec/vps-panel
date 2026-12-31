@@ -1,0 +1,248 @@
+#!/bin/bash
+# NS Panel - laporan bandwidth per akun.
+#
+# Sumber data panel yang memang ada:
+#   Kuota (byte)   : /etc/<proto>/<user>        (ditulis add*/renew*)
+#   Kuota (GB, DB) : /etc/<proto>/.<proto>.db   (SSH/VMess/VLess/Trojan)
+#   Terpakai (byte): /etc/limit/<proto>/<user>  (diakumulasi penegak kuota)
+#   Batas IP       : /etc/kyt/limit/<proto>/ip/<user>
+#   Total server   : vnstat (seluruh trafik interface)
+#
+# Batasan jujur (juga ditampilkan di layar): pemakaian per akun
+# SSH/SlowDNS TIDAK dicatat panel (tidak ada pencatat usage SSH;
+# /etc/limit/ssh/<user> tidak pernah ditulis), jadi untuk SSH hanya
+# kuota dan batas IP yang bisa ditampilkan. Untuk VMess/VLess/Trojan/
+# Shadowsocks, penegak kuota hanya menghitung downlink Xray; untuk
+# Hysteria2, tx+rx. Angka per akun karena itu tidak akan sama persis
+# dengan total vnstat.
+R="\e[1;31m"
+G="\e[92;1m"
+NC="\e[0m"
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+COLOR_CONF="/etc/autoscript-vip/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+# Helper tampilan bersama (ui-theme); bila tidak ada, pakai fallback di bawah.
+_UI_THEME=""
+for _ui_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+    [[ -f "$_ui_p" ]] && { _UI_THEME="$_ui_p"; break; }
+done
+[[ -n "$_UI_THEME" ]] && . "$_UI_THEME" || true
+unset _ui_p _UI_THEME
+# Fallback tampilan bila ui-theme tidak ditemukan (instalasi lama):
+# fungsi yang sama, gaya polos tanpa kotak. Script tetap jalan.
+if ! type ui_title >/dev/null 2>&1; then
+: "${FR:=\033[38;5;81m}"; : "${GD:=\033[38;5;114m}"; : "${TT:=\033[1;38;5;81m}"
+: "${NM:=\033[38;5;81m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+: "${GN:=\033[38;5;114m}"; : "${RD:=\033[38;5;196m}"; : "${GR:=\033[38;5;245m}"
+: "${R:=\033[1;31m}"; : "${G:=\033[92;1m}"; : "${NC:=\033[0m}"
+ui_title() { echo -e "${TT}$1${NC}"; }
+ui_end() { :; }
+ui_sep() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_bar_top() { ui_sep; }
+ui_bar_sep() { ui_sep; }
+ui_bar_bot() { ui_sep; }
+ui_section() { echo -e "${GD}▶ $1${NC}"; }
+ui_group() { echo -e "${GD}▶ $1${NC}"; }
+ui_row() { echo -e " $1"; }
+ui_center() { echo -e " $1"; }
+ui_item() { if [[ "$1" == "0" || "$1" == "00" ]]; then printf '  %b[%2s]%b %s\n' "$RD" "$1" "$NC" "$2"; else printf '  %b[%2s]%b %s\n' "$NM" "$1" "$NC" "$2"; fi; }
+ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_kv_plain() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_divider() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_ok() { printf '%b[OK]%b %s\n' "$GN" "$NC" "$1"; }
+ui_err() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1"; }
+ui_note() { printf '%b%s%b\n' "$GR" "$1" "$NC"; }
+fi
+
+ETC="${NS_PORTAL_ETC:-/etc}"
+
+valid_user() { [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$ ]]; }
+# read_uint <file>: angka bila file ada dan isinya angka, selain itu kosong.
+read_uint() {
+    local v=""
+    [[ -f "$1" ]] && v="$(head -n 1 "$1" 2>/dev/null | tr -d '[:space:]')"
+    [[ "$v" =~ ^[0-9]+$ ]] && printf '%s' "$((10#$v))"
+}
+# fmt_bytes <byte>: 0B / 12.3MB / 1.25GB (satu-dua desimal, bukan bulat
+# ke atas seperti con() lama agar laporan tidak melebih-lebihkan).
+fmt_bytes() {
+    awk -v b="$1" 'BEGIN {
+        if (b < 1024) printf "%dB", b
+        else if (b < 1048576) printf "%.1fKB", b/1024
+        else if (b < 1073741824) printf "%.1fMB", b/1048576
+        else if (b < 1099511627776) printf "%.2fGB", b/1073741824
+        else printf "%.2fTB", b/1099511627776
+    }'
+}
+
+GRAND_USED=0
+GRAND_KNOWN=0
+
+# report_proto <proto> <label>
+# Baris DB: SSH "#ssh# user pass kuotaGB iplimit berakhir...";
+# VMess/VLess/Trojan "### user exp uuid kuotaGB iplimit";
+# Shadowsocks "### user exp uuid"; Hysteria "### user exp password".
+report_proto() {
+    local proto="$1" label="$2"
+    local db="$ETC/$proto/.$proto.db"
+    local -A exp_of=() quota_gb_of=() seen=()
+    local tag user f3 f4 f5 f6 rest
+    if [[ -f "$db" ]]; then
+        while read -r tag user f3 f4 f5 f6 rest; do
+            valid_user "$user" || continue
+            case "$proto" in
+                ssh)
+                    [[ "$tag" == "#ssh#" ]] || continue
+                    quota_gb_of["$user"]="$f4"
+                    # Berakhir SSH berbentuk "25 Nov, 2026" (beberapa kata).
+                    exp_of["$user"]="$f6 $rest"
+                    ;;
+                vmess|vless|trojan)
+                    [[ "$tag" == "###" ]] || continue
+                    exp_of["$user"]="$f3"
+                    quota_gb_of["$user"]="$f5"
+                    ;;
+                shadowsocks|hysteria)
+                    [[ "$tag" == "###" ]] || continue
+                    exp_of["$user"]="$f3"
+                    ;;
+            esac
+            seen["$user"]=1
+        done < "$db"
+    fi
+    # Akun yang hanya ada file kuota/usage-nya (DB hilang/terhapus)
+    # tetap ditampilkan, jangan disembunyikan.
+    local f base
+    for f in "$ETC/$proto"/* "$ETC/limit/$proto"/*; do
+        [[ -f "$f" ]] || continue
+        base="$(basename "$f")"
+        valid_user "$base" || continue
+        # Di folder kuota bisa ada berkas lain (mis. config Hysteria);
+        # hanya terima yang isinya angka (kuota/usage byte).
+        [[ -n "$(read_uint "$f")" ]] || continue
+        seen["$base"]=1
+    done
+
+    echo ""
+    printf '%b[%s]%b\n' "$GD" "$label" "$NC"
+    if [[ ${#seen[@]} -eq 0 ]]; then
+        ui_note "  Belum ada akun $label."
+        return 0
+    fi
+    printf '  %-18s %14s %11s %14s %4s  %s\n' \
+        "Username" "Terpakai" "Kuota" "Sisa" "IP" "Berakhir"
+    printf '  %-18s %14s %11s %14s %4s  %s\n' \
+        "------------------" "--------------" "-----------" "--------------" "----" "----------"
+
+    # Kumpulkan baris "usage_urut|baris_tampil", urut terpakai terbesar.
+    local rows=() quota used iplimit used_disp quota_disp sisa_disp ip_disp pct
+    local proto_used=0 proto_known=0
+    for user in "${!seen[@]}"; do
+        quota="$(read_uint "$ETC/$proto/$user")"
+        if [[ -z "$quota" || "$quota" -eq 0 ]]; then
+            # Cadangan: kuota GB dari DB (bila file byte tidak ada).
+            if [[ "${quota_gb_of[$user]:-}" =~ ^[0-9]+$ ]] && (( 10#${quota_gb_of[$user]} > 0 )); then
+                quota=$(( 10#${quota_gb_of[$user]} * 1024 * 1024 * 1024 ))
+            else
+                quota=0
+            fi
+        fi
+        used="$(read_uint "$ETC/limit/$proto/$user")"
+        iplimit="$(read_uint "$ETC/kyt/limit/$proto/ip/$user")"
+
+        if [[ "$proto" == "ssh" && -z "$used" ]]; then
+            used_disp="tidak dicatat"
+        elif [[ -z "$used" ]]; then
+            used_disp="-"
+        else
+            used_disp="$(fmt_bytes "$used")"
+            proto_used=$((proto_used + used))
+            proto_known=$((proto_known + 1))
+        fi
+        if [[ "$quota" -gt 0 ]]; then
+            quota_disp="$(fmt_bytes "$quota")"
+            if [[ -n "$used" ]]; then
+                if (( used >= quota )); then
+                    sisa_disp="0B (habis)"
+                else
+                    pct="$(awk -v u="$used" -v q="$quota" 'BEGIN { printf "%.0f", u*100/q }')"
+                    sisa_disp="$(fmt_bytes $((quota - used))) (${pct}%)"
+                fi
+            else
+                sisa_disp="-"
+            fi
+        else
+            quota_disp="Tanpa batas"
+            sisa_disp="-"
+        fi
+        if [[ -n "$iplimit" && "$iplimit" -gt 0 ]]; then
+            ip_disp="$iplimit"
+        else
+            ip_disp="-"
+        fi
+        rows+=("$(printf '%012d' "${used:-0}")|$(printf '  %-18s %14s %11s %14s %4s  %s' \
+            "$user" "$used_disp" "$quota_disp" "$sisa_disp" "$ip_disp" \
+            "${exp_of[$user]:--}")")
+    done
+    printf '%s\n' "${rows[@]}" | sort -r | cut -d'|' -f2-
+    if [[ $proto_known -gt 0 ]]; then
+        ui_note "  Total terpakai tercatat $label: $(fmt_bytes "$proto_used") dari $proto_known akun."
+        GRAND_USED=$((GRAND_USED + proto_used))
+        GRAND_KNOWN=$((GRAND_KNOWN + proto_known))
+    fi
+}
+
+clear
+ui_title "LAPORAN BANDWIDTH PER AKUN"
+ui_kv "Server" "$(hostname 2>/dev/null)"
+ui_kv "Waktu" "$(date '+%F %T')"
+ui_row "Terpakai = akumulasi penegak kuota sejak akun dibuat/terakhir"
+ui_row "direset; Sisa (persen) = persen kuota yang sudah terpakai."
+ui_end
+
+report_proto ssh "SSH / SlowDNS"
+report_proto vmess "VMess"
+report_proto vless "VLess"
+report_proto trojan "Trojan"
+report_proto shadowsocks "Shadowsocks"
+report_proto hysteria "Hysteria2"
+
+echo ""
+ui_divider
+if [[ $GRAND_KNOWN -gt 0 ]]; then
+    ui_kv_plain "Total tercatat" "$(fmt_bytes "$GRAND_USED") dari $GRAND_KNOWN akun (di luar SSH)"
+else
+    ui_note "Belum ada pemakaian per akun yang tercatat."
+fi
+
+echo ""
+printf '%b[Total server - vnstat]%b\n' "$GD" "$NC"
+if command -v vnstat >/dev/null 2>&1; then
+    if ! vnstat 2>/dev/null; then
+        ui_note "vnstat terpasang tapi belum ada data trafik."
+    fi
+else
+    ui_note "vnstat tidak terpasang, total trafik server tidak tersedia."
+    ui_note "Menu Monitor Bandwidth (bw) juga memakai vnstat."
+fi
+
+echo ""
+ui_divider
+ui_note "Catatan batasan:"
+ui_note "- Pemakaian per akun SSH/SlowDNS tidak dicatat panel, jadi"
+ui_note "  kolom Terpakai SSH memang kosong (bukan berarti 0). Yang"
+ui_note "  tampil hanya kuota dan batas IP dari data akun."
+ui_note "- VMess/VLess/Trojan/Shadowsocks: penegak kuota hanya"
+ui_note "  menghitung downlink; Hysteria2 menghitung tx+rx."
+ui_note "- Total vnstat mencakup seluruh trafik server (sistem,"
+ui_note "  update, dll), jadi tidak sama dengan jumlah per akun."
+
+echo ""
+read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu" || true
+echo ""
+if command -v m-system >/dev/null 2>&1; then
+    exec m-system
+elif command -v menu >/dev/null 2>&1; then
+    exec menu
+fi
+exit 0
