@@ -1,0 +1,8 @@
+[Unit]
+Description=NS Panel cek masa berlaku sertifikat + perpanjang otomatis
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ns-cert-check
