@@ -120,6 +120,15 @@ fetch_all "slowdns.service slowdns-hc.service slowdns-rules.service" slowdns-mer
 # ns-udpgw (python, /usr/local/bin): dulu tidak ikut update, jadi
 # perbaikan protokol UDPGW tidak pernah sampai ke VPS.
 fetch_all "ns-udpgw" media python
+# Binary dnstt accept-payload 1FTunnel + SHA256SUMS
+for f in dnstt-server-linux-amd64 dnstt-server-linux-arm64 SHA256SUMS; do
+    TOTAL=$((TOTAL+1))
+    if download "${BASE}slowdns-merged/$f" "$STAGE_DIR/slowdns-merged/$f" && [[ -s "$STAGE_DIR/slowdns-merged/$f" ]]; then
+        OK_COUNT=$((OK_COUNT+1))
+    else
+        FAILED="$FAILED slowdns-merged/$f(unduh)"
+    fi
+done
 
 echo -e "Terunduh & lolos cek: ${G}$OK_COUNT${NC}/$TOTAL"
 if [[ -n "$FAILED" ]]; then
@@ -198,6 +207,10 @@ for f in slowdns.service slowdns-hc.service slowdns-rules.service; do
     [[ -s "$STAGE_DIR/slowdns-merged/$f" ]] && install_one "$STAGE_DIR/slowdns-merged/$f" "$MERGED_LIB/$f" 644
 done
 [[ -s "$STAGE_DIR/slowdns-merged/install-slowdns-merged" ]] && install_one "$STAGE_DIR/slowdns-merged/install-slowdns-merged" "$SBIN_DIR/ns-slowdns-setup" 750
+for f in dnstt-server-linux-amd64 dnstt-server-linux-arm64; do
+    [[ -s "$STAGE_DIR/slowdns-merged/$f" ]] && install_one "$STAGE_DIR/slowdns-merged/$f" "$MERGED_LIB/$f" 755
+done
+[[ -s "$STAGE_DIR/slowdns-merged/SHA256SUMS" ]] && install_one "$STAGE_DIR/slowdns-merged/SHA256SUMS" "$MERGED_LIB/SHA256SUMS" 644
 mkdir -p /usr/local/bin 2>/dev/null || true
 [[ -s "$STAGE_DIR/media/ns-udpgw" ]] && install_one "$STAGE_DIR/media/ns-udpgw" "/usr/local/bin/ns-udpgw" 755
 # SlowDNS merged sudah terpasang: jalankan installer barunya supaya
