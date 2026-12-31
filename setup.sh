@@ -549,7 +549,7 @@ cf_pick_domain_mode3() { # $1 = tty untuk prompt
             read -rp "  Prefix host [acak]: " prefix < "$tty_in" || return 1
         fi
         prefix="$(printf '%s' "$prefix" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
-        [[ -z "$prefix" ]] && prefix="vip-$(od -An -N3 -tx1 /dev/urandom | tr -d " \n")"
+        [[ -z "$prefix" ]] && prefix="$(random_name)"
         prefix="${prefix%.}"
         if [[ "$prefix" == *.* ]]; then
             # Ketik nama host lengkap sekalian: pakai apa adanya.
@@ -563,6 +563,13 @@ cf_pick_domain_mode3() { # $1 = tty untuk prompt
     done
     echo -e "${G} Domain dipilih: $DOMAIN_VIP (zona $zone)${NC}"
     return 0
+}
+
+# Nama acak kata+angka, contoh: garuda4821, elang739
+random_name() {
+    local words=(garuda elang rajawali banteng komodo harimau macan singa kuda rusa kijang merak cendrawasih jalak perkutut kutilang murai kenari gelatik pipit emprit wallet sriti layang camar bangau kuntul blekok ibis flamingo kasuari emu kiwi penguin lumba paus hiu pari penyu kura buaya biawak ular kobra sanca piton cicak tokek bunglon katak kodok ikan lele gurame nila mujair patin bawal kakap kerapu tenggiri tuna cakalang tongkol kembung selar layur cucut pari)
+    local w="${words[$((RANDOM % ${#words[@]}))]}"
+    printf '%s%03d' "$w" "$((RANDOM % 900 + 100))"
 }
 # Tawarkan + jalankan auto-pointing. $1 = tty untuk prompt (boleh kosong).
 # Selalu return 0: kegagalan DNS tidak boleh menggagalkan instalasi.
@@ -869,7 +876,7 @@ input_domain_ns() {
         echo -e "${G}Pilih mode domain:${NC}"
         echo "  1) Domain utama saja (tanpa NS, SlowDNS dilewati, bisa diatur nanti dari menu)"
         echo "  2) Domain utama + NS SlowDNS (isi NS 1FTunnel, NS HC, NS Xray, NS NSDNS opsional)"
-        echo "  3) Cloudflare: masuk email + Global API Key, pilih domain, NS acak otomatis (ns-xxxx)"
+        echo "  3) Cloudflare: masuk email + Global API Key, pilih domain, NS acak otomatis (nama+angka)"
         local _choice=""
         while true; do
             if [[ -t 0 ]]; then
@@ -915,8 +922,8 @@ input_domain_ns() {
         # dan tidak sama dengan host/NS NSDNS yang sudah terisi.
         local _rand_ns=() _cand _taken
         while (( ${#_rand_ns[@]} < 3 )); do
-            _cand="ns-$(od -An -N3 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n').$DOMAIN_VIP"
-            [[ "$_cand" =~ ^ns-[0-9a-f]{6}\. ]] || continue
+            _cand="$(random_name).$DOMAIN_VIP"
+            [[ "$_cand" =~ ^[a-z]+[0-9]{3}\. ]] || continue
             _taken=0
             for _x in "${_rand_ns[@]}" "${DOMAIN_VIP:-}" "${NS_NSDNS:-}"; do
                 [[ "${_cand,,}" == "${_x,,}" ]] && _taken=1
