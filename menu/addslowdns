@@ -186,9 +186,9 @@ acct_kv "NS 1FTunnel" "${NS}" "$CY"
 acct_kv "Pub Key" "${PUB}"
 echo ""
 while true; do read -p " Username      : " Login; [[ "$Login" =~ ^[A-Za-z_][A-Za-z0-9_-]{1,31}$ ]] && break; echo "Username tidak valid (huruf awal, maks 32)."; done
-until [[ "$Pass" =~ ^[A-Za-z0-9!@#$%^\&*._+\-]{8,64}$ ]]; do
+until [[ "$Pass" =~ ^[A-Za-z0-9!@#$%^\&*._+\-]{1,64}$ ]]; do
 read -rp " Password      : " Pass
-[[ "$Pass" =~ ^[A-Za-z0-9!@#$%^\&*._+\-]{8,64}$ ]] || echo "Password tanpa spasi, huruf/angka dan !@#$%^&*._+- saja."
+[[ "$Pass" =~ ^[A-Za-z0-9!@#$%^\&*._+\-]{1,64}$ ]] || echo "Password tanpa spasi, huruf/angka dan !@#$%^&*._+- saja."
 done
 while true; do read -p " Expired (Days): " masaaktif; [[ "$masaaktif" =~ ^[0-9]{1,3}$ ]] && break; echo "Masa aktif harus angka 1-999 hari."; done
 while true; do
