@@ -1,0 +1,150 @@
+#!/bin/bash
+# ns-backup-run -- backup harian database akun + konfigurasi panel NS.
+# Dipanggil ns-backup.timer (tiap hari 02:00) atau menu backup-otomatis
+# ("Backup sekarang"). Non-interaktif: tidak pernah membaca stdin.
+#
+# Arsip: /root/backup/backup-YYYYMMDD-HHMMSS.tar.gz (dir 0700, file 0600),
+# rotasi hapus arsip lebih tua dari 7 hari. Bila helper Telegram terpasang
+# DAN terkonfigurasi, arsip dikirim ke Telegram lewat:
+#   /usr/local/sbin/ns-telegram --file <arsip>
+#
+# PERINGATAN ISI ARSIP: termasuk rahasia -- kunci privat sertifikat
+# (/etc/xray/xray.key) dan token bot (/etc/ns-panel/telegram.conf).
+# Itu disengaja supaya restore di VPS baru utuh, tapi arsip TIDAK boleh
+# dibagikan ke siapa pun; siapa pun yang bisa membaca chat Telegram
+# tujuan ikut memegang rahasia tersebut.
+#
+# Beda dari menu backup/autobackup lama: yang lama mengenkripsi lalu
+# mengunggah ke rclone + email. Yang ini lokal + Telegram, tanpa enkripsi
+# tambahan -- keamanan bertumpu pada izin file dan chat tujuan.
+#
+# Override lingkungan (untuk pengujian; systemd tidak mengisinya):
+#   NS_BACKUP_DIR, NS_BACKUP_SOURCES (daftar path dipisah spasi),
+#   NS_BACKUP_KEEP_DAYS, NS_BACKUP_LOG,
+#   NS_TELEGRAM_BIN, NS_TELEGRAM_CONF
+umask 077
+
+BACKUP_DIR="${NS_BACKUP_DIR:-/root/backup}"
+KEEP_DAYS="${NS_BACKUP_KEEP_DAYS:-7}"
+LOG_FILE="${NS_BACKUP_LOG:-/var/log/ns-backup.log}"
+TELEGRAM_BIN="${NS_TELEGRAM_BIN:-/usr/local/sbin/ns-telegram}"
+TELEGRAM_CONF="${NS_TELEGRAM_CONF:-/etc/ns-panel/telegram.conf}"
+
+# Database akun + konfigurasi. Path yang tidak ada dilewati (fitur
+# belum terpasang), bukan menggagalkan seluruh backup.
+DEFAULT_SOURCES=(
+    /etc/xray
+    /etc/ssh/.ssh.db
+    /etc/vmess
+    /etc/vless
+    /etc/trojan
+    /etc/shadowsocks
+    /etc/hysteria
+    /etc/ns-panel
+)
+if [[ -n "${NS_BACKUP_SOURCES:-}" ]]; then
+    # shellcheck disable=SC2206
+    SOURCES=($NS_BACKUP_SOURCES)
+else
+    SOURCES=("${DEFAULT_SOURCES[@]}")
+fi
+
+log() {
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG_FILE" 2>/dev/null || true
+}
+
+telegram_ready() {
+    [[ -x "$TELEGRAM_BIN" && -s "$TELEGRAM_CONF" ]]
+}
+
+notify_text() {
+    telegram_ready || return 0
+    "$TELEGRAM_BIN" "$1" >/dev/null 2>&1 || \
+        log "PERINGATAN: notifikasi Telegram gagal dikirim."
+}
+
+fail() {
+    log "GAGAL: $1"
+    notify_text "Backup otomatis NS Panel GAGAL ($(hostname) $(date '+%Y-%m-%d %H:%M')): $1"
+    exit 1
+}
+
+[[ $EUID -eq 0 ]] || { echo "Harus root." >&2; exit 1; }
+[[ "$KEEP_DAYS" =~ ^[0-9]+$ ]] || KEEP_DAYS=7
+
+mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+touch "$LOG_FILE" 2>/dev/null && chmod 600 "$LOG_FILE" 2>/dev/null || true
+
+# Satu backup pada satu waktu (timer + "backup sekarang" bisa bentrok).
+mkdir -p /run/lock 2>/dev/null || true
+exec 9>/run/lock/ns-backup.lock
+if ! flock -n 9; then
+    log "Backup lain sedang berjalan; yang ini dilewati."
+    exit 0
+fi
+
+mkdir -p "$BACKUP_DIR" || fail "Tidak bisa membuat $BACKUP_DIR."
+chmod 700 "$BACKUP_DIR" 2>/dev/null || true
+
+# Kumpulkan sumber yang benar-benar ada, sebagai path relatif terhadap /
+# supaya restore tinggal: tar -xzf arsip -C /
+declare -a INCLUDE=() SKIPPED=()
+for src in "${SOURCES[@]}"; do
+    if [[ -e "$src" ]]; then
+        INCLUDE+=("${src#/}")
+    else
+        SKIPPED+=("$src")
+    fi
+done
+[[ ${#SKIPPED[@]} -eq 0 ]] || log "Dilewati (tidak ada): ${SKIPPED[*]}"
+[[ ${#INCLUDE[@]} -gt 0 ]] || fail "Tidak ada satu pun sumber backup yang ditemukan."
+
+STAMP="$(date '+%Y%m%d-%H%M%S')"
+ARCHIVE="$BACKUP_DIR/backup-$STAMP.tar.gz"
+TMP_ARCHIVE="$BACKUP_DIR/.backup-$STAMP.tar.gz.tmp.$$"
+trap 'rm -f "$TMP_ARCHIVE"' EXIT
+
+log "Membuat backup: ${INCLUDE[*]}"
+# tar exit 1 = file berubah saat dibaca (database akun yang sedang
+# ditulis) -- arsipnya tetap utuh dan bisa dipakai. Exit >=2 = gagal.
+tar_rc=0
+tar -czf "$TMP_ARCHIVE" -C / "${INCLUDE[@]}" 2>>"$LOG_FILE" || tar_rc=$?
+if [[ $tar_rc -ge 2 ]]; then
+    fail "tar gagal (exit $tar_rc); lihat $LOG_FILE."
+fi
+[[ -s "$TMP_ARCHIVE" ]] || fail "Arsip hasil tar kosong."
+gzip -t "$TMP_ARCHIVE" 2>/dev/null || fail "Arsip hasil tar rusak (gzip -t gagal)."
+[[ $tar_rc -eq 0 ]] || log "Catatan: ada file berubah saat dibaca (tar exit 1); arsip tetap valid."
+
+chmod 600 "$TMP_ARCHIVE"
+mv -f "$TMP_ARCHIVE" "$ARCHIVE" || fail "Tidak bisa menyimpan arsip ke $ARCHIVE."
+trap - EXIT
+chmod 600 "$ARCHIVE" 2>/dev/null || true
+
+SIZE="$(du -h "$ARCHIVE" 2>/dev/null | awk '{print $1}')"
+log "Backup selesai: $ARCHIVE (${SIZE:-?})"
+
+# Rotasi: hapus arsip backup-*.tar.gz yang lebih tua dari KEEP_DAYS hari.
+# Hanya pola nama kita sendiri di direktori ini; file lain tidak disentuh.
+if [[ "$KEEP_DAYS" -gt 0 ]]; then
+    find "$BACKUP_DIR" -maxdepth 1 -type f -name 'backup-*.tar.gz' \
+        -mmin "+$((KEEP_DAYS * 24 * 60))" -print -delete 2>/dev/null | \
+        while IFS= read -r old; do log "Rotasi: hapus arsip lama $old"; done
+fi
+
+# Kirim ke Telegram bila helper ada dan sudah dikonfigurasi. Kegagalan
+# kirim tidak menggagalkan backup lokal yang sudah jadi.
+if telegram_ready; then
+    if "$TELEGRAM_BIN" --file "$ARCHIVE" >/dev/null 2>&1; then
+        log "Arsip terkirim ke Telegram."
+    else
+        log "PERINGATAN: kirim arsip ke Telegram gagal; arsip lokal tetap ada di $ARCHIVE."
+    fi
+elif [[ -x "$TELEGRAM_BIN" ]]; then
+    log "Telegram belum dikonfigurasi ($TELEGRAM_CONF kosong/tidak ada); arsip hanya lokal."
+else
+    log "Helper Telegram tidak terpasang; arsip hanya lokal."
+fi
+
+exit 0
