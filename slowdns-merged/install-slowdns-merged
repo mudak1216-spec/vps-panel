@@ -172,6 +172,39 @@ write_domain_files() { # $1=host $2=tunnel $3=hc $4=xray
     chmod 0644 "$MERGED_MARKER" 2>/dev/null || true
 }
 
+
+# Turunkan pubkey X25519 dari privkey hex (python3 murni) supaya pubkey
+# yang ditampilkan SELALU cocok dengan kunci server yang dipakai dnstt.
+derive_pub() { # $1=privkey-file $2=pubkey-file
+    python3 - "$1" "$2" <<'PYEOF' 2>/dev/null || true
+import sys
+try:
+    k = bytearray(bytes.fromhex(open(sys.argv[1]).read().strip()))
+    assert len(k) == 32
+except Exception:
+    sys.exit(0)
+k[0] &= 248; k[31] &= 127; k[31] |= 64
+n = int.from_bytes(k, 'little'); p = 2**255 - 19; x = 9
+x2, z2, x3, z3, swap = 1, 0, x, 1, 0
+for t in range(254, -1, -1):
+    kt = (n >> t) & 1; swap ^= kt
+    if swap: x2, x3 = x3, x2; z2, z3 = z3, z2
+    swap = kt
+    A = (x2 + z2) % p; AA = A * A % p; B = (x2 - z2) % p; BB = B * B % p; E = (AA - BB) % p
+    C = (x3 + z3) % p; D = (x3 - z3) % p; DA = D * A % p; CB = C * B % p
+    x3 = (DA + CB) ** 2 % p; z3 = x * (DA - CB) ** 2 % p
+    x2 = AA * BB % p; z2 = E * (AA + 121665 * E) % p
+if swap: x2, x3 = x3, x2; z2, z3 = z3, z2
+pub = (x2 * pow(z2, p - 2, p) % p).to_bytes(32, 'little').hex()
+try:
+    cur = open(sys.argv[2]).read().strip()
+except Exception:
+    cur = ''
+if cur != pub:
+    open(sys.argv[2], 'w').write(pub + '\n')
+    print('Pubkey diperbaiki agar cocok dengan kunci server.')
+PYEOF
+}
 # --- Kunci ------------------------------------------------------------------
 ensure_dnstt_key() {
     # Kunci dnstt = kunci SlowDNS LAMA bila sudah ada (akun lama tetap jalan
@@ -181,6 +214,7 @@ ensure_dnstt_key() {
     if [[ -s "$KEY_FILE" && -s "$PUB_FILE" ]]; then
         chown dnstt:dnstt "$KEY_FILE"; chmod 0600 "$KEY_FILE"
         chmod 0644 "$PUB_FILE"
+        derive_pub "$KEY_FILE" "$PUB_FILE"
         say 'Kunci dnstt lama dipakai ulang (tidak dibuat baru).'
     else
         local wd
@@ -201,6 +235,7 @@ ensure_hc_key() {
     if [[ -s "$HC_KEY_FILE" && -s "$HC_PUB_FILE" ]]; then
         chown dnstt:dnstt "$HC_KEY_FILE"; chmod 0600 "$HC_KEY_FILE"
         chmod 0644 "$HC_PUB_FILE"
+        derive_pub "$HC_KEY_FILE" "$HC_PUB_FILE"
         say 'Kunci HC relay lama dipakai ulang (tidak dibuat baru).'
     else
         local wd
@@ -855,11 +890,11 @@ do_autopoint() {
             systemctl restart slowdns.service slowdns-hc.service 2>/dev/null || true
         fi
     fi
-    # 7 record: A Host + (A + NS) x 3 domain terowongan. Pola NS -> Host VPS.
+    # 4 record: A Host + NS x 3 domain terowongan. Pola NS -> Host VPS,
+    # TANPA record A di nama delegasi (occluded data; pola NSDNS).
     local ok=0 fail_n=0
     if cf_upsert_record A "$host" "$ip"; then ok=$((ok+1)); say "  A   $host -> $ip"; else fail_n=$((fail_n+1)); say "  GAGAL A $host${CF_LAST_ERROR:+ — $CF_LAST_ERROR}"; fi
     for d in "$tun" "$hc" "$xray"; do
-        if cf_upsert_record A "$d" "$ip"; then ok=$((ok+1)); say "  A   $d -> $ip"; else fail_n=$((fail_n+1)); say "  GAGAL A $d${CF_LAST_ERROR:+ — $CF_LAST_ERROR}"; fi
         if cf_upsert_record NS "$d" "$host"; then ok=$((ok+1)); say "  NS  $d -> $host"; else fail_n=$((fail_n+1)); say "  GAGAL NS $d${CF_LAST_ERROR:+ — $CF_LAST_ERROR}"; fi
     done
     # NSDNS (SlowDNS sendiri, label nsinject-): record NS saja ke Host,
