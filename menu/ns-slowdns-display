@@ -142,7 +142,7 @@ nsd_show_3path() {
     else
         [[ -n "$NSD_TUNNEL" ]] && { acct_kv "NS 1FTunnel" "$NSD_TUNNEL" "$CY"; acct_kv "PubKey" "${NSD_PUB:--}"; }
         [[ -n "$NSD_HC" ]] && { acct_kv "NS HTTP Custom" "$NSD_HC" "$CY"; acct_kv "PubKey HC" "${NSD_HC_PUB:--}"; }
-        [[ -n "${NSD_NSDNS:-}" ]] && { acct_kv "NS NS Inject" "$NSD_NSDNS" "$CY"; acct_kv "PubKey NSDNS" "${NSD_NSDNS_PUB:--}"; acct_kv "Tipe NSDNS" "HC"; }
+        [[ -n "${NSD_NSDNS:-}" ]] && { acct_kv "NS NS Inject" "$NSD_NSDNS" "$CY"; acct_kv "PubKey NSDNS" "${NSD_NSDNS_PUB:--}"; acct_kv "Tipe NSDNS" "HC"; [[ -r /opt/nsdns/client-material.json ]] && { echo "Material NSDNS (tempel ke aplikasi Dark VPN):"; cat /opt/nsdns/client-material.json; echo ""; }; }
         # NS Xray sengaja tidak ditampilkan di akun SSH/SlowDNS;
         # hanya tampil saat membuat akun Xray (primary=xray).
     fi
