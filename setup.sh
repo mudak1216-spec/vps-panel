@@ -421,7 +421,6 @@ cf_manual_instructions() { # $1=ip
     local _ns
     for _ns in "${NS_TUNNEL:-}" "${NS_HC:-}" "${NS_XRAY:-}"; do
         [[ -n "$_ns" ]] || continue
-        echo "   A   $_ns -> $1"
         echo "   NS  $_ns -> $DOMAIN_VIP"
     done
     [[ -n "${NS_NSDNS:-}" ]] && echo "   NS  $NS_NSDNS -> $DOMAIN_VIP"
@@ -682,13 +681,11 @@ cloudflare_autopoint() {
     else
         fail_n=$((fail_n+1)); echo -e "${R}  [GAGAL] A   $DOMAIN_VIP -> $ip: ${CF_LAST_ERROR:-tidak diketahui}${NC}"
     fi
+    # Delegasi NS saja, TANPA record A di nama delegasi (pola NSDNS
+    # yang terbukti jalan; A di nama delegasi = data occluded yang
+    # bisa membuat resolver tidak mendelegasikan ke VPS).
     for _ns in "${NS_TUNNEL:-}" "${NS_HC:-}" "${NS_XRAY:-}"; do
         [[ -n "$_ns" ]] || continue
-        if cf_upsert_record A "$_ns" "$ip"; then
-            ok=$((ok+1)); echo -e "${G}  [OK] A   $_ns -> $ip (DNS only)${NC}"
-        else
-            fail_n=$((fail_n+1)); echo -e "${R}  [GAGAL] A   $_ns -> $ip: ${CF_LAST_ERROR:-tidak diketahui}${NC}"
-        fi
         if cf_upsert_record NS "$_ns" "$DOMAIN_VIP"; then
             ok=$((ok+1)); echo -e "${G}  [OK] NS  $_ns -> $DOMAIN_VIP${NC}"
         else
