@@ -44,7 +44,7 @@ EOF
 
 clear
 echo -e "${Y}┌──────────────────────────────────────────────────────────────┐${NC}"
-echo -e "${Y}│${NC}                      ${W}NS TUNNELING VIP v87${NC}                  ${Y}│${NC}"
+echo -e "${Y}│${NC}                      ${W}NS TUNNELING VIP v88${NC}                  ${Y}│${NC}"
 echo -e "${Y}└──────────────────────────────────────────────────────────────┘${NC}"
 
 if [ "${EUID}" -ne 0 ]; then
@@ -544,12 +544,12 @@ cf_pick_domain_mode3() { # $1 = tty untuk prompt
     done
     while true; do
         if [[ -t 0 ]]; then
-            read -rp "  Prefix host [vip]: " prefix || return 1
+            read -rp "  Prefix host [acak]: " prefix || return 1
         else
-            read -rp "  Prefix host [vip]: " prefix < "$tty_in" || return 1
+            read -rp "  Prefix host [acak]: " prefix < "$tty_in" || return 1
         fi
         prefix="$(printf '%s' "$prefix" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
-        [[ -z "$prefix" ]] && prefix="vip"
+        [[ -z "$prefix" ]] && prefix="vip-$(od -An -N3 -tx1 /dev/urandom | tr -d " \n")"
         prefix="${prefix%.}"
         if [[ "$prefix" == *.* ]]; then
             # Ketik nama host lengkap sekalian: pakai apa adanya.
@@ -869,7 +869,7 @@ input_domain_ns() {
         echo -e "${G}Pilih mode domain:${NC}"
         echo "  1) Domain utama saja (tanpa NS, SlowDNS dilewati, bisa diatur nanti dari menu)"
         echo "  2) Domain utama + NS SlowDNS (isi NS 1FTunnel, NS HC, NS Xray, NS NSDNS opsional)"
-        echo "  3) Cloudflare: masuk email + Global API Key, pilih domain, NS otomatis (ns1/ns2/ns3)"
+        echo "  3) Cloudflare: masuk email + Global API Key, pilih domain, NS acak otomatis (ns-xxxx)"
         local _choice=""
         while true; do
             if [[ -t 0 ]]; then
@@ -910,11 +910,24 @@ input_domain_ns() {
             echo -e "${R} Domain harus punya minimal 2 bagian (contoh: example.com) untuk NS otomatis.${NC}"
             exit 1
         fi
-        NS_TUNNEL="ns1.$DOMAIN_VIP"
-        NS_HC="ns2.$DOMAIN_VIP"
-        NS_XRAY="ns3.$DOMAIN_VIP"
-        echo -e "${Y} NS otomatis: $NS_TUNNEL, $NS_HC, $NS_XRAY${NC}"
-        echo -e "${Y} Record A/NS ns1, ns2, ns3 bisa dibuat otomatis lewat Cloudflare di langkah berikutnya, atau manual di DNS provider mengarah ke IP VPS ini (${IP:-IP VPS}).${NC}"
+        # Nama NS acak semua (v88): tiga label berbeda ns-<6 hex>
+        # dari /dev/urandom, dijamin tidak bentrok satu sama lain
+        # dan tidak sama dengan host/NS NSDNS yang sudah terisi.
+        local _rand_ns=() _cand _taken
+        while (( ${#_rand_ns[@]} < 3 )); do
+            _cand="ns-$(od -An -N3 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n').$DOMAIN_VIP"
+            [[ "$_cand" =~ ^ns-[0-9a-f]{6}\. ]] || continue
+            _taken=0
+            for _x in "${_rand_ns[@]}" "${DOMAIN_VIP:-}" "${NS_NSDNS:-}"; do
+                [[ "${_cand,,}" == "${_x,,}" ]] && _taken=1
+            done
+            (( _taken == 0 )) && _rand_ns+=("$_cand")
+        done
+        NS_TUNNEL="${_rand_ns[0]}"
+        NS_HC="${_rand_ns[1]}"
+        NS_XRAY="${_rand_ns[2]}"
+        echo -e "${Y} NS acak otomatis: $NS_TUNNEL, $NS_HC, $NS_XRAY${NC}"
+        echo -e "${Y} Record A/NS ketiga NS acak itu bisa dibuat otomatis lewat Cloudflare di langkah berikutnya, atau manual di DNS provider mengarah ke IP VPS ini (${IP:-IP VPS}).${NC}"
     fi
     # NS: ketiga-tiganya wajib bila SlowDNS dipasang; ketiganya kosong =
     # lewati SlowDNS (atur nanti lewat menu [05] opsi 10).
