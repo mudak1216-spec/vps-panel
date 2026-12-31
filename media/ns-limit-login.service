@@ -1,0 +1,7 @@
+[Unit]
+Description=NS Panel penegak batas login SSH (tendang sesi kelebihan)
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ns-limit-login
