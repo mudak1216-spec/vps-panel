@@ -67,7 +67,7 @@ fi
 
 STAGE_DIR="$(mktemp -d /tmp/ns-update-script.XXXXXX)" || exit 1
 trap 'rm -rf "$STAGE_DIR"' EXIT
-mkdir -p "$STAGE_DIR/menu" "$STAGE_DIR/media"
+mkdir -p "$STAGE_DIR/menu" "$STAGE_DIR/media" "$STAGE_DIR/slowdns-merged"
 
 download() { # $1=url $2=tujuan-staging
     if command -v curl >/dev/null 2>&1; then
@@ -107,6 +107,11 @@ fetch_all() { # $1=daftar $2=subdir-repo $3=jenis(script|unit)
 fetch_all "$MENU_FILES" menu script
 fetch_all "$HELPER_FILES" media script
 fetch_all "$UNIT_FILES" media unit
+# Installer SlowDNS merged + template unitnya: dulu TIDAK ikut update,
+# jadi perbaikan installer (mis. pubkey diturunkan ulang dari privkey)
+# tidak pernah sampai ke VPS yang hanya update lewat menu.
+fetch_all "install-slowdns-merged ns-slowdns-rules-apply" slowdns-merged script
+fetch_all "slowdns.service slowdns-hc.service slowdns-rules.service" slowdns-merged unit
 
 echo -e "Terunduh & lolos cek: ${G}$OK_COUNT${NC}/$TOTAL"
 if [[ -n "$FAILED" ]]; then
@@ -176,6 +181,27 @@ done
 for f in menu update-script; do
     [[ -s "$STAGE_DIR/menu/$f" ]] && install_one "$STAGE_DIR/menu/$f" "$SBIN_DIR/$f" 755
 done
+MERGED_LIB="${NS_MERGED_LIB_DIR:-/usr/local/lib/ns-tunneling/slowdns-merged}"
+mkdir -p "$MERGED_LIB" 2>/dev/null || true
+for f in install-slowdns-merged ns-slowdns-rules-apply; do
+    [[ -s "$STAGE_DIR/slowdns-merged/$f" ]] && install_one "$STAGE_DIR/slowdns-merged/$f" "$MERGED_LIB/$f" 755
+done
+for f in slowdns.service slowdns-hc.service slowdns-rules.service; do
+    [[ -s "$STAGE_DIR/slowdns-merged/$f" ]] && install_one "$STAGE_DIR/slowdns-merged/$f" "$MERGED_LIB/$f" 644
+done
+[[ -s "$STAGE_DIR/slowdns-merged/install-slowdns-merged" ]] && install_one "$STAGE_DIR/slowdns-merged/install-slowdns-merged" "$SBIN_DIR/ns-slowdns-setup" 750
+# SlowDNS merged sudah terpasang: jalankan installer barunya supaya
+# unit dirender ulang dari file domain, pubkey diturunkan ulang dari
+# privkey server, dan service di-restart dengan konfigurasi terbaru.
+if [[ "${NS_UPDATE_SKIP_SLOWDNS:-0}" != "1" && -f /etc/slowdns/merged && -s /etc/slowdns/nsdomain && -x "$SBIN_DIR/ns-slowdns-setup" ]]; then
+    echo -e "${Y}Memperbarui SlowDNS merged (render unit + pubkey + restart)...${NC}"
+    if "$SBIN_DIR/ns-slowdns-setup" install; then
+        echo -e "${G}SlowDNS merged terupdate.${NC}"
+    else
+        echo -e "${R}Update SlowDNS merged gagal; periksa journalctl -u slowdns.service${NC}"
+        INSTALL_FAILED="$INSTALL_FAILED slowdns-merged-install"
+    fi
+fi
 
 if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
