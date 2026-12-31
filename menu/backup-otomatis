@@ -1,0 +1,241 @@
+#!/bin/bash
+# backup-otomatis -- menu backup harian lokal + Telegram (ns-backup.timer).
+# Tanpa argumen: menu interaktif. Argumen non-interaktif:
+#   --status | --enable | --disable | --now
+# Helper yang dijalankan timer: /usr/local/sbin/ns-backup-run
+# (sumber: media/ns-backup-run). Unit: media/ns-backup.service/.timer,
+# terpasang ke /etc/systemd/system/. Bila setup/update panel belum
+# memasangnya, menu ini memasang sendiri dari payload yang ditemukan
+# (../media, /root/vip/media) atau menulis unit bawaan di bawah.
+FR='\033[38;5;81m'
+TT='\033[1;38;5;81m'
+NM='\033[1;38;5;81m'
+GN='\033[38;5;114m'
+R="\e[1;31m"
+G="\e[92;1m"
+Y="\e[33m"
+B="\e[36m"
+C="\e[36m"
+M="\e[32m"
+W="\e[37;1m"
+NC="\e[0m"
+
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+for COLOR_CONF in /etc/autoscript-vip/menu-color.conf /etc/vps-panel/menu-color.conf; do
+    [[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 && break
+done
+# Helper tampilan bersama (ui-theme); bila tidak ada, pakai fallback di bawah.
+_UI_THEME=""
+for _ui_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+    [[ -f "$_ui_p" ]] && { _UI_THEME="$_ui_p"; break; }
+done
+[[ -n "$_UI_THEME" ]] && . "$_UI_THEME" || true
+unset _ui_p _UI_THEME
+if ! type ui_title >/dev/null 2>&1; then
+: "${FR:=\033[38;5;81m}"; : "${GD:=\033[38;5;114m}"; : "${TT:=\033[1;38;5;81m}"
+: "${NM:=\033[1;38;5;81m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+: "${GN:=\033[38;5;114m}"; : "${RD:=\033[38;5;196m}"; : "${GR:=\033[38;5;245m}"
+: "${R:=\e[1;31m}"; : "${G:=\e[92;1m}"; : "${NC:=\e[0m}"
+ui_title() { echo -e "${TT}$1${NC}"; }
+ui_end() { :; }
+ui_sep() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_bar_top() { ui_sep; }
+ui_bar_sep() { ui_sep; }
+ui_bar_bot() { ui_sep; }
+ui_section() { echo -e "${GD}▶ $1${NC}"; }
+ui_row() { echo -e " $1"; }
+ui_center() { echo -e " $1"; }
+ui_item() { if [[ "$1" == "0" || "$1" == "00" ]]; then printf '  %b[%2s]%b %s\n' "$RD" "$1" "$NC" "$2"; else printf '  %b[%2s]%b %s\n' "$NM" "$1" "$NC" "$2"; fi; }
+ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_kv_plain() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_divider() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_ok() { printf '%b[OK]%b %s\n' "$GN" "$NC" "$1"; }
+ui_err() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1"; }
+ui_note() { printf '%b%s%b\n' "$GR" "$1" "$NC"; }
+fi
+
+HELPER="/usr/local/sbin/ns-backup-run"
+BACKUP_DIR="${NS_BACKUP_DIR:-/root/backup}"
+TELEGRAM_BIN="${NS_TELEGRAM_BIN:-/usr/local/sbin/ns-telegram}"
+TELEGRAM_CONF="${NS_TELEGRAM_CONF:-/etc/ns-panel/telegram.conf}"
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
+
+# Cari file payload (media/...) di lokasi yang mungkin: repo di sebelah
+# menu ini, salinan instalasi /root/vip, atau direktori kerja.
+payload_file() {
+    local rel="$1" cand
+    for cand in "$SELF_DIR/../$rel" "/root/vip/$rel" "./$rel" \
+                "/usr/local/lib/ns-tunneling/$rel"; do
+        [[ -f "$cand" ]] && { printf '%s' "$cand"; return 0; }
+    done
+    return 1
+}
+
+ensure_helper() {
+    [[ -x "$HELPER" ]] && return 0
+    local src
+    src="$(payload_file media/ns-backup-run)" || return 1
+    install -o root -g root -m 0755 "$src" "$HELPER" 2>/dev/null
+}
+
+# Unit ditulis dari payload bila ada; kalau tidak, dari salinan bawaan
+# di bawah -- HARUS sama dengan media/ns-backup.service dan .timer.
+ensure_units() {
+    local src
+    if src="$(payload_file media/ns-backup.service)"; then
+        install -o root -g root -m 0644 "$src" /etc/systemd/system/ns-backup.service || return 1
+    elif [[ ! -f /etc/systemd/system/ns-backup.service ]]; then
+        cat >/etc/systemd/system/ns-backup.service <<'EOF'
+[Unit]
+Description=NS Panel backup otomatis harian (database akun + konfigurasi)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ns-backup-run
+EOF
+    fi
+    if src="$(payload_file media/ns-backup.timer)"; then
+        install -o root -g root -m 0644 "$src" /etc/systemd/system/ns-backup.timer || return 1
+    elif [[ ! -f /etc/systemd/system/ns-backup.timer ]]; then
+        cat >/etc/systemd/system/ns-backup.timer <<'EOF'
+[Unit]
+Description=Jalankan backup otomatis NS Panel tiap hari pukul 02:00
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    return 0
+}
+
+timer_status() {
+    local enabled active next last size tg
+    # is-enabled/is-active mencetak status ke stdout SEKALIGUS exit nonzero
+    # bila tidak aktif; ambil baris pertamanya saja, jangan tambah echo.
+    enabled="$(systemctl is-enabled ns-backup.timer 2>/dev/null | head -n1)"
+    [[ -n "$enabled" ]] || enabled="tidak-terpasang"
+    active="$(systemctl is-active ns-backup.timer 2>/dev/null | head -n1)"
+    [[ -n "$active" ]] || active="inactive"
+    next="$(systemctl show ns-backup.timer -p NextElapseUSecRealtime --value 2>/dev/null || true)"
+    ui_kv "Timer" "ns-backup.timer: $enabled/$active, 02:00 harian"
+    [[ -n "$next" && "$next" != "0" ]] && ui_kv "Jalan berikut" "$next"
+    last="$(ls -t "$BACKUP_DIR"/backup-*.tar.gz 2>/dev/null | head -n1)"
+    if [[ -n "$last" ]]; then
+        size="$(du -h "$last" 2>/dev/null | awk '{print $1}')"
+        ui_kv "Backup terakhir" "$(basename "$last") (${size:-?})"
+    else
+        ui_kv "Backup terakhir" "belum ada di $BACKUP_DIR"
+    fi
+    if [[ -x "$TELEGRAM_BIN" && -s "$TELEGRAM_CONF" ]]; then
+        tg="aktif (arsip dikirim)"
+    elif [[ -x "$TELEGRAM_BIN" ]]; then
+        tg="belum dikonfigurasi -- lokal saja"
+    else
+        tg="helper tidak ada -- lokal saja"
+    fi
+    ui_kv "Telegram" "$tg"
+    # Autobackup lama (email/rclone) jalur cron terpisah; bila keduanya
+    # aktif backup jalan dua kali dengan cara berbeda.
+    if grep -q '^# BEGIN_Backup' /etc/crontab 2>/dev/null || [[ -f /etc/cron.d/backup ]]; then
+        ui_note "Catatan: autobackup lama (cron + email/rclone) juga aktif."
+    fi
+}
+
+do_enable() {
+    if ! ensure_helper; then
+        ui_err "Helper ns-backup-run tidak ditemukan (belum terpasang dan payload media/ tidak ada). Update panel dulu."
+        return 1
+    fi
+    ensure_units || { ui_err "Gagal memasang unit ns-backup.service/.timer."; return 1; }
+    if systemctl enable --now ns-backup.timer >/dev/null 2>&1; then
+        ui_ok "Backup otomatis AKTIF: tiap hari 02:00 ke $BACKUP_DIR (rotasi 7 hari)."
+        return 0
+    fi
+    ui_err "Gagal mengaktifkan ns-backup.timer; periksa: systemctl status ns-backup.timer"
+    return 1
+}
+
+do_disable() {
+    if systemctl disable --now ns-backup.timer >/dev/null 2>&1; then
+        ui_ok "Backup otomatis NONAKTIF. Arsip lama di $BACKUP_DIR tidak dihapus."
+        return 0
+    fi
+    ui_err "Gagal menonaktifkan ns-backup.timer (mungkin memang belum terpasang)."
+    return 1
+}
+
+do_now() {
+    if ! ensure_helper; then
+        ui_err "Helper ns-backup-run tidak ditemukan (belum terpasang dan payload media/ tidak ada). Update panel dulu."
+        return 1
+    fi
+    echo "Membuat backup sekarang..."
+    "$HELPER"
+    local rc=$?
+    if [[ $rc -eq 0 ]]; then
+        ui_ok "Backup selesai. Lihat daftar di $BACKUP_DIR."
+    else
+        ui_err "Backup gagal (exit $rc); lihat /var/log/ns-backup.log."
+    fi
+    return $rc
+}
+
+show_notes() {
+    ui_note "Isi: /etc/xray, /etc/ssh/.ssh.db, /etc/vmess, /etc/vless, /etc/trojan,"
+    ui_note "     /etc/shadowsocks, /etc/hysteria, /etc/ns-panel (path yang tidak ada dilewati)."
+    ui_note "Arsip di $BACKUP_DIR (0700, file 0600), rotasi 7 hari."
+    ui_note "PERINGATAN: arsip berisi rahasia (xray.key + telegram.conf) supaya restore"
+    ui_note "utuh. Jangan bagikan arsip / akses chat Telegram tujuan ke orang lain."
+}
+
+pause_back() {
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali"
+    echo ""
+}
+
+main_menu() {
+    while true; do
+        clear
+        ui_title "BACKUP OTOMATIS"
+        timer_status
+        ui_sep
+        show_notes
+        ui_sep
+        ui_item 1 "Aktifkan backup harian (02:00)"
+        ui_item 2 "Nonaktifkan backup harian"
+        ui_item 3 "Backup sekarang"
+        ui_item 0 "Kembali"
+        ui_end
+        printf '%b Select menu › %b' "$GN" "$NC"
+        local opt=""
+        read -r opt || return 0
+        case "$opt" in
+            1) do_enable; pause_back ;;
+            2) do_disable; pause_back ;;
+            3) do_now; pause_back ;;
+            0)
+                if command -v menu >/dev/null 2>&1; then exec menu; fi
+                return 0 ;;
+            x) return 0 ;;
+            *) ui_err "Pilihan tidak dikenal."; sleep 1 ;;
+        esac
+    done
+}
+
+[[ $EUID -eq 0 ]] || { echo "Harus root." >&2; exit 1; }
+
+case "${1:-}" in
+    "")         [[ -t 0 ]] || exit 0; main_menu ;;
+    --status)   timer_status; show_notes ;;
+    --enable)   do_enable ;;
+    --disable)  do_disable ;;
+    --now)      do_now ;;
+    *) echo "Pemakaian: backup-otomatis [--status|--enable|--disable|--now]" >&2; exit 2 ;;
+esac
