@@ -61,7 +61,14 @@ if [[ "${1:-}" == "uninstall" ]]; then
     exit 0
 fi
 
-for f in nsdns-server nsdns.service; do
+# v85: binary server NSDNS core v4 dari paket nsdns-full pemilik,
+# dipilih sesuai arsitektur (amd64/arm64).
+case "$(uname -m)" in
+    x86_64|amd64) NSDNS_BIN="nsdns-server" ;;
+    aarch64|arm64) NSDNS_BIN="nsdns-server-arm64" ;;
+    *) die "arsitektur $(uname -m) tidak didukung NSDNS" ;;
+esac
+for f in "$NSDNS_BIN" nsdns.service; do
     [[ -s "$SRC/$f" ]] || die "payload tidak lengkap: $SRC/$f tidak ada"
 done
 
@@ -263,7 +270,7 @@ mkdir -p "$OPT_NSDNS" "$ETC_NSDNS"
 # tanpa perubahan tidak boleh memutus sesi pengguna).
 NSDNS_CHANGED=0
 [[ "$SYSCTL_CHANGED" == "1" ]] && NSDNS_CHANGED=1
-cmp -s "$SRC/nsdns-server" "$OPT_NSDNS/nsdns-server" 2>/dev/null || NSDNS_CHANGED=1
+cmp -s "$SRC/$NSDNS_BIN" "$OPT_NSDNS/nsdns-server" 2>/dev/null || NSDNS_CHANGED=1
 if [[ "$NSDNS_MATERIAL_SRC" != "$OPT_NSDNS" ]]; then
     cmp -s "$NSDNS_MATERIAL_SRC/server-material.json" "$OPT_NSDNS/server-material.json" 2>/dev/null || NSDNS_CHANGED=1
     cmp -s "$NSDNS_MATERIAL_SRC/server-noise.key" "$OPT_NSDNS/server-noise.key" 2>/dev/null || NSDNS_CHANGED=1
@@ -274,7 +281,7 @@ _NS_HOST=""
 [[ "$_NS_HOST" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] || _NS_HOST="$NS_DOMAIN"
 sed -e "s|__NSDNS_DOMAIN__|$NS_DOMAIN|g" -e "s|__NSDNS_HOST__|$_NS_HOST|g" "$SRC/nsdns.service" > "$_UNIT_TMP"
 cmp -s "$_UNIT_TMP" /etc/systemd/system/nsdns.service 2>/dev/null || NSDNS_CHANGED=1
-install -o root -g root -m 0755 "$SRC/nsdns-server" "$OPT_NSDNS/nsdns-server"
+install -o root -g root -m 0755 "$SRC/$NSDNS_BIN" "$OPT_NSDNS/nsdns-server"
 if [[ "$NSDNS_MATERIAL_SRC" != "$OPT_NSDNS" ]]; then
     install -o root -g root -m 0600 "$NSDNS_MATERIAL_SRC/server-material.json" "$OPT_NSDNS/server-material.json"
     install -o root -g root -m 0600 "$NSDNS_MATERIAL_SRC/server-noise.key" "$OPT_NSDNS/server-noise.key"
@@ -328,8 +335,8 @@ if [[ "$VIP_DIR" != "$STAGE_DIR" ]]; then
         "$STAGE_DIR/slowdns-merged" "$STAGE_DIR/menu" "$STAGE_DIR/slowdns" 2>/dev/null || true
     [[ -f "$VIP_DIR/slowdns/multiplexer.py" ]] && install -o root -g root -m 0644 "$VIP_DIR/slowdns/multiplexer.py" "$STAGE_DIR/slowdns/multiplexer.py" 2>/dev/null || true
     [[ -f "$VIP_DIR/slowdns/slowdns-mux.service" ]] && install -o root -g root -m 0644 "$VIP_DIR/slowdns/slowdns-mux.service" "$STAGE_DIR/slowdns/slowdns-mux.service" 2>/dev/null || true
-    for f in nsdns-server nsdns.service; do
-        install -o root -g root -m 0600 "$SRC/$f" "$STAGE_DIR/nsdns/$f" 2>/dev/null || true
+    for f in nsdns-server nsdns-server-arm64 nsdns-keygen nsdns.service; do
+        [[ -f "$SRC/$f" ]] && install -o root -g root -m 0600 "$SRC/$f" "$STAGE_DIR/nsdns/$f" 2>/dev/null || true
     done
     [[ -s "$SRC/nsdns-keygen.py" ]] && install -o root -g root -m 0755 "$SRC/nsdns-keygen.py" "$STAGE_DIR/nsdns/nsdns-keygen.py" 2>/dev/null || true
     # Material staging hanya dari yang sudah terpasang (0700), supaya
