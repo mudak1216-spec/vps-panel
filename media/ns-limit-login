@@ -1,0 +1,29 @@
+#!/bin/bash
+# NS Panel - penegak batas login SSH/Dropbear (dipanggil ns-limit-login.timer
+# tiap 2 menit, atau manual). Membaca /etc/ns-panel/limit-login.conf lalu
+# menjalankan tendang <MAX_LOGIN> untuk menendang sesi kelebihan.
+# Fail-safe: conf tidak ada / MAX_LOGIN tidak valid / ENABLED=0 -> no-op
+# (exit 0, tidak menendang siapa pun). Atur lewat menu: limit-login
+CONF="${NS_LIMIT_LOGIN_CONF:-/etc/ns-panel/limit-login.conf}"
+[[ -f "$CONF" ]] || exit 0
+
+# Parse aman tanpa source (conf tidak dieksekusi sebagai kode).
+MAX_LOGIN="$(grep -E '^[[:space:]]*MAX_LOGIN=' "$CONF" 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d '[:space:]"'"'"'')"
+ENABLED="$(grep -E '^[[:space:]]*ENABLED=' "$CONF" 2>/dev/null | tail -n1 | cut -d= -f2 | tr -d '[:space:]"'"'"'')"
+case "${ENABLED,,}" in
+    0|no|off|false) exit 0 ;;
+esac
+[[ "$MAX_LOGIN" =~ ^[0-9]{1,3}$ ]] && (( 10#$MAX_LOGIN >= 1 && 10#$MAX_LOGIN <= 100 )) || exit 0
+
+# Cegah dua sapuan jalan bersamaan (timer + manual).
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"/run/ns-limit-login.lock" 2>/dev/null || true
+    flock -n 9 2>/dev/null || exit 0
+fi
+
+TENDANG="/usr/local/sbin/tendang"
+[[ -x "$TENDANG" ]] || TENDANG="$(command -v tendang 2>/dev/null || true)"
+[[ -n "$TENDANG" && -x "$TENDANG" ]] || exit 0
+
+# tendang mencatat pelanggaran ke /root/log-limit.txt sendiri.
+exec "$TENDANG" "$((10#$MAX_LOGIN))"
