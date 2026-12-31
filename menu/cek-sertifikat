@@ -1,0 +1,278 @@
+#!/bin/bash
+# cek-sertifikat -- menu masa berlaku sertifikat + perpanjang otomatis.
+# Tanpa argumen: menu interaktif. Argumen non-interaktif:
+#   --status | --enable | --disable | --now | --force
+# Helper yang dijalankan timer: /usr/local/sbin/ns-cert-check
+# (sumber: media/ns-cert-check). Unit: media/ns-cert.service/.timer,
+# terpasang ke /etc/systemd/system/. Bila setup/update panel belum
+# memasangnya, menu ini memasang sendiri dari payload yang ditemukan
+# (../media, /root/vip/media) atau menulis unit bawaan di bawah.
+#
+# Perpanjangan otomatis jalan bila sisa masa < 14 hari. Jalurnya
+# ns-cert-lib (inti non-interaktif fixcert) atau fallback acme.sh
+# --renew; lihat media/ns-cert-check untuk batasannya.
+FR='\033[38;5;81m'
+TT='\033[1;38;5;81m'
+NM='\033[1;38;5;81m'
+GN='\033[38;5;114m'
+R="\e[1;31m"
+G="\e[92;1m"
+Y="\e[33m"
+B="\e[36m"
+C="\e[36m"
+M="\e[32m"
+W="\e[37;1m"
+NC="\e[0m"
+
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+for COLOR_CONF in /etc/autoscript-vip/menu-color.conf /etc/vps-panel/menu-color.conf; do
+    [[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 && break
+done
+# Helper tampilan bersama (ui-theme); bila tidak ada, pakai fallback di bawah.
+_UI_THEME=""
+for _ui_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+    [[ -f "$_ui_p" ]] && { _UI_THEME="$_ui_p"; break; }
+done
+[[ -n "$_UI_THEME" ]] && . "$_UI_THEME" || true
+unset _ui_p _UI_THEME
+if ! type ui_title >/dev/null 2>&1; then
+: "${FR:=\033[38;5;81m}"; : "${GD:=\033[38;5;114m}"; : "${TT:=\033[1;38;5;81m}"
+: "${NM:=\033[1;38;5;81m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+: "${GN:=\033[38;5;114m}"; : "${RD:=\033[38;5;196m}"; : "${GR:=\033[38;5;245m}"
+: "${R:=\e[1;31m}"; : "${G:=\e[92;1m}"; : "${NC:=\e[0m}"
+ui_title() { echo -e "${TT}$1${NC}"; }
+ui_end() { :; }
+ui_sep() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_bar_top() { ui_sep; }
+ui_bar_sep() { ui_sep; }
+ui_bar_bot() { ui_sep; }
+ui_section() { echo -e "${GD}▶ $1${NC}"; }
+ui_row() { echo -e " $1"; }
+ui_center() { echo -e " $1"; }
+ui_item() { if [[ "$1" == "0" || "$1" == "00" ]]; then printf '  %b[%2s]%b %s\n' "$RD" "$1" "$NC" "$2"; else printf '  %b[%2s]%b %s\n' "$NM" "$1" "$NC" "$2"; fi; }
+ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_kv_plain() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_divider() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_ok() { printf '%b[OK]%b %s\n' "$GN" "$NC" "$1"; }
+ui_err() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1"; }
+ui_note() { printf '%b%s%b\n' "$GR" "$1" "$NC"; }
+fi
+
+HELPER="/usr/local/sbin/ns-cert-check"
+CERT_FILE="${NS_CERT_FILE:-/etc/xray/xray.crt}"
+DOMAIN_FILE="${NS_CERT_DOMAIN_FILE:-/etc/xray/domain}"
+TELEGRAM_BIN="${NS_TELEGRAM_BIN:-/usr/local/sbin/ns-telegram}"
+TELEGRAM_CONF="${NS_TELEGRAM_CONF:-/etc/ns-panel/telegram.conf}"
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
+
+payload_file() {
+    local rel="$1" cand
+    for cand in "$SELF_DIR/../$rel" "/root/vip/$rel" "./$rel" \
+                "/usr/local/lib/ns-tunneling/$rel"; do
+        [[ -f "$cand" ]] && { printf '%s' "$cand"; return 0; }
+    done
+    return 1
+}
+
+ensure_helper() {
+    [[ -x "$HELPER" ]] && return 0
+    local src
+    src="$(payload_file media/ns-cert-check)" || return 1
+    install -o root -g root -m 0755 "$src" "$HELPER" 2>/dev/null
+}
+
+# Unit ditulis dari payload bila ada; kalau tidak, dari salinan bawaan
+# di bawah -- HARUS sama dengan media/ns-cert.service dan .timer.
+ensure_units() {
+    local src
+    if src="$(payload_file media/ns-cert.service)"; then
+        install -o root -g root -m 0644 "$src" /etc/systemd/system/ns-cert.service || return 1
+    elif [[ ! -f /etc/systemd/system/ns-cert.service ]]; then
+        cat >/etc/systemd/system/ns-cert.service <<'EOF'
+[Unit]
+Description=NS Panel cek masa berlaku sertifikat + perpanjang otomatis
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ns-cert-check
+EOF
+    fi
+    if src="$(payload_file media/ns-cert.timer)"; then
+        install -o root -g root -m 0644 "$src" /etc/systemd/system/ns-cert.timer || return 1
+    elif [[ ! -f /etc/systemd/system/ns-cert.timer ]]; then
+        cat >/etc/systemd/system/ns-cert.timer <<'EOF'
+[Unit]
+Description=Jalankan cek sertifikat NS Panel tiap hari pukul 03:00
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    return 0
+}
+
+# Sisa hari sertifikat, dihitung di menu sendiri supaya status tetap
+# tampil walau helper belum terpasang. Cetak "<hari> <epoch>" / gagal.
+cert_days_left() {
+    local end_str end_epoch now diff days
+    [[ -s "$CERT_FILE" ]] || return 1
+    end_str="$(openssl x509 -noout -enddate -in "$CERT_FILE" 2>/dev/null | cut -d= -f2-)"
+    [[ -n "$end_str" ]] || return 1
+    end_epoch="$(date -d "$end_str" +%s 2>/dev/null)" || return 1
+    [[ "$end_epoch" =~ ^[0-9]+$ ]] || return 1
+    now="$(date +%s)"; diff=$((end_epoch - now))
+    if [[ $diff -ge 0 ]]; then
+        days=$((diff / 86400))
+    else
+        days=$(( - ((-diff + 86399) / 86400) ))
+    fi
+    printf '%s %s\n' "$days" "$end_epoch"
+}
+
+show_status() {
+    local domain info days end_epoch enabled active next tg label
+    domain="$(head -n1 "$DOMAIN_FILE" 2>/dev/null | tr -d '[:space:]')"
+    ui_kv "Domain" "${domain:-tidak diketahui (periksa $DOMAIN_FILE)}"
+    if info="$(cert_days_left)"; then
+        days="${info%% *}"; end_epoch="${info##* }"
+        ui_kv "Kedaluwarsa" "$(date -d "@$end_epoch" '+%Y-%m-%d %H:%M %Z' 2>/dev/null)"
+        if [[ $days -lt 0 ]]; then
+            label="$days hari (SUDAH KEDALUWARSA)"
+        elif [[ $days -lt 14 ]]; then
+            label="$days hari (akan diperpanjang otomatis)"
+        else
+            label="$days hari"
+        fi
+        ui_kv "Sisa masa" "$label"
+    else
+        ui_kv "Sertifikat" "$CERT_FILE tidak ada / tidak terbaca -- jalankan fixcert"
+    fi
+    # is-enabled/is-active mencetak status ke stdout SEKALIGUS exit nonzero
+    # bila tidak aktif; ambil baris pertamanya saja, jangan tambah echo.
+    enabled="$(systemctl is-enabled ns-cert.timer 2>/dev/null | head -n1)"
+    [[ -n "$enabled" ]] || enabled="tidak-terpasang"
+    active="$(systemctl is-active ns-cert.timer 2>/dev/null | head -n1)"
+    [[ -n "$active" ]] || active="inactive"
+    ui_kv "Timer" "ns-cert.timer: $enabled/$active, 03:00 harian"
+    next="$(systemctl show ns-cert.timer -p NextElapseUSecRealtime --value 2>/dev/null || true)"
+    [[ -n "$next" && "$next" != "0" ]] && ui_kv "Jalan berikut" "$next"
+    if [[ -x "$TELEGRAM_BIN" && -s "$TELEGRAM_CONF" ]]; then
+        tg="aktif (notifikasi perpanjang)"
+    elif [[ -x "$TELEGRAM_BIN" ]]; then
+        tg="belum dikonfigurasi"
+    else
+        tg="helper tidak terpasang"
+    fi
+    ui_kv "Telegram" "$tg"
+}
+
+do_enable() {
+    if ! ensure_helper; then
+        ui_err "Helper ns-cert-check tidak ditemukan (belum terpasang dan payload media/ tidak ada). Update panel dulu."
+        return 1
+    fi
+    ensure_units || { ui_err "Gagal memasang unit ns-cert.service/.timer."; return 1; }
+    if systemctl enable --now ns-cert.timer >/dev/null 2>&1; then
+        ui_ok "Cek sertifikat otomatis AKTIF: tiap hari 03:00, perpanjang bila sisa < 14 hari."
+        return 0
+    fi
+    ui_err "Gagal mengaktifkan ns-cert.timer; periksa: systemctl status ns-cert.timer"
+    return 1
+}
+
+do_disable() {
+    if systemctl disable --now ns-cert.timer >/dev/null 2>&1; then
+        ui_ok "Cek sertifikat otomatis NONAKTIF. Sertifikat saat ini tidak diubah."
+        return 0
+    fi
+    ui_err "Gagal menonaktifkan ns-cert.timer (mungkin memang belum terpasang)."
+    return 1
+}
+
+do_check() {
+    if ! ensure_helper; then
+        ui_err "Helper ns-cert-check tidak ditemukan (belum terpasang dan payload media/ tidak ada). Update panel dulu."
+        return 1
+    fi
+    echo "Mengecek sertifikat sekarang (perpanjang otomatis bila sisa < 14 hari)..."
+    "$HELPER"
+    local rc=$?
+    [[ $rc -eq 0 ]] || ui_err "Cek/perpanjang gagal (exit $rc); lihat /var/log/ns-cert-check.log."
+    return $rc
+}
+
+do_force() {
+    if ! ensure_helper; then
+        ui_err "Helper ns-cert-check tidak ditemukan (belum terpasang dan payload media/ tidak ada). Update panel dulu."
+        return 1
+    fi
+    echo "PERINGATAN: perpanjang paksa menerbitkan sertifikat baru sekarang;"
+    echo "nginx/haproxy mungkin berhenti sesaat saat validasi standalone."
+    local confirm=""
+    read -rp "Ketik YA untuk melanjutkan: " confirm
+    if [[ "$confirm" != "YA" ]]; then
+        ui_note "Dibatalkan."
+        return 0
+    fi
+    "$HELPER" --force
+    local rc=$?
+    [[ $rc -eq 0 ]] || ui_err "Perpanjang paksa gagal (exit $rc); lihat /var/log/ns-cert-check.log."
+    return $rc
+}
+
+pause_back() {
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali"
+    echo ""
+}
+
+main_menu() {
+    while true; do
+        clear
+        ui_title "CEK SERTIFIKAT"
+        show_status
+        ui_sep
+        ui_note "Timer harian 03:00 memperpanjang otomatis bila sisa < 14 hari"
+        ui_note "(ns-cert-lib/fixcert non-interaktif, fallback acme.sh --renew),"
+        ui_note "lalu restart xray/nginx/haproxy dan notifikasi Telegram."
+        ui_sep
+        ui_item 1 "Aktifkan cek otomatis harian (03:00)"
+        ui_item 2 "Nonaktifkan cek otomatis"
+        ui_item 3 "Cek sekarang"
+        ui_item 4 "Perpanjang sekarang (paksa)"
+        ui_item 0 "Kembali"
+        ui_end
+        printf '%b Select menu › %b' "$GN" "$NC"
+        local opt=""
+        read -r opt || return 0
+        case "$opt" in
+            1) do_enable; pause_back ;;
+            2) do_disable; pause_back ;;
+            3) do_check; pause_back ;;
+            4) do_force; pause_back ;;
+            0)
+                if command -v menu >/dev/null 2>&1; then exec menu; fi
+                return 0 ;;
+            x) return 0 ;;
+            *) ui_err "Pilihan tidak dikenal."; sleep 1 ;;
+        esac
+    done
+}
+
+[[ $EUID -eq 0 ]] || { echo "Harus root." >&2; exit 1; }
+
+case "${1:-}" in
+    "")         [[ -t 0 ]] || exit 0; main_menu ;;
+    --status)   show_status ;;
+    --enable)   do_enable ;;
+    --disable)  do_disable ;;
+    --now)      do_check ;;
+    --force)    do_force ;;
+    *) echo "Pemakaian: cek-sertifikat [--status|--enable|--disable|--now|--force]" >&2; exit 2 ;;
+esac
