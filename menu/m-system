@@ -226,6 +226,7 @@ ui_item 8 "FIX Haproxy Nginx"
 ui_item 9 "FIX All Service"
 ui_item 10 "Hapus All User Vray"
 ui_item 11 "Cleanup Akun Kedaluwarsa"
+ui_item 12 "CEK KEAMANAN (Penyusupan)"
 ui_item 0 "Back Menu"
 ui_end
 printf '%b Select menu › %b' "$GN" "$NC"
@@ -242,6 +243,7 @@ case $opt in
 9) clear ; ngik ;;
 10) clear ; hapus ;;
 11) clear ; cleanup_expired ;;
+12) clear ; cek-keamanan ; sleep 2 ; exec m-system ;;
 0) clear ; menu ;;
 x) exit ;;
 *) echo -e "" ; echo "Tekan tombol apa saja untuk kembali ke menu" ; sleep 1 ; menu ;;
