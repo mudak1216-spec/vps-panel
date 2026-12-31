@@ -10,7 +10,10 @@ umask 077
 BASE_DIR="/etc/ns-panel/security-baseline"
 LOG_FILE="/var/log/ns-security.log"
 QUAR_DIR="/etc/ns-panel/security-quarantine"
-FIX=0; MODE="report"; ALERTS=0
+FIX=0; MODE="report"; ALERTS=0; FIXES=0
+ALERT_LINES=(); FIX_LINES=()
+SERVICE_STATE="${NS_SERVICE_STATE:-/etc/ns-panel/service-state}"
+SYSTEMCTL="${NS_SYSTEMCTL:-systemctl}"
 for a in "$@"; do case "$a" in
   --baseline) MODE="baseline";; --check) MODE="check";;
   --fix) FIX=1;; --report) MODE="report";;
@@ -22,9 +25,105 @@ chmod 700 "$BASE_DIR" "$QUAR_DIR" 2>/dev/null || true
 touch "$LOG_FILE"; chmod 600 "$LOG_FILE" 2>/dev/null || true
 
 log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG_FILE"; }
-alert() { ALERTS=$((ALERTS+1)); echo "  [!] $*"; log "ALERT: $*"; }
+alert() { ALERTS=$((ALERTS+1)); ALERT_LINES+=("$*"); echo "  [!] $*"; log "ALERT: $*"; }
 ok() { echo "  [OK] $*"; }
-act() { echo "  [FIX] $*"; log "FIX: $*"; }
+act() { FIXES=$((FIXES+1)); FIX_LINES+=("$*"); echo "  [FIX] $*"; log "FIX: $*"; }
+
+# --- Notifikasi Telegram (opsional) ------------------------------------
+# Helper ns-telegram diam saja (keluar 0) bila Telegram belum diatur di
+# menu telegram, jadi hook ini aman selalu dipanggil. Kegagalan kirim
+# hanya dicatat di log, tidak mengubah hasil cek.
+telegram_helper() {
+  local p
+  if [[ -n "${NS_TELEGRAM_HELPER:-}" && -x "$NS_TELEGRAM_HELPER" ]]; then
+    echo "$NS_TELEGRAM_HELPER"; return 0
+  fi
+  for p in "$(command -v ns-telegram 2>/dev/null)" \
+           /usr/local/sbin/ns-telegram /usr/local/bin/ns-telegram \
+           "$(dirname "${BASH_SOURCE[0]:-$0}")/ns-telegram" \
+           "$(dirname "${BASH_SOURCE[0]:-$0}")/../media/ns-telegram"; do
+    if [[ -n "$p" && -x "$p" ]]; then echo "$p"; return 0; fi
+  done
+  return 1
+}
+notify_telegram() { # pesan
+  local helper
+  helper="$(telegram_helper)" || return 0
+  "$helper" "$1" >/dev/null 2>&1 || log "Gagal mengirim notifikasi Telegram."
+}
+# Ringkasan temuan/perbaikan; dipanggil sesudah --check (timer watchdog).
+notify_security() {
+  [[ $ALERTS -gt 0 || $FIXES -gt 0 ]] || return 0
+  local msg line n=0
+  msg="PERINGATAN KEAMANAN NS Panel
+Server: $(hostname 2>/dev/null)  Waktu: $(date '+%F %T')
+Temuan: $ALERTS  Perbaikan otomatis: $FIXES (fix=$FIX)"
+  for line in "${ALERT_LINES[@]}"; do
+    n=$((n+1)); [[ $n -gt 20 ]] && break
+    msg+=$'\n'"[!] $line"
+  done
+  [[ $ALERTS -gt 20 ]] && msg+=$'\n'"...dan $((ALERTS-20)) temuan lain."
+  n=0
+  for line in "${FIX_LINES[@]}"; do
+    n=$((n+1)); [[ $n -gt 20 ]] && break
+    msg+=$'\n'"[FIX] $line"
+  done
+  [[ $FIXES -gt 20 ]] && msg+=$'\n'"...dan $((FIXES-20)) perbaikan lain."
+  msg+=$'\n'"Log lengkap: $LOG_FILE"
+  notify_telegram "$msg"
+}
+
+# --- Cek layanan mati (hanya mode --check) ------------------------------
+# Layanan inti dicek via systemctl is-active, hanya bila unit-nya ada.
+# Keadaan terakhir disimpan di $SERVICE_STATE; Telegram hanya dikirim
+# bila keadaan berubah (mati -> hidup atau sebaliknya). Layanan yang
+# pada cek pertama sudah mati ikut dilaporkan.
+check_services() {
+  [[ "$MODE" == "check" ]] || return 0
+  command -v "$SYSTEMCTL" >/dev/null 2>&1 || return 0
+  local unit state prev raw changes="" new_state=""
+  local -A prev_state=()
+  if [[ -f "$SERVICE_STATE" ]]; then
+    while IFS='=' read -r unit state; do
+      [[ -n "$unit" ]] && prev_state["$unit"]="$state"
+    done < "$SERVICE_STATE"
+  fi
+  for unit in ssh sshd xray nginx haproxy dropbear; do
+    # Unit tidak terpasang di server ini: lewati diam-diam.
+    "$SYSTEMCTL" cat "$unit" >/dev/null 2>&1 || continue
+    raw="$("$SYSTEMCTL" is-active "$unit" 2>/dev/null)"
+    if [[ "$raw" == "active" ]]; then state="up"; else state="down"; fi
+    new_state+="$unit=$state"$'\n'
+    prev="${prev_state[$unit]:-}"
+    if [[ "$state" == "down" ]]; then
+      echo "  [!] Layanan $unit tidak aktif (status: ${raw:-unknown})"
+      log "SERVICE DOWN: $unit status=${raw:-unknown}"
+    else
+      ok "Layanan $unit aktif"
+    fi
+    if [[ -n "$prev" && "$prev" != "$state" ]]; then
+      if [[ "$state" == "down" ]]; then
+        changes+=$'\n'"[!] Layanan $unit MATI (status: ${raw:-unknown})"
+      else
+        changes+=$'\n'"[OK] Layanan $unit hidup kembali"
+      fi
+    elif [[ -z "$prev" && "$state" == "down" ]]; then
+      changes+=$'\n'"[!] Layanan $unit MATI (status: ${raw:-unknown})"
+    fi
+  done
+  # Simpan keadaan terbaru (600) agar cek berikutnya bisa membandingkan.
+  mkdir -p "$(dirname "$SERVICE_STATE")" 2>/dev/null || true
+  local tmp
+  tmp="$(mktemp "$(dirname "$SERVICE_STATE")/.service-state.XXXXXX" 2>/dev/null)" || tmp=""
+  if [[ -n "$tmp" ]]; then
+    printf '%s' "$new_state" > "$tmp" && chmod 600 "$tmp" 2>/dev/null \
+      && mv -f "$tmp" "$SERVICE_STATE" || rm -f "$tmp"
+  fi
+  if [[ -n "$changes" ]]; then
+    notify_telegram "PERUBAHAN LAYANAN NS Panel
+Server: $(hostname 2>/dev/null)  Waktu: $(date '+%F %T')$changes"
+  fi
+}
 hash_of() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
 quarantine() { # file -> pindah ke karantina bertimestamp
   local f="$1" d="$QUAR_DIR/$(date +%Y%m%d%H%M%S)-$(echo "$f" | tr '/' '_')"
@@ -67,6 +166,7 @@ make_baseline() {
 in_list() { grep -qxF "$1" "$2" 2>/dev/null; }
 
 check_all() {
+  ALERTS=0; FIXES=0; ALERT_LINES=(); FIX_LINES=()
   echo "== Cek Keamanan NS Panel $(date '+%F %T') (fix=$FIX) =="
   log "Cek keamanan dimulai fix=$FIX"
   [[ -f "$BASE_DIR/users.txt" ]] || { echo "Baseline belum ada, membuat dulu..."; make_baseline; }
@@ -205,15 +305,19 @@ check_all() {
   perm="$(stat -c '%a' /etc/passwd 2>/dev/null)"; [[ "$perm" == "644" ]] || alert "/etc/passwd izin $perm (seharusnya 644)"
   perm="$(stat -c '%a' /etc/shadow 2>/dev/null)"; [[ "$perm" =~ ^6[04]0$ ]] || alert "/etc/shadow izin $perm (seharusnya 640/600)"
 
-  echo "== Selesai: $ALERTS peringatan. Log: $LOG_FILE =="
-  log "Cek selesai: $ALERTS peringatan fix=$FIX"
+  # 11) layanan inti mati/hidup (hanya --check; notifikasi Telegram
+  # hanya bila keadaan berubah, lihat check_services).
+  check_services
+
+  echo "== Selesai: $ALERTS peringatan, $FIXES perbaikan. Log: $LOG_FILE =="
+  log "Cek selesai: $ALERTS peringatan, $FIXES perbaikan fix=$FIX"
   [[ $ALERTS -eq 0 ]] && ok "Tidak ada tanda penyusupan terdeteksi."
   return 0
 }
 
 case "$MODE" in
   baseline) make_baseline ;;
-  check) check_all ;;
+  check) check_all; notify_security ;;
   report)
     check_all
     echo ""
