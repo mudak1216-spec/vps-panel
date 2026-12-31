@@ -44,7 +44,7 @@ EOF
 
 clear
 echo -e "${Y}┌──────────────────────────────────────────────────────────────┐${NC}"
-echo -e "${Y}│${NC}                      ${W}NS TUNNELING VIP v86${NC}                  ${Y}│${NC}"
+echo -e "${Y}│${NC}                      ${W}NS TUNNELING VIP v87${NC}                  ${Y}│${NC}"
 echo -e "${Y}└──────────────────────────────────────────────────────────────┘${NC}"
 
 if [ "${EUID}" -ne 0 ]; then
@@ -272,7 +272,7 @@ load_installer_domains() {
     done < "$f"
 }
 
-# --- Auto-pointing Cloudflare di alur domain (v86) ---------------------
+# --- Auto-pointing Cloudflare di alur domain (v87) ---------------------
 # Kredensial Cloudflare diminta tersembunyi dan OPSIONAL: pilihan
 # 1) API Token (izin Zone.DNS Edit, disarankan) atau 2) Email +
 # Global API Key (akses PENUH akun, ada peringatan di layar).
@@ -426,6 +426,144 @@ cf_manual_instructions() { # $1=ip
     done
     [[ -n "${NS_NSDNS:-}" ]] && echo "   NS  $NS_NSDNS -> $DOMAIN_VIP"
 }
+cf_json_zones() { # baris "nama<TAB>id" dari .result[]
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import json,sys
+try:
+    for r in json.load(sys.stdin).get("result") or []:
+        if isinstance(r, dict) and r.get("name") and r.get("id"):
+            print(r["name"] + "\t" + r["id"])
+except Exception: pass' <<<"$1" 2>/dev/null
+        return 0
+    fi
+    if command -v jq >/dev/null 2>&1; then
+        jq -r '.result[]? | select(.name and .id) | "\(.name)\t\(.id)"' <<<"$1" 2>/dev/null || true
+        return 0
+    fi
+    # Fallback kasar tanpa python3/jq: pasangan "id"/"name" berurutan.
+    grep -oE '"(id|name)"[[:space:]]*:[[:space:]]*"[^"]*"' <<<"$1" \
+        | sed -E 's/"(id|name)"[[:space:]]*:[[:space:]]*"([^"]*)"/\1 \2/' \
+        | awk '$1=="id"{id=$2} $1=="name" && id!=""{print $2"\t"id; id=""}' || true
+}
+cf_json_total_pages() {
+    local out=""
+    if command -v python3 >/dev/null 2>&1; then
+        out="$(python3 -c 'import json,sys
+try: print((json.load(sys.stdin).get("result_info") or {}).get("total_pages") or 1)
+except Exception: print(1)' <<<"$1" 2>/dev/null || true)"
+    fi
+    [[ "$out" =~ ^[0-9]+$ ]] || out="$(grep -oE '"total_pages"[[:space:]]*:[[:space:]]*[0-9]+' <<<"$1" | grep -oE '[0-9]+$' | head -n1)"
+    [[ "$out" =~ ^[0-9]+$ ]] || out=1
+    printf '%s' "$out"
+}
+# Mode 3 (v87): email + Global API Key DULU, lalu daftar domain akun
+# Cloudflare ditampilkan bernomor untuk dipilih, terakhir prefix host
+# (default vip) -> DOMAIN_VIP=<prefix>.<zona>. Kredensial diekspor
+# agar cloudflare_autopoint() memakai yang sama tanpa prompt kedua.
+# Return 1 = gagal (API/kosong/batal); pemanggil fallback ketik manual.
+cf_pick_domain_mode3() { # $1 = tty untuk prompt
+    local tty_in="${1:-}" email="" apikey="" body="" page=1 total=1
+    local -a zone_names=() zone_ids=()
+    email="$(printf '%s' "${CF_EMAIL:-${CLOUDFLARE_EMAIL:-}}" | tr -d '[:space:]')"
+    apikey="$(printf '%s' "${CF_API_KEY:-${CLOUDFLARE_API_KEY:-}}" | tr -d '[:space:]')"
+    if [[ -z "$email" || -z "$apikey" ]] && [[ -r /etc/ns-panel/cloudflare.conf ]]; then
+        [[ -z "$email" ]] && email="$(sed -n 's/^CF_EMAIL=//p' /etc/ns-panel/cloudflare.conf | head -n1 | tr -d '[:space:]')"
+        [[ -z "$apikey" ]] && apikey="$(sed -n 's/^CF_API_KEY=//p' /etc/ns-panel/cloudflare.conf | head -n1 | tr -d '[:space:]')"
+    fi
+    echo ""
+    echo -e "${G}Cloudflare (mode NS otomatis):${NC}"
+    if [[ -z "$email" || -z "$apikey" ]]; then
+        echo -e "${Y}  PERINGATAN: Global API Key memberi akses PENUH ke akun Cloudflare Anda.${NC}"
+        echo -e "${Y}  Jangan bagikan ke siapa pun. Key tidak ditampilkan dan tidak${NC}"
+        echo -e "${Y}  disimpan kecuali Anda menyetujui nanti.${NC}"
+        if [[ -t 0 ]]; then
+            read -rp "  Email Cloudflare: " email || email=""
+            read -rsp "  Global API Key: " apikey || apikey=""
+        elif [[ -n "$tty_in" ]]; then
+            read -rp "  Email Cloudflare: " email < "$tty_in" || email=""
+            read -rsp "  Global API Key: " apikey < "$tty_in" || apikey=""
+        else
+            return 1
+        fi
+        echo ""
+        email="$(printf '%s' "$email" | tr -d '[:space:]')"
+        apikey="$(printf '%s' "$apikey" | tr -d '[:space:]')"
+        if [[ -z "$email" || -z "$apikey" ]]; then
+            echo -e "${Y} Email/Global API Key kosong; domain diisi manual.${NC}"
+            return 1
+        fi
+        CF_CRED_FROM_PROMPT=1
+    else
+        echo "  Memakai kredensial Cloudflare yang sudah ada."
+    fi
+    CF_AUTH_MODE="key"; CF_EMAIL="$email"; CF_API_KEY="$apikey"
+    export CF_EMAIL CF_API_KEY CF_AUTH_MODE CF_CRED_FROM_PROMPT
+    echo "  Mengambil daftar domain dari Cloudflare..."
+    while (( page <= total && page <= 20 )); do
+        body="$(cf_api GET "/zones?per_page=50&page=$page&status=active" || true)"
+        if [[ -z "$body" ]] || ! cf_json_success "$body"; then
+            CF_LAST_ERROR="$(cf_json_error "$body")"
+            echo -e "${R} Gagal mengambil daftar domain Cloudflare: ${CF_LAST_ERROR:-tidak ada jawaban dari API (jaringan/timeout)}${NC}"
+            echo -e "${Y} Periksa email/Global API Key, atau isi domain manual di bawah.${NC}"
+            return 1
+        fi
+        total="$(cf_json_total_pages "$body")"
+        local _n _id
+        while IFS=$'\t' read -r _n _id; do
+            [[ -n "$_n" && -n "$_id" ]] || continue
+            zone_names+=("$_n"); zone_ids+=("$_id")
+        done <<<"$(cf_json_zones "$body")"
+        page=$((page+1))
+    done
+    if (( ${#zone_names[@]} == 0 )); then
+        echo -e "${Y} Tidak ada domain aktif di akun Cloudflare ini; isi domain manual di bawah.${NC}"
+        return 1
+    fi
+    echo -e "${G}Pilih domain yang mau digunakan:${NC}"
+    local i
+    for i in "${!zone_names[@]}"; do
+        printf '  %2d) %s\n' "$((i+1))" "${zone_names[$i]}"
+    done
+    local pick="" zone="" prefix=""
+    while true; do
+        if [[ -t 0 ]]; then
+            read -rp "  Nomor domain [1]: " pick || return 1
+        else
+            read -rp "  Nomor domain [1]: " pick < "$tty_in" || return 1
+        fi
+        pick="$(printf '%s' "$pick" | tr -d '[:space:]')"
+        [[ -z "$pick" ]] && pick=1
+        if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#zone_names[@]} )); then
+            zone="${zone_names[$((pick-1))]}"
+            CF_PICKED_ZONE_NAME="$zone"
+            CF_PICKED_ZONE_ID="${zone_ids[$((pick-1))]}"
+            export CF_PICKED_ZONE_NAME CF_PICKED_ZONE_ID
+            break
+        fi
+        echo -e "${R} Pilihan harus nomor 1-${#zone_names[@]}.${NC}"
+    done
+    while true; do
+        if [[ -t 0 ]]; then
+            read -rp "  Prefix host [vip]: " prefix || return 1
+        else
+            read -rp "  Prefix host [vip]: " prefix < "$tty_in" || return 1
+        fi
+        prefix="$(printf '%s' "$prefix" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+        [[ -z "$prefix" ]] && prefix="vip"
+        prefix="${prefix%.}"
+        if [[ "$prefix" == *.* ]]; then
+            # Ketik nama host lengkap sekalian: pakai apa adanya.
+            if [[ "$prefix" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
+                DOMAIN_VIP="$prefix"; break
+            fi
+        elif [[ "$prefix" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+            DOMAIN_VIP="$prefix.$zone"; break
+        fi
+        echo -e "${R} Prefix tidak valid (huruf, angka, '-'), contoh: vip${NC}"
+    done
+    echo -e "${G} Domain dipilih: $DOMAIN_VIP (zona $zone)${NC}"
+    return 0
+}
 # Tawarkan + jalankan auto-pointing. $1 = tty untuk prompt (boleh kosong).
 # Selalu return 0: kegagalan DNS tidak boleh menggagalkan instalasi.
 cloudflare_autopoint() {
@@ -532,6 +670,10 @@ cloudflare_autopoint() {
     CF_API_TOKEN="$token"; CF_EMAIL="$email"; CF_API_KEY="$apikey"
     export CF_API_TOKEN CF_EMAIL CF_API_KEY CF_AUTH_MODE
     declare -gA CF_ZONE_CACHE=()
+    if [[ -n "${CF_PICKED_ZONE_NAME:-}" && -n "${CF_PICKED_ZONE_ID:-}" ]]; then
+        CF_ZONE_CACHE["$CF_PICKED_ZONE_NAME"]="$CF_PICKED_ZONE_ID"
+        CF_ZONE_CACHE["$DOMAIN_VIP"]="$CF_PICKED_ZONE_ID"
+    fi
     echo -e "${G} Auto-pointing Cloudflare untuk $DOMAIN_VIP -> $ip ...${NC}"
     local ok=0 fail_n=0 _ns
     if cf_upsert_record A "$DOMAIN_VIP" "$ip"; then
@@ -567,7 +709,7 @@ cloudflare_autopoint() {
         echo -e "${G} Semua record dibuat. Tunggu propagasi DNS 1-5 menit.${NC}"
     fi
     # Simpan kredensial hanya atas persetujuan eksplisit (untuk update nanti).
-    if [[ "$cred_source" == "prompt" ]] && { [[ -t 0 ]] || [[ -n "$tty_in" ]]; }; then
+    if { [[ "$cred_source" == "prompt" ]] || [[ -n "${CF_CRED_FROM_PROMPT:-}" ]]; } && { [[ -t 0 ]] || [[ -n "$tty_in" ]]; }; then
         if [[ -t 0 ]]; then
             read -rp "  Simpan kredensial ke /etc/ns-panel/cloudflare.conf (0600) untuk update berikutnya? [y/N]: " save_ans || save_ans=""
         else
@@ -727,7 +869,7 @@ input_domain_ns() {
         echo -e "${G}Pilih mode domain:${NC}"
         echo "  1) Domain utama saja (tanpa NS, SlowDNS dilewati, bisa diatur nanti dari menu)"
         echo "  2) Domain utama + NS SlowDNS (isi NS 1FTunnel, NS HC, NS Xray, NS NSDNS opsional)"
-        echo "  3) Domain utama + NS otomatis dari domain (ns1/ns2/ns3.<domain>)"
+        echo "  3) Cloudflare: masuk email + Global API Key, pilih domain, NS otomatis (ns1/ns2/ns3)"
         local _choice=""
         while true; do
             if [[ -t 0 ]]; then
@@ -742,6 +884,12 @@ input_domain_ns() {
             esac
         done
         echo ""
+    fi
+    if [[ "$domain_mode" == "3" && -z "${DOMAIN_VIP:-}" ]]; then
+        shown_prompt=1
+        # Email + Global API Key dulu, pilih domain dari akun, prefix
+        # host; gagal = fallback ketik domain manual di bawah.
+        cf_pick_domain_mode3 "$tty_in" || true
     fi
     if [[ -z "${DOMAIN_VIP:-}" ]]; then
         shown_prompt=1
