@@ -164,6 +164,10 @@ NSD_HELPER='/usr/local/sbin/ns-slowdns-display'
 type nsd_load >/dev/null 2>&1 && nsd_load || true
 # Kompat: FT_NS/FT_PUB/HC_NS/HC_PUB kini dari helper (NSD_*).
 FT_NS="${NSD_TUNNEL:-}"; FT_PUB="${NSD_PUB:-}"
+# Header akun wajib pubkey hasil derive dari privkey (nsd_load), bukan
+# file .pub yang dibaca sebelum helper dimuat dan bisa basi.
+[[ -n "${NSD_PUB:-}" ]] && PUB="$NSD_PUB"
+[[ -n "${NSD_TUNNEL:-}" ]] && NS="$NSD_TUNNEL"
 HC_NS="${NSD_HC:-}"; HC_PUB="${NSD_HC_PUB:-}"
 # v11 #1: Host = domain Host VPS; bila /etc/xray/domain kosong, pakai IP VPS.
 if [[ -z "$DOMAIN" ]]; then
