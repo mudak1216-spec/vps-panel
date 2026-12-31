@@ -1,0 +1,140 @@
+#!/bin/bash
+# NS Panel - helper notifikasi Telegram.
+#
+# Konfigurasi: /etc/ns-panel/telegram.conf (600, root) berisi:
+#   BOT_TOKEN=123456:ABC-DEF...
+#   CHAT_ID=123456789          (boleh negatif untuk grup, atau @channel)
+# Diatur lewat menu "telegram". Bila file tidak ada / tidak lengkap /
+# format tidak valid, helper ini diam saja dan keluar 0 (no-op), jadi
+# aman dipanggil dari cron/timer/hook mana pun tanpa syarat.
+#
+# Pemakaian:
+#   ns-telegram "pesan"                 kirim pesan teks (sendMessage)
+#   ns-telegram --file <path> [caption] kirim berkas (sendDocument)
+#
+# Token TIDAK PERNAH dicetak (termasuk di pesan error). Timeout 15 detik.
+# Keluar bukan-nol hanya bila konfigurasi ada tapi pengiriman gagal,
+# atau pemakaian salah saat konfigurasi ada.
+set +x
+umask 077
+
+CONF="${NS_TELEGRAM_CONF:-/etc/ns-panel/telegram.conf}"
+API_BASE="${NS_TELEGRAM_API_BASE:-https://api.telegram.org}"
+
+# --- Baca konfigurasi tanpa source (file tidak dieksekusi) -------------
+BOT_TOKEN=""
+CHAT_ID=""
+if [[ -f "$CONF" ]]; then
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        _line="${_line%$'\r'}"
+        case "$_line" in
+            BOT_TOKEN=*) BOT_TOKEN="${_line#BOT_TOKEN=}" ;;
+            CHAT_ID=*)   CHAT_ID="${_line#CHAT_ID=}" ;;
+        esac
+    done < "$CONF" 2>/dev/null
+    unset _line
+fi
+# Buang spasi dan tanda kutip pembungkus bila ada.
+BOT_TOKEN="${BOT_TOKEN//[[:space:]]/}"
+CHAT_ID="${CHAT_ID//[[:space:]]/}"
+BOT_TOKEN="${BOT_TOKEN#[\"\']}"; BOT_TOKEN="${BOT_TOKEN%[\"\']}"
+CHAT_ID="${CHAT_ID#[\"\']}";     CHAT_ID="${CHAT_ID%[\"\']}"
+
+# Belum dikonfigurasi / tidak lengkap / format tidak valid: no-op.
+if [[ ! "$BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]]; then
+    exit 0
+fi
+if [[ ! "$CHAT_ID" =~ ^-?[0-9]+$ && ! "$CHAT_ID" =~ ^@[A-Za-z0-9_]{4,}$ ]]; then
+    exit 0
+fi
+
+usage() {
+    echo "Pemakaian: ns-telegram \"pesan\"" >&2
+    echo "           ns-telegram --file <path> [caption]" >&2
+}
+
+if ! command -v curl >/dev/null 2>&1; then
+    echo "ns-telegram: curl tidak ditemukan, pesan Telegram tidak terkirim." >&2
+    exit 1
+fi
+
+# Escape nilai untuk berkas konfigurasi curl (string berpetik ganda).
+cfg_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
+# Kirim dan periksa jawaban API ("ok":true). URL berisi token dan isi
+# pesan dilewatkan lewat konfigurasi curl di stdin (-K -), BUKAN argumen
+# baris perintah, agar tidak terlihat user lokal lain lewat ps. stderr
+# curl juga dibuang agar token tidak bocor ke log/terminal.
+# Pemakaian: send_api <method> <data-urlencode|form> <nilai> [...]
+send_api() {
+    local method="$1"; shift
+    local cfg resp
+    cfg="url = \"$(cfg_escape "${API_BASE}/bot${BOT_TOKEN}/${method}")\""$'\n'
+    while [[ $# -ge 2 ]]; do
+        cfg+="$1 = \"$(cfg_escape "$2")\""$'\n'
+        shift 2
+    done
+    resp="$(printf '%s' "$cfg" | curl -s -K - --max-time 15 \
+        --connect-timeout 10 -X POST 2>/dev/null)"
+    if [[ "$resp" == *'"ok":true'* || "$resp" == *'"ok": true'* ]]; then
+        return 0
+    fi
+    echo "ns-telegram: gagal mengirim ke Telegram (periksa token/chat ID dan koneksi)." >&2
+    return 1
+}
+
+case "${1:-}" in
+    --file)
+        file="${2:-}"
+        if [[ -z "$file" ]]; then
+            usage
+            exit 2
+        fi
+        if [[ ! -f "$file" ]]; then
+            echo "ns-telegram: berkas tidak ditemukan: $file" >&2
+            exit 1
+        fi
+        shift 2
+        caption="$*"
+        # Batas caption Telegram 1024 karakter.
+        if (( ${#caption} > 1024 )); then
+            caption="${caption:0:1021}..."
+        fi
+        if [[ -n "$caption" ]]; then
+            send_api sendDocument \
+                form "chat_id=${CHAT_ID}" \
+                form "document=@${file}" \
+                form "caption=${caption}"
+        else
+            send_api sendDocument \
+                form "chat_id=${CHAT_ID}" \
+                form "document=@${file}"
+        fi
+        ;;
+    --help|-h)
+        usage
+        ;;
+    "")
+        usage
+        exit 2
+        ;;
+    *)
+        msg="$*"
+        # Batas pesan Telegram 4096 karakter.
+        if (( ${#msg} > 4096 )); then
+            msg="${msg:0:4093}..."
+        fi
+        send_api sendMessage \
+            data-urlencode "chat_id=${CHAT_ID}" \
+            data-urlencode "text=${msg}" \
+            data-urlencode "disable_web_page_preview=true"
+        ;;
+esac
