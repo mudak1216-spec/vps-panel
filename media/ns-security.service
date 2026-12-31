@@ -1,0 +1,7 @@
+[Unit]
+Description=NS Panel integrity watchdog (cek penyusupan)
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ns-security --check --fix
