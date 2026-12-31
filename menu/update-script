@@ -97,6 +97,11 @@ fetch_all() { # $1=daftar $2=subdir-repo $3=jenis(script|unit)
         fi
         if [[ "$3" == "unit" ]]; then
             check_unit "$STAGE_DIR/$2/$f" || { FAILED="$FAILED $2/$f(unit)"; continue; }
+        elif [[ "$3" == "python" ]]; then
+            { head -n1 "$STAGE_DIR/$2/$f" | grep -q '^#!.*python' \
+                && { ! command -v python3 >/dev/null 2>&1 \
+                     || python3 -m py_compile "$STAGE_DIR/$2/$f" 2>/dev/null; }; } \
+                || { FAILED="$FAILED $2/$f(python)"; continue; }
         else
             check_script "$STAGE_DIR/$2/$f" || { FAILED="$FAILED $2/$f(sintaks)"; continue; }
         fi
@@ -112,6 +117,9 @@ fetch_all "$UNIT_FILES" media unit
 # tidak pernah sampai ke VPS yang hanya update lewat menu.
 fetch_all "install-slowdns-merged ns-slowdns-rules-apply" slowdns-merged script
 fetch_all "slowdns.service slowdns-hc.service slowdns-rules.service" slowdns-merged unit
+# ns-udpgw (python, /usr/local/bin): dulu tidak ikut update, jadi
+# perbaikan protokol UDPGW tidak pernah sampai ke VPS.
+fetch_all "ns-udpgw" media python
 
 echo -e "Terunduh & lolos cek: ${G}$OK_COUNT${NC}/$TOTAL"
 if [[ -n "$FAILED" ]]; then
@@ -190,6 +198,8 @@ for f in slowdns.service slowdns-hc.service slowdns-rules.service; do
     [[ -s "$STAGE_DIR/slowdns-merged/$f" ]] && install_one "$STAGE_DIR/slowdns-merged/$f" "$MERGED_LIB/$f" 644
 done
 [[ -s "$STAGE_DIR/slowdns-merged/install-slowdns-merged" ]] && install_one "$STAGE_DIR/slowdns-merged/install-slowdns-merged" "$SBIN_DIR/ns-slowdns-setup" 750
+mkdir -p /usr/local/bin 2>/dev/null || true
+[[ -s "$STAGE_DIR/media/ns-udpgw" ]] && install_one "$STAGE_DIR/media/ns-udpgw" "/usr/local/bin/ns-udpgw" 755
 # SlowDNS merged sudah terpasang: jalankan installer barunya supaya
 # unit dirender ulang dari file domain, pubkey diturunkan ulang dari
 # privkey server, dan service di-restart dengan konfigurasi terbaru.
@@ -207,6 +217,11 @@ if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     # Timer yang sudah aktif di-restart agar unit baru terbaca;
     # timer nonaktif dibiarkan nonaktif (update tidak mengubah status).
+    for t in udp-mini-1 udp-mini-2 udp-mini-3; do
+        if systemctl is-active --quiet "$t" 2>/dev/null; then
+            systemctl restart "$t" >/dev/null 2>&1 || true
+        fi
+    done
     for t in ns-security.timer ns-limit-login.timer ns-backup.timer ns-cert.timer; do
         if systemctl is-active --quiet "$t" 2>/dev/null; then
             systemctl restart "$t" >/dev/null 2>&1 || true
