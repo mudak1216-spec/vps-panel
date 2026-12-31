@@ -549,7 +549,7 @@ cf_pick_domain_mode3() { # $1 = tty untuk prompt
             read -rp "  Prefix host [acak]: " prefix < "$tty_in" || return 1
         fi
         prefix="$(printf '%s' "$prefix" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
-        [[ -z "$prefix" ]] && prefix="vip-$(od -An -N3 -tx1 /dev/urandom | tr -d " \n")"
+        [[ -z "$prefix" ]] && prefix="$(od -An -N3 -tx1 /dev/urandom | tr -d " \n")"
         prefix="${prefix%.}"
         if [[ "$prefix" == *.* ]]; then
             # Ketik nama host lengkap sekalian: pakai apa adanya.
