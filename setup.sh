@@ -44,7 +44,7 @@ EOF
 
 clear
 echo -e "${Y}┌──────────────────────────────────────────────────────────────┐${NC}"
-echo -e "${Y}│${NC}                      ${W}NS TUNNELING VIP v84${NC}                  ${Y}│${NC}"
+echo -e "${Y}│${NC}                      ${W}NS TUNNELING VIP v85${NC}                  ${Y}│${NC}"
 echo -e "${Y}└──────────────────────────────────────────────────────────────┘${NC}"
 
 if [ "${EUID}" -ne 0 ]; then
@@ -1393,7 +1393,7 @@ stage_nsdns_payload() {
     # belum ada, atau mempertahankan material lama di /opt/nsdns.
     # Dulu material wajib di sini, stage gagal hanya jadi peringatan,
     # NSDNS+demux tidak terpasang, UDP53 blackhole.
-    for _f in nsdns-server nsdns.service nsdns-keygen.py; do
+    for _f in nsdns-server nsdns-server-arm64 nsdns-keygen nsdns.service nsdns-keygen.py; do
         fetch_file "nsdns/$_f" "$NSDNS_STAGE/nsdns/$_f" || return 1
     done
     for _f in server-material.json server-noise.key server-pubkey.txt; do
@@ -1405,7 +1405,7 @@ stage_nsdns_payload() {
     fetch_file "slowdns-merged/ns-slowdns-rules-apply" "$NSDNS_STAGE/slowdns-merged/ns-slowdns-rules-apply" || return 1
     fetch_file "menu/ns-slowdns-display" "$NSDNS_STAGE/menu/ns-slowdns-display" || return 1
     chmod 0750 "$NSDNS_STAGE/install-nsdns.sh" || return 1
-    chmod 0755 "$NSDNS_STAGE/nsdns/nsdns-server" "$NSDNS_STAGE/nsdns/nsdns-keygen.py" \
+    chmod 0755 "$NSDNS_STAGE/nsdns/nsdns-server" "$NSDNS_STAGE/nsdns/nsdns-server-arm64" "$NSDNS_STAGE/nsdns/nsdns-keygen" "$NSDNS_STAGE/nsdns/nsdns-keygen.py" \
         "$NSDNS_STAGE/slowdns-merged/ns-slowdns-rules-apply" \
         "$NSDNS_STAGE/menu/ns-slowdns-display" || return 1
     chmod 0600 "$NSDNS_STAGE/nsdns/nsdns.service" || return 1
