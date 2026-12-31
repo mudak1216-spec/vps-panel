@@ -44,7 +44,7 @@ EOF
 
 clear
 echo -e "${Y}┌──────────────────────────────────────────────────────────────┐${NC}"
-echo -e "${Y}│${NC}                      ${W}NS TUNNELING VIP v83${NC}                  ${Y}│${NC}"
+echo -e "${Y}│${NC}                      ${W}NS TUNNELING VIP v84${NC}                  ${Y}│${NC}"
 echo -e "${Y}└──────────────────────────────────────────────────────────────┘${NC}"
 
 if [ "${EUID}" -ne 0 ]; then
@@ -1862,6 +1862,22 @@ EOF
 systemctl daemon-reload >/dev/null 2>&1 || true
 systemctl enable --now ns-security.timer >/dev/null 2>&1 || true
 print_success "Watchdog Keamanan (cek tiap 15 menit)"
+
+# v84: helper Telegram/backup/sertifikat/limit-login + timer
+for _h in ns-telegram ns-backup-run ns-cert-check ns-limit-login; do
+    fetch_file "media/$_h" "/usr/local/sbin/$_h" >/dev/null 2>&1 || true
+    chmod 755 "/usr/local/sbin/$_h" 2>/dev/null || true
+done
+for _u in ns-backup ns-cert ns-limit-login; do
+    fetch_file "media/$_u.service" "/etc/systemd/system/$_u.service" >/dev/null 2>&1 || true
+    fetch_file "media/$_u.timer" "/etc/systemd/system/$_u.timer" >/dev/null 2>&1 || true
+done
+mkdir -p /etc/ns-panel /root/backup; chmod 700 /etc/ns-panel /root/backup
+[[ -f /etc/ns-panel/limit-login.conf ]] || { fetch_file "media/limit-login.conf" "/etc/ns-panel/limit-login.conf" >/dev/null 2>&1 || printf 'MAX_LOGIN=2\nENABLED=1\n' > /etc/ns-panel/limit-login.conf; }
+chmod 600 /etc/ns-panel/limit-login.conf 2>/dev/null || true
+systemctl daemon-reload >/dev/null 2>&1 || true
+systemctl enable --now ns-backup.timer ns-cert.timer ns-limit-login.timer >/dev/null 2>&1 || true
+print_success "Telegram manual, backup harian, cek sertifikat, limit login"
 }
 
 function ins_restart(){
@@ -1901,7 +1917,7 @@ function menu(){
     clear
     print_install "Memasang Menu Packet"
     mkdir -p /usr/local/sbin
-    MENU_FILES="addhost addhy addss addssh addslowdns addtr addvless addws edit-quota autobackup autokill autoreboot backup bw cek-keamanan cekakun cekhy ceklim ceklimslowdns cekloginslowdns cekss cekssh cektr cekvless cekws change-color clearcache clearlog delexp delexpslowdns delhy delss delssh delslowdns deltr delvless delws fixcert fixweb ns-cert-lib ns-nat-ports ns-onering-link cek-udp fix-haproxy limitspeed lock m-hy m-sshws m-slowdns ns-slowdns-display m-ssws m-system m-trojan m-vless m-vmess member memberslowdns menu menu-backup ns-slowdns pasangdomain prot renewhy renewss renewssh renewslowdns renewtr renewvless renewws restart restore-backup restore run sdo speedtest tendang tendangslowdns killuser lockxray editpass trial trialhy trialss trialtr trialvless trialws trialslowdns udepe ui-theme unlock update-menu web-accounts xp"
+    MENU_FILES="addhost addhy addss addssh addslowdns addtr addvless addws edit-quota autobackup autokill autoreboot backup bw cek-keamanan telegram backup-otomatis cek-sertifikat limit-login laporan-bandwidth update-script cekakun cekhy ceklim ceklimslowdns cekloginslowdns cekss cekssh cektr cekvless cekws change-color clearcache clearlog delexp delexpslowdns delhy delss delssh delslowdns deltr delvless delws fixcert fixweb ns-cert-lib ns-nat-ports ns-onering-link cek-udp fix-haproxy limitspeed lock m-hy m-sshws m-slowdns ns-slowdns-display m-ssws m-system m-trojan m-vless m-vmess member memberslowdns menu menu-backup ns-slowdns pasangdomain prot renewhy renewss renewssh renewslowdns renewtr renewvless renewws restart restore-backup restore run sdo speedtest tendang tendangslowdns killuser lockxray editpass trial trialhy trialss trialtr trialvless trialws trialslowdns udepe ui-theme unlock update-menu web-accounts xp"
     local missing=""
     for file in $MENU_FILES; do
         if fetch_file "menu/$file" "/usr/local/sbin/$file" >/dev/null 2>&1; then
