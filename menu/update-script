@@ -61,7 +61,7 @@ echo -e "Sumber : $BASE"
 echo -e "Tujuan : $SBIN_DIR (menu+helper), $SYSTEMD_DIR (unit)"
 [[ $DRY_RUN -eq 1 ]] && echo -e "${Y}Mode dry-run: tidak ada file yang dipasang.${NC}"
 if [[ $YES -eq 0 && -t 0 ]]; then
-    read -rp "Lanjutkan update? [y/N]: " jawab || jawab=""
+    echo -e "${Y}Lanjutkan update? Ketik y lalu Enter, atau Enter saja untuk batal.${NC}"; read -rp "Pilihan [y/N]: " jawab || jawab=""
     [[ "$jawab" =~ ^[Yy]$ ]] || { echo "Dibatalkan."; exit 0; }
 fi
 
