@@ -1,0 +1,239 @@
+#!/bin/bash
+# NS Panel - menu notifikasi Telegram.
+# Mengatur /etc/ns-panel/telegram.conf (BOT_TOKEN + CHAT_ID, 600 root)
+# yang dipakai helper ns-telegram untuk peringatan keamanan, layanan
+# mati, dan notifikasi lain. Token tidak pernah ditampilkan.
+R="\e[1;31m"
+G="\e[92;1m"
+NC="\e[0m"
+# Tema warna menu (diatur lewat menu [11] COLOUR).
+COLOR_CONF="/etc/autoscript-vip/menu-color.conf"
+[[ -f "$COLOR_CONF" ]] && . "$COLOR_CONF" >/dev/null 2>&1 || true
+# Helper tampilan bersama (ui-theme); bila tidak ada, pakai fallback di bawah.
+_UI_THEME=""
+for _ui_p in "$(dirname "${BASH_SOURCE[0]:-$0}")/ui-theme" /usr/local/sbin/ui-theme; do
+    [[ -f "$_ui_p" ]] && { _UI_THEME="$_ui_p"; break; }
+done
+[[ -n "$_UI_THEME" ]] && . "$_UI_THEME" || true
+unset _ui_p _UI_THEME
+# Fallback tampilan bila ui-theme tidak ditemukan (instalasi lama):
+# fungsi yang sama, gaya polos tanpa kotak. Script tetap jalan.
+if ! type ui_title >/dev/null 2>&1; then
+: "${FR:=\033[38;5;81m}"; : "${GD:=\033[38;5;114m}"; : "${TT:=\033[1;38;5;81m}"
+: "${NM:=\033[38;5;81m}"; : "${WH:=\033[1;97m}"; : "${CY:=\033[38;5;81m}"
+: "${GN:=\033[38;5;114m}"; : "${RD:=\033[38;5;196m}"; : "${GR:=\033[38;5;245m}"
+: "${R:=\033[1;31m}"; : "${G:=\033[92;1m}"; : "${NC:=\033[0m}"
+ui_title() { echo -e "${TT}$1${NC}"; }
+ui_end() { :; }
+ui_sep() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_bar_top() { ui_sep; }
+ui_bar_sep() { ui_sep; }
+ui_bar_bot() { ui_sep; }
+ui_section() { echo -e "${GD}▶ $1${NC}"; }
+ui_group() { echo -e "${GD}▶ $1${NC}"; }
+ui_row() { echo -e " $1"; }
+ui_center() { echo -e " $1"; }
+ui_item() { if [[ "$1" == "0" || "$1" == "00" ]]; then printf '  %b[%2s]%b %s\n' "$RD" "$1" "$NC" "$2"; else printf '  %b[%2s]%b %s\n' "$NM" "$1" "$NC" "$2"; fi; }
+ui_kv() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_kv_plain() { printf ' %b%-15s%b : %b%s%b\n' "$GD" "$1" "$GR" "$WH" "$2" "$NC"; }
+ui_divider() { echo -e "${FR}───────────────────────────────────────────────────${NC}"; }
+ui_ok() { printf '%b[OK]%b %s\n' "$GN" "$NC" "$1"; }
+ui_err() { printf '%b[ERROR]%b %s\n' "$R" "$NC" "$1"; }
+ui_note() { printf '%b%s%b\n' "$GR" "$1" "$NC"; }
+fi
+
+CONF="${NS_TELEGRAM_CONF:-/etc/ns-panel/telegram.conf}"
+CONF_DIR="$(dirname "$CONF")"
+
+# Helper ns-telegram: PATH, lokasi instalasi panel, atau layout repo.
+find_helper() {
+    local p
+    if [[ -n "${NS_TELEGRAM_HELPER:-}" && -x "$NS_TELEGRAM_HELPER" ]]; then
+        echo "$NS_TELEGRAM_HELPER"; return 0
+    fi
+    for p in "$(command -v ns-telegram 2>/dev/null)" \
+             /usr/local/sbin/ns-telegram /usr/local/bin/ns-telegram \
+             "$(dirname "${BASH_SOURCE[0]:-$0}")/ns-telegram" \
+             "$(dirname "${BASH_SOURCE[0]:-$0}")/../media/ns-telegram"; do
+        if [[ -n "$p" && -x "$p" ]]; then echo "$p"; return 0; fi
+    done
+    return 1
+}
+
+# Baca konfigurasi tanpa source; token hanya dicek ada/format, tidak
+# pernah dicetak. Hasil: CFG_TOKEN_OK (0/1), CFG_CHAT_ID.
+read_conf() {
+    CFG_TOKEN_OK=0
+    CFG_CHAT_ID=""
+    local token="" line
+    if [[ -f "$CONF" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%$'\r'}"
+            case "$line" in
+                BOT_TOKEN=*) token="${line#BOT_TOKEN=}" ;;
+                CHAT_ID=*)   CFG_CHAT_ID="${line#CHAT_ID=}" ;;
+            esac
+        done < "$CONF" 2>/dev/null
+    fi
+    token="${token//[[:space:]]/}"
+    token="${token#[\"\']}"; token="${token%[\"\']}"
+    CFG_CHAT_ID="${CFG_CHAT_ID//[[:space:]]/}"
+    CFG_CHAT_ID="${CFG_CHAT_ID#[\"\']}"; CFG_CHAT_ID="${CFG_CHAT_ID%[\"\']}"
+    [[ "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] && CFG_TOKEN_OK=1
+    # Jangan simpan token di variabel global.
+    token=""
+}
+configured() {
+    read_conf
+    [[ "$CFG_TOKEN_OK" -eq 1 ]] || return 1
+    [[ "$CFG_CHAT_ID" =~ ^-?[0-9]+$ || "$CFG_CHAT_ID" =~ ^@[A-Za-z0-9_]{4,}$ ]]
+}
+
+back_to_menu() {
+    if command -v m-system >/dev/null 2>&1; then
+        exec m-system
+    elif command -v menu >/dev/null 2>&1; then
+        exec menu
+    fi
+    exit 0
+}
+pause_back() {
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali" || true
+    echo ""
+}
+
+if [[ $EUID -ne 0 ]]; then
+    ui_err "Menu Telegram harus dijalankan sebagai root."
+    exit 1
+fi
+
+set_config() {
+    clear
+    ui_title "ATUR TELEGRAM"
+    ui_row "Cara mendapatkan token bot dan Chat ID:"
+    ui_row "1. Chat @BotFather di Telegram, kirim /newbot, ikuti"
+    ui_row "   langkahnya, lalu salin token yang diberikan."
+    ui_row "2. Buka bot baru Anda, tekan Start (kirim /start)."
+    ui_row "3. Chat ID: chat @userinfobot untuk melihat ID Anda,"
+    ui_row "   atau tambahkan bot ke grup (ID grup diawali tanda -)."
+    ui_end
+    echo ""
+    local token chat_id tmp
+    # Token dibaca tersembunyi agar tidak terlihat di layar/log terminal.
+    read -rsp " Token bot (tersembunyi) : " token || return 0
+    echo ""
+    token="${token//[[:space:]]/}"
+    if [[ -z "$token" ]]; then
+        ui_err "Token kosong, konfigurasi tidak diubah."
+        pause_back; return 0
+    fi
+    if [[ ! "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]]; then
+        ui_err "Format token tidak dikenal (contoh: 123456789:AAE...)."
+        ui_note "Salin token persis dari @BotFather, tanpa spasi."
+        pause_back; return 0
+    fi
+    read -rp " Chat ID                  : " chat_id || return 0
+    chat_id="${chat_id//[[:space:]]/}"
+    if [[ -z "$chat_id" ]]; then
+        ui_err "Chat ID kosong, konfigurasi tidak diubah."
+        pause_back; return 0
+    fi
+    if [[ ! "$chat_id" =~ ^-?[0-9]+$ && ! "$chat_id" =~ ^@[A-Za-z0-9_]{4,}$ ]]; then
+        ui_err "Chat ID tidak valid (angka, grup diawali -, atau @channel)."
+        pause_back; return 0
+    fi
+    mkdir -p "$CONF_DIR" || { ui_err "Gagal membuat folder $CONF_DIR."; pause_back; return 0; }
+    chmod 700 "$CONF_DIR" 2>/dev/null || true
+    chown root:root "$CONF_DIR" 2>/dev/null || true
+    tmp="$(mktemp "$CONF_DIR/.telegram.conf.XXXXXX" 2>/dev/null)" || {
+        ui_err "Gagal menulis konfigurasi."; pause_back; return 0
+    }
+    ( umask 077; printf 'BOT_TOKEN=%s\nCHAT_ID=%s\n' "$token" "$chat_id" > "$tmp" )
+    token=""
+    chmod 600 "$tmp" 2>/dev/null || true
+    chown root:root "$tmp" 2>/dev/null || true
+    if ! mv -f "$tmp" "$CONF"; then
+        rm -f "$tmp"
+        ui_err "Gagal menyimpan konfigurasi ke $CONF."
+        pause_back; return 0
+    fi
+    chmod 600 "$CONF" 2>/dev/null || true
+    chown root:root "$CONF" 2>/dev/null || true
+    ui_ok "Konfigurasi Telegram tersimpan di $CONF (izin 600)."
+    ui_note "Uji dengan pilihan [2] Kirim pesan tes."
+    pause_back
+}
+
+send_test() {
+    echo ""
+    if ! configured; then
+        ui_err "Telegram belum dikonfigurasi. Atur dulu lewat pilihan [1]."
+        pause_back; return 0
+    fi
+    local helper
+    if ! helper="$(find_helper)"; then
+        ui_err "Helper ns-telegram tidak ditemukan."
+        ui_note "Jalankan update panel agar helper terpasang, lalu coba lagi."
+        pause_back; return 0
+    fi
+    ui_note "Mengirim pesan tes..."
+    if "$helper" "Tes NS Panel: notifikasi Telegram berhasil dari $(hostname 2>/dev/null) pada $(date '+%F %T')."; then
+        ui_ok "Pesan tes terkirim. Periksa Telegram Anda."
+    else
+        ui_err "Pesan tes gagal terkirim."
+        ui_note "Periksa token dan Chat ID, pastikan Anda sudah menekan"
+        ui_note "Start pada bot, dan server bisa mengakses internet."
+    fi
+    pause_back
+}
+
+delete_config() {
+    echo ""
+    if [[ ! -f "$CONF" ]]; then
+        ui_note "Konfigurasi Telegram memang belum ada."
+        pause_back; return 0
+    fi
+    local ans
+    read -rp "Hapus konfigurasi Telegram? Notifikasi akan berhenti. [y/N] " ans || return 0
+    case "$ans" in
+        [Yy]*)
+            rm -f "$CONF"
+            ui_ok "Konfigurasi Telegram dihapus."
+            ;;
+        *)
+            ui_note "Dibatalkan, konfigurasi tetap ada."
+            ;;
+    esac
+    pause_back
+}
+
+while true; do
+    clear
+    ui_title "NOTIFIKASI TELEGRAM"
+    if configured; then
+        ui_kv "Status" "Terkonfigurasi"
+        ui_kv "Chat ID" "$CFG_CHAT_ID"
+        ui_kv "Token" "Terisi (disembunyikan)"
+    else
+        ui_kv "Status" "Belum dikonfigurasi"
+        ui_row "Peringatan keamanan dan layanan mati hanya dikirim"
+        ui_row "bila token bot dan Chat ID sudah diatur di sini."
+    fi
+    ui_kv "Berkas" "$CONF"
+    ui_sep
+    ui_item 1 "Atur token bot + Chat ID"
+    ui_item 2 "Kirim pesan tes"
+    ui_item 3 "Hapus konfigurasi"
+    ui_item 0 "Kembali"
+    ui_end
+    echo ""
+    read -rp " Pilih menu › " opt || back_to_menu
+    case "$opt" in
+        1) set_config ;;
+        2) send_test ;;
+        3) delete_config ;;
+        0|x|X) back_to_menu ;;
+        *) ui_err "Pilihan tidak dikenal: $opt"; sleep 1 ;;
+    esac
+done
