@@ -1,0 +1,285 @@
+#!/bin/bash
+# ns-cert-check -- cek masa berlaku sertifikat panel + perpanjang otomatis.
+# Dipanggil ns-cert.timer (tiap hari 03:00) atau menu cek-sertifikat.
+#
+# Perilaku:
+#   sisa >= 14 hari : catat log, selesai (tanpa notifikasi, anti spam).
+#   sisa <  14 hari : coba perpanjang, pasang ulang ke /etc/xray,
+#                     restart service yang tadinya aktif, lalu notifikasi
+#                     Telegram sukses/gagal.
+#   --status        : tampilkan sisa hari saja, tidak memperpanjang.
+#   --force         : perpanjang sekarang walau sisa masih >= 14 hari.
+#
+# Kenapa tidak memanggil menu fixcert: fixcert interaktif (prompt
+# kredensial Cloudflare, "tekan tombol apa saja", exec menu) sehingga
+# tidak bisa jalan dari systemd. Inti non-interaktifnya adalah
+# ns-cert-lib (ns_cert_issue + ns_cert_install) -- itu yang dipakai di
+# sini dengan prompt dimatikan (NS_CERT_NO_CF_PROMPT=1; kredensial
+# Cloudflare hanya dari environment bila ada). Bila ns-cert-lib tidak
+# ditemukan, fallback ke acme.sh langsung:
+#   ~/.acme.sh/acme.sh --renew -d <domain> --force [--ecc]
+#   ~/.acme.sh/acme.sh --installcert -d <domain> --ecc \
+#       --fullchainpath /etc/xray/xray.crt --keypath /etc/xray/xray.key
+# lalu /etc/haproxy/hap.pem dibangun ulang seperti ns_cert_install.
+#
+# Batasan: tanpa kredensial Cloudflare di environment, perpanjangan
+# memakai standalone HTTP-01 dan hanya berhasil bila record A domain
+# menunjuk IP VPS ini (ns-cert-lib menolak lebih awal bila A terbukti
+# menunjuk IP lain). DNS-01 butuh CF_API_TOKEN / CF_EMAIL+CF_API_KEY
+# di environment service.
+#
+# Override lingkungan (untuk pengujian; systemd tidak mengisinya):
+#   NS_CERT_FILE, NS_CERT_KEY_FILE, NS_CERT_DOMAIN_FILE, NS_CERT_LOG,
+#   NS_CERT_LIB, NS_ACME_BIN, NS_CERT_HAP_PEM,
+#   NS_TELEGRAM_BIN, NS_TELEGRAM_CONF
+umask 077
+
+CERT_FILE="${NS_CERT_FILE:-/etc/xray/xray.crt}"
+KEY_FILE="${NS_CERT_KEY_FILE:-/etc/xray/xray.key}"
+DOMAIN_FILE="${NS_CERT_DOMAIN_FILE:-/etc/xray/domain}"
+HAP_PEM="${NS_CERT_HAP_PEM:-/etc/haproxy/hap.pem}"
+LOG_FILE="${NS_CERT_LOG:-/var/log/ns-cert-check.log}"
+TELEGRAM_BIN="${NS_TELEGRAM_BIN:-/usr/local/sbin/ns-telegram}"
+TELEGRAM_CONF="${NS_TELEGRAM_CONF:-/etc/ns-panel/telegram.conf}"
+ACME_BIN="${NS_ACME_BIN:-$HOME/.acme.sh/acme.sh}"
+RENEW_BELOW_DAYS=14
+
+MODE="check"
+case "${1:-}" in
+    ""|--check) MODE="check" ;;
+    --status)   MODE="status" ;;
+    --force)    MODE="force" ;;
+    *) echo "Pemakaian: ns-cert-check [--status|--force]" >&2; exit 2 ;;
+esac
+
+log() {
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG_FILE" 2>/dev/null || true
+}
+
+notify_text() {
+    [[ -x "$TELEGRAM_BIN" && -s "$TELEGRAM_CONF" ]] || return 0
+    "$TELEGRAM_BIN" "$1" >/dev/null 2>&1 || \
+        log "PERINGATAN: notifikasi Telegram gagal dikirim."
+}
+
+# Cetak "<sisa_hari> <tanggal_kedaluwarsa_epoch>" atau gagal.
+cert_days_left() {
+    local end_str end_epoch now diff days
+    [[ -s "$CERT_FILE" ]] || return 1
+    end_str="$(openssl x509 -noout -enddate -in "$CERT_FILE" 2>/dev/null | cut -d= -f2-)"
+    [[ -n "$end_str" ]] || return 1
+    end_epoch="$(date -d "$end_str" +%s 2>/dev/null)" || return 1
+    [[ "$end_epoch" =~ ^[0-9]+$ ]] || return 1
+    now="$(date +%s)"
+    diff=$((end_epoch - now))
+    if [[ $diff -ge 0 ]]; then
+        days=$((diff / 86400))
+    else
+        # Pembagian bash memotong ke arah nol; untuk yang sudah lewat
+        # kita mau pembulatan ke bawah (-0,5 hari tampil -1, bukan 0).
+        days=$(( - ((-diff + 86399) / 86400) ))
+    fi
+    printf '%s %s\n' "$days" "$end_epoch"
+}
+
+fmt_date() { date -d "@$1" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || echo "?"; }
+
+read_domain() {
+    local d=""
+    d="$(head -n1 "$DOMAIN_FILE" 2>/dev/null | tr -d '[:space:]')"
+    if [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; then
+        printf '%s' "$d"
+        return 0
+    fi
+    return 1
+}
+
+# Service yang sedang aktif sebelum perpanjangan; hanya itu yang
+# di-restart sesudahnya (service yang sengaja dimatikan admin, atau
+# yang dimatikan ns-cert-lib saat standalone, tertangani benar:
+# nginx/haproxy yang tadinya aktif tercatat di sini).
+declare -a WAS_ACTIVE=()
+record_active() {
+    WAS_ACTIVE=()
+    local svc
+    for svc in xray nginx haproxy; do
+        if systemctl is-active --quiet "$svc" 2>/dev/null; then
+            WAS_ACTIVE+=("$svc")
+        fi
+    done
+}
+restart_was_active() {
+    local svc
+    for svc in "${WAS_ACTIVE[@]}"; do
+        if systemctl restart "$svc" 2>/dev/null; then
+            log "Service $svc di-restart."
+        else
+            log "PERINGATAN: restart $svc gagal; periksa: systemctl status $svc"
+        fi
+    done
+}
+
+# Pasang hasil acme ke lokasi panel + hap.pem (meniru ns_cert_install
+# untuk jalur fallback tanpa ns-cert-lib).
+install_cert_fallback() {
+    local domain="$1"
+    # Sertifikat panel diterbitkan ec-384, jadi --ecc dulu; tanpa --ecc
+    # acme mencari direktori RSA dan tidak menemukan sertifikatnya.
+    "$ACME_BIN" --installcert -d "$domain" --ecc \
+        --fullchainpath "$CERT_FILE" --keypath "$KEY_FILE" >/dev/null 2>&1 \
+    || "$ACME_BIN" --installcert -d "$domain" \
+        --fullchainpath "$CERT_FILE" --keypath "$KEY_FILE" >/dev/null 2>&1 \
+    || return 1
+    [[ -s "$CERT_FILE" && -s "$KEY_FILE" ]] || return 1
+    chown root:www-data "$KEY_FILE" 2>/dev/null || true
+    chmod 0640 "$KEY_FILE" 2>/dev/null || true
+    chmod 0644 "$CERT_FILE" 2>/dev/null || true
+    mkdir -p "$(dirname "$HAP_PEM")" 2>/dev/null || true
+    (umask 077; cat "$CERT_FILE" "$KEY_FILE" >"$HAP_PEM") 2>/dev/null || return 1
+    chown root:root "$HAP_PEM" 2>/dev/null || true
+    chmod 0600 "$HAP_PEM" 2>/dev/null || true
+    return 0
+}
+
+renew_via_acme_direct() {
+    local domain="$1" conf="" webroot="" stopped=()
+    [[ -x "$ACME_BIN" ]] || { log "acme.sh tidak ditemukan di $ACME_BIN."; return 1; }
+    # Metode validasi tersimpan di conf acme; standalone butuh port 80
+    # bebas, DNS-01 (dns_cf) tidak. Hanya matikan web server bila perlu.
+    for conf in "$HOME/.acme.sh/${domain}_ecc/${domain}.conf" \
+                "$HOME/.acme.sh/${domain}/${domain}.conf"; do
+        [[ -f "$conf" ]] || continue
+        webroot="$(grep -m1 '^Le_Webroot=' "$conf" 2>/dev/null | cut -d= -f2- | tr -d "'\"")"
+        break
+    done
+    if [[ -z "$webroot" || "$webroot" == *standalone* ]]; then
+        local svc
+        for svc in nginx haproxy; do
+            if systemctl is-active --quiet "$svc" 2>/dev/null; then
+                systemctl stop "$svc" 2>/dev/null && stopped+=("$svc")
+            fi
+        done
+        [[ ${#stopped[@]} -eq 0 ]] || log "Dihentikan sementara untuk validasi standalone: ${stopped[*]}"
+    fi
+    local rc=0
+    "$ACME_BIN" --renew -d "$domain" --force --ecc >>"$LOG_FILE" 2>&1 || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        rc=0
+        "$ACME_BIN" --renew -d "$domain" --force >>"$LOG_FILE" 2>&1 || rc=$?
+    fi
+    # acme exit 2 = sertifikat masih valid, tidak perlu renew; dengan
+    # --force seharusnya tidak terjadi, tapi perlakukan sebagai sukses
+    # pasang-ulang saja (verifikasi sisa hari di pemanggil yang menilai).
+    if [[ $rc -ne 0 && $rc -ne 2 ]]; then
+        log "acme.sh --renew gagal (exit $rc); lihat $LOG_FILE."
+        return 1
+    fi
+    install_cert_fallback "$domain"
+}
+
+renew_cert() {
+    local domain="$1" lib="" cand
+    # Jalur utama: inti non-interaktif yang sama dengan fixcert.
+    # NS_CERT_LIB yang diisi bersifat otoritatif: bila file-nya tidak
+    # ada, langsung fallback acme (bukan diam-diam memakai lib lain).
+    if [[ -n "${NS_CERT_LIB:-}" ]]; then
+        [[ -f "$NS_CERT_LIB" ]] && lib="$NS_CERT_LIB"
+    else
+        for cand in /usr/local/sbin/ns-cert-lib \
+                    "$(dirname "$0")/../menu/ns-cert-lib" \
+                    /root/vip/menu/ns-cert-lib; do
+            [[ -f "$cand" ]] && { lib="$cand"; break; }
+        done
+    fi
+    if [[ -n "$lib" ]]; then
+        log "Memperpanjang sertifikat $domain via ns-cert-lib ($lib)..."
+        # shellcheck disable=SC1090
+        source "$lib"
+        # Tanpa ini ns_cert_cf_creds bisa prompt di terminal menu dan
+        # menggantung; dari systemd memang tidak ada tty.
+        export NS_CERT_NO_CF_PROMPT=1
+        ns_cert_issue "$domain" 2>&1 | tee -a "$LOG_FILE"
+        if [[ ${PIPESTATUS[0]} -ne 0 ]]; then
+            log "ns_cert_issue gagal untuk $domain; lihat $LOG_FILE."
+            return 1
+        fi
+        ns_cert_install "$domain" 2>&1 | tee -a "$LOG_FILE"
+        if [[ ${PIPESTATUS[0]} -ne 0 ]]; then
+            log "Sertifikat terbit tapi gagal dipasang ke $CERT_FILE."
+            return 1
+        fi
+        return 0
+    fi
+    log "ns-cert-lib tidak ditemukan; fallback acme.sh langsung untuk $domain..."
+    renew_via_acme_direct "$domain"
+}
+
+main() {
+    [[ $EUID -eq 0 ]] || { echo "Harus root." >&2; return 1; }
+    command -v openssl >/dev/null 2>&1 || { log "GAGAL: openssl tidak tersedia."; return 1; }
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+    touch "$LOG_FILE" 2>/dev/null && chmod 600 "$LOG_FILE" 2>/dev/null || true
+
+    local info days end_epoch domain=""
+    domain="$(read_domain || true)"
+    if ! info="$(cert_days_left)"; then
+        log "GAGAL: sertifikat $CERT_FILE tidak ada / tidak bisa dibaca openssl."
+        if [[ "$MODE" != "status" ]]; then
+            notify_text "Cek sertifikat NS Panel GAGAL ($(hostname)): $CERT_FILE tidak ada/tidak terbaca. Jalankan fixcert manual."
+        fi
+        return 1
+    fi
+    days="${info%% *}"; end_epoch="${info##* }"
+    log "Sertifikat ${domain:-(domain tidak diketahui)}: sisa $days hari, kedaluwarsa $(fmt_date "$end_epoch")."
+    echo "Domain        : ${domain:-tidak diketahui (periksa $DOMAIN_FILE)}"
+    echo "Sertifikat    : $CERT_FILE"
+    echo "Kedaluwarsa   : $(fmt_date "$end_epoch")"
+    echo "Sisa masa     : $days hari"
+
+    [[ "$MODE" == "status" ]] && return 0
+    if [[ "$MODE" == "check" && $days -ge $RENEW_BELOW_DAYS ]]; then
+        log "Sisa $days hari (>= $RENEW_BELOW_DAYS); tidak perlu perpanjang."
+        return 0
+    fi
+
+    # Sisa < 14 hari (atau --force): coba perpanjang.
+    if [[ -z "$domain" ]]; then
+        log "GAGAL: domain di $DOMAIN_FILE kosong/tidak valid; tidak bisa perpanjang otomatis."
+        notify_text "Perpanjang sertifikat NS Panel GAGAL ($(hostname)): domain di $DOMAIN_FILE tidak valid, sisa $days hari. Periksa manual."
+        return 1
+    fi
+
+    mkdir -p /run/lock 2>/dev/null || true
+    exec 9>/run/lock/ns-cert-check.lock
+    if ! flock -n 9; then
+        log "Cek/perpanjang sertifikat lain sedang berjalan; yang ini dilewati."
+        return 0
+    fi
+
+    record_active
+    local renew_rc=0
+    renew_cert "$domain" || renew_rc=$?
+    # Apa pun hasilnya, service yang tadinya aktif harus hidup lagi
+    # (standalone mematikan nginx/haproxy di tengah jalan).
+    restart_was_active
+
+    local info2 days2 end2
+    if [[ $renew_rc -eq 0 ]] && info2="$(cert_days_left)"; then
+        days2="${info2%% *}"; end2="${info2##* }"
+        if [[ $days2 -gt $days ]]; then
+            log "Sertifikat $domain berhasil diperpanjang: sisa $days2 hari, kedaluwarsa $(fmt_date "$end2")."
+            notify_text "Sertifikat NS Panel $domain berhasil diperpanjang otomatis ($(hostname)). Sisa $days2 hari, kedaluwarsa $(fmt_date "$end2")."
+            return 0
+        fi
+        log "PERINGATAN: perpanjangan selesai tapi sisa hari tidak bertambah ($days -> $days2); acme mungkin menganggap sertifikat lama masih valid."
+        notify_text "Perpanjang sertifikat NS Panel $domain TIDAK menambah masa berlaku ($(hostname)): sisa tetap $days2 hari. Periksa manual (fixcert)."
+        return 1
+    fi
+
+    log "GAGAL memperpanjang sertifikat $domain (sisa $days hari). Sertifikat lama tetap dipakai."
+    notify_text "Perpanjang sertifikat NS Panel $domain GAGAL ($(hostname)), sisa $days hari, kedaluwarsa $(fmt_date "$end_epoch"). Sertifikat lama tetap dipakai; jalankan fixcert manual."
+    return 1
+}
+
+main
