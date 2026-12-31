@@ -1,0 +1,11 @@
+[Unit]
+Description=Jalankan penegak batas login NS Panel tiap 2 menit
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+Persistent=true
+Unit=ns-limit-login.service
+
+[Install]
+WantedBy=timers.target
