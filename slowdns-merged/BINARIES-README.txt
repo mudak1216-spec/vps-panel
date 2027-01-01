@@ -31,3 +31,10 @@ Kunci dnstt merged = kunci SlowDNS LAMA (/etc/slowdns/server.key)
 yang dipakai ulang saat upgrade, supaya akun yang sudah dibuat tetap
 jalan tanpa ganti pubkey. Kunci HC relay tetap terpisah
 (/etc/slowdns-hc/server.key), seperti standalone.
+
+UPDATE 2027-01-01: binary dnstt di paket ini sekarang build sendiri
+(dnstt-src-patched, accept-any), BUKAN binary proprietary vendor.
+Parameter unit mengikuti panduan resmi fast22: -mtu 1232 (respons
+adaptif per EDNS klien), -record-queue 2048, env KCP window 2048 /
+interval 10 / ACK nodelay, app-lock off (default), upstream SSH
+Dropbear 127.0.0.1:109 bila listen (fallback mux 10053).
