@@ -48,3 +48,12 @@ merged :5300 lalu relay HC :15353; NSDNS tetap :15354. Kunci yang dipakai
 sama /etc/slowdns/server.key, jadi pubkey akun 1FTunnel tidak berubah.
 SHA-256 amd64 22f26d02..., arm64 ea8928ff... (lihat SHA256SUMS).
 Catatan: paket binary ini tidak disertai source code di repo panel.
+
+UPDATE v84 -- app-lock menerima Dark VPN + 1FTunnel:
+Binary slowdns-1ft-linux-amd64/arm64 kini build sendiri dari source
+core/slowdns di repo Dark VPN (dnstt CC0 + fork slowdns-roodyzain
+313d7d85, Go 1.23.4). SLOWDNS_APP_LOCK=1 menerima Noise_KK Dark VPN
+(static keypair Dark VPN sendiri) dan 1FTunnel v1/v2; NK/IK/XK bebas
+ditolak. Kunci/pubkey /etc/slowdns/server.key, MTU 1232, port :5301,
+routing suffix, dan DNAT demux tidak berubah.
+SHA-256 amd64 f1899d5b..., arm64 be99cb51... (lihat SHA256SUMS).
