@@ -15,6 +15,11 @@ Environment=GOGC=300
 Restart=always
 RestartSec=3
 LimitNOFILE=65535
+# Hardening (pola installer server SVCB KLMPK): user khusus dnstt,
+# tanpa privilege baru, /home tidak terlihat, /tmp privat.
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
