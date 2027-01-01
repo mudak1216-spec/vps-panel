@@ -21,8 +21,9 @@
 //   - QNAME persis apex delegasi -> jawab NOERROR authoritative
 //     inline (NS/SOA asli, qtype lain NODATA), case-insensitive.
 //   - QNAME di bawah NS NSDNS terkonfigurasi -> NSDNS :15354.
-//   - QNAME di bawah NS 1FTunnel/HC/Xray terkonfigurasi -> dnstt
-//     merged :5300 (server itu membedakan lagi per suffix NS).
+//   - QNAME di bawah NS 1FTunnel/Xray -> slowdns-1ft :5301
+//     (binary khusus 1FTunnel, app-lock aktif).
+//   - QNAME di bawah NS HC -> dnstt merged :5300 -> relay HC.
 //
 // NS WAJIB TERPISAH per mesin/aplikasi: query DNS 1FTunnel (app-lock
 // KK) dan mesin lain (NK/SVCB) bentuknya sama persis, server tidak
@@ -44,7 +45,7 @@
 // Env override pengujian: NS_DEMUX_PORT, NS_DEMUX_BIND (koma),
 // NS_DEMUX_SLOWDNS_PORT, NS_DEMUX_NSDNS_PORT, NS_DEMUX_DOMAIN_FILES
 // (koma), NS_DEMUX_HOST_FILE, NS_DEMUX_TIMEOUT_SEC,
-// NS_DEMUX_IDLE_MS, NS_DEMUX_MAX_PENDING.
+// NS_DEMUX_1FTUNNEL_PORT, NS_DEMUX_IDLE_MS, NS_DEMUX_MAX_PENDING.
 // Tidak membaca kredensial/secret apa pun.
 package main
 
@@ -60,11 +61,12 @@ import (
 	"time"
 )
 
-const version = "ns-dns-demux v82 (NS terpisah per mesin)"
+const version = "ns-dns-demux v83 (1FTunnel backend terpisah :5301)"
 
 var (
 	port        = envInt("NS_DEMUX_PORT", 5353)
 	slowdnsPort = envInt("NS_DEMUX_SLOWDNS_PORT", 5300)
+	oneFtPort   = envInt("NS_DEMUX_1FTUNNEL_PORT", 5301)
 	nsdnsPort   = envInt("NS_DEMUX_NSDNS_PORT", 15354)
 	timeoutSec  = envInt("NS_DEMUX_TIMEOUT_SEC", 60)
 	idleMs      = envInt("NS_DEMUX_IDLE_MS", 250)
@@ -81,6 +83,7 @@ var (
 	statApex    atomic.Uint64
 	statAmbig   atomic.Uint64
 	statSlow    atomic.Uint64
+	statOneFt   atomic.Uint64
 	statNSDNS   atomic.Uint64
 	statDrop    atomic.Uint64
 	statTimeout atomic.Uint64
@@ -145,9 +148,9 @@ func roleOfFile(path string) (string, int) {
 	case strings.Contains(path, "hc-domain"):
 		return "hc", slowdnsPort
 	case strings.Contains(path, "xray-domain"):
-		return "xray", slowdnsPort
+		return "xray", oneFtPort
 	default:
-		return "1ftunnel", slowdnsPort
+		return "1ftunnel", oneFtPort
 	}
 }
 
@@ -403,6 +406,8 @@ func handle(reply func([]byte), msg []byte) {
 	}
 	if backend == nsdnsPort {
 		statNSDNS.Add(1)
+	} else if backend == oneFtPort {
+		statOneFt.Add(1)
 	} else {
 		statSlow.Add(1)
 	}
@@ -479,8 +484,8 @@ func serve(bind string) {
 	for _, a := range apexes {
 		routes = append(routes, a.role+"="+a.name)
 	}
-	fmt.Printf("ns-dns-demux listening on %s:%d routes=%s slowdns=127.0.0.1:%d nsdns=127.0.0.1:%d\n",
-		bind, port, strings.Join(routes, ","), slowdnsPort, nsdnsPort)
+	fmt.Printf("ns-dns-demux listening on %s:%d routes=%s slowdns=127.0.0.1:%d 1ftunnel=127.0.0.1:%d nsdns=127.0.0.1:%d\n",
+		bind, port, strings.Join(routes, ","), slowdnsPort, oneFtPort, nsdnsPort)
 	buf := make([]byte, 65535)
 	for {
 		n, addr, err := srv.ReadFromUDP(buf)
@@ -508,8 +513,8 @@ func main() {
 		t := time.NewTicker(300 * time.Second)
 		for range t.C {
 			if statApex.Load()+statSlow.Load()+statNSDNS.Load() > 0 {
-				fmt.Printf("ns-dns-demux stats apex=%d slowdns=%d nsdns=%d ambigu=%d drop=%d timeout=%d pending=%d\n",
-					statApex.Load(), statSlow.Load(), statNSDNS.Load(), statAmbig.Load(),
+				fmt.Printf("ns-dns-demux stats apex=%d slowdns=%d 1ftunnel=%d nsdns=%d ambigu=%d drop=%d timeout=%d pending=%d\n",
+					statApex.Load(), statSlow.Load(), statOneFt.Load(), statNSDNS.Load(), statAmbig.Load(),
 					statDrop.Load(), statTimeout.Load(), pending.Load())
 			}
 		}
