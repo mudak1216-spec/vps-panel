@@ -244,10 +244,45 @@ dark_arch_name() {
         *) return 1 ;;
     esac
 }
+# Bootstrap updater lama: manifest update-script pra-v85 memasang
+# installer v85 ini tetapi TIDAK mengunduh payload Dark. Ambil file
+# yang hilang dari repo yang sama, verifikasi hash, baru deploy.
+ensure_dark_payload() {
+    local base tmp f sums_out
+    if [[ -f "$LIB_DIR/slowdns-dark-linux-amd64" && -f "$LIB_DIR/slowdns-dark-linux-arm64" \
+       && -f "$LIB_DIR/slowdns-dark.service" && -f "$LIB_DIR/SHA256SUMS" ]]; then
+        sums_out="$(cd "$LIB_DIR" && sha256sum -c SHA256SUMS 2>&1 || true)"
+        grep -q '^slowdns-dark-linux-amd64: OK$' <<<"$sums_out" \
+            && grep -q '^slowdns-dark-linux-arm64: OK$' <<<"$sums_out" && return 0
+    fi
+    base="${NS_UPDATE_BASE:-${REPO:-https://raw.githubusercontent.com/mudak1216-spec/vps-panel/main/}}"
+    [[ "$base" == */ ]] || base="$base/"
+    tmp="$(mktemp -d /tmp/ns-dark-bootstrap.XXXXXX)" || return 1
+    say "Payload Dark belum ada (updater lama); mengunduh slowdns-dark dari $base"
+    for f in slowdns-dark-linux-amd64 slowdns-dark-linux-arm64 slowdns-dark.service SHA256SUMS BINARIES-README.txt; do
+        if ! curl -fsSL --retry 3 --connect-timeout 15 -o "$tmp/$f" "${base}slowdns-merged/$f"; then
+            rm -rf -- "$tmp"; warn "Unduh payload Dark $f gagal."; return 1
+        fi
+    done
+    sums_out="$(cd "$tmp" && sha256sum -c --ignore-missing SHA256SUMS 2>&1 || true)"
+    if ! grep -q '^slowdns-dark-linux-amd64: OK$' <<<"$sums_out" \
+       || ! grep -q '^slowdns-dark-linux-arm64: OK$' <<<"$sums_out"; then
+        rm -rf -- "$tmp"; warn 'Hash payload Dark hasil bootstrap gagal.'; return 1
+    fi
+    mkdir -p "$LIB_DIR" || { rm -rf -- "$tmp"; return 1; }
+    install -o root -g root -m 0755 "$tmp/slowdns-dark-linux-amd64" "$LIB_DIR/slowdns-dark-linux-amd64" \
+        && install -o root -g root -m 0755 "$tmp/slowdns-dark-linux-arm64" "$LIB_DIR/slowdns-dark-linux-arm64" \
+        && install -o root -g root -m 0644 "$tmp/slowdns-dark.service" "$LIB_DIR/slowdns-dark.service" \
+        && install -o root -g root -m 0644 "$tmp/SHA256SUMS" "$LIB_DIR/SHA256SUMS" \
+        && install -o root -g root -m 0644 "$tmp/BINARIES-README.txt" "$LIB_DIR/BINARIES-README.txt"
+    local rc=$?; rm -rf -- "$tmp"; [[ $rc -eq 0 ]] && say 'Payload Dark terunduh + hash terverifikasi.'
+    return $rc
+}
 # Hash payload Dark wajib cocok SHA256SUMS sebelum deploy/switch.
 # Gagal = engine dipaksa legacy dulu (fail-closed), lalu return 1.
 verify_dark_payload() {
     local bin_dark sums_out
+    ensure_dark_payload || { engine_write legacy || true; return 1; }
     bin_dark="$(dark_arch_name)" || { warn "Arsitektur $(uname -m) tidak punya binary slowdns-dark."; return 1; }
     if [[ ! -f "$LIB_DIR/$bin_dark" || ! -f "$LIB_DIR/SHA256SUMS" ]]; then
         warn "Payload $bin_dark / SHA256SUMS tidak ada di $LIB_DIR."
@@ -630,6 +665,7 @@ do_install() {
         aarch64) bin_name="dnstt-server-linux-arm64"; bin_1ft="slowdns-1ft-linux-arm64"; bin_dark="slowdns-dark-linux-arm64" ;;
         *) fail "Arsitektur $arch tidak didukung (hanya x86_64 / aarch64)." ;;
     esac
+    ensure_dark_payload || { engine_write legacy || true; fail "Payload slowdns-dark tidak bisa disiapkan; engine dipaksa legacy."; }
     [[ -f "$LIB_DIR/$bin_name" ]] || fail "Binary $bin_name tidak ada di $LIB_DIR."
     [[ -f "$LIB_DIR/$bin_1ft" ]] || fail "Binary $bin_1ft tidak ada di $LIB_DIR."
     [[ -f "$LIB_DIR/$bin_dark" ]] || { engine_write legacy || true; fail "Binary $bin_dark tidak ada di $LIB_DIR; engine dipaksa legacy."; }
@@ -732,6 +768,11 @@ do_install() {
     done
     # Xray panel harus tetap jalan (rute -xray-route menunjuk ke sana).
     systemctl is-active --quiet xray || warn 'Service xray TIDAK aktif -- jalur Xray tidak akan jalan sampai xray diperbaiki.'
+    if systemctl is-active --quiet ns-dns-demux.service && ss -H -uln 'sport = :5353' 2>/dev/null | grep -q .; then say 'DEMUX_OK=1 (ns-dns-demux aktif, :5353 listen)'; else say 'DEMUX_OK=0'; fi
+    if ss -H -uln 'sport = :15354' 2>/dev/null | grep -q .; then say 'NSDNS_OK=1 (:15354 listen, siap rollback)'; else say 'NSDNS_OK=0 (:15354 belum listen)'; fi
+    _udp_ok=1; for _p in 7100 7200 7300; do ss -H -tln "sport = :$_p" 2>/dev/null | grep -q . || _udp_ok=0; done
+    say "UDPGW_OK=$_udp_ok (7100/7200/7300)"
+    say "ENGINE=$(engine_current)"
     print_info
 }
 
