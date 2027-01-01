@@ -2,9 +2,11 @@
 # Pasang Domain (Cloudflare) -- buat 5 domain SlowDNS + nameserver.
 # Host + NS 1FTunnel/HC/Xray (label 4) + NS NSDNS (nsinject-xx),
 # semua nama pendek acak BARU tiap jalan (tidak memakai nama lama) di
-# bawah zona yang dipilih. Pola NS -> Host VPS
-# (BUKAN self-NS -- self-NS terbukti SERVFAIL 2026-12-06).
-# 8 record: A Host + (A + NS) x 3 domain terowongan + NS NSDNS, DNS-only.
+# bawah zona yang dipilih. Tunnel/HC/Xray self-NS delegation
+# (bukti installer Klmpk v2.9.1): A glue di nama NS sendiri -> IP
+# VPS + NS content = nama NS itu sendiri; tanpa itu Cloudflare
+# NXDOMAIN. NSDNS tetap NS -> Host (terbukti konek).
+# 8 record: A Host + (A glue + NS self) x 3 terowongan + NS NSDNS.
 # Kredensial Cloudflare (email + API Key) dimasukkan saat jalan, TIDAK
 # tertulis di script dan TIDAK disimpan.
 FR='\033[38;5;81m'
@@ -169,14 +171,14 @@ upsert_record "A" "$HOST_DOMAIN" "$IP" || {
     menu
 }
 echo ""
-echo "Membuat record 3 domain terowongan (A + NS -> Host VPS)..."
+echo "Membuat record 3 domain terowongan (A glue + NS self-NS)..."
 for d in "$NS_TUNNEL" "$NS_HC" "$NS_XRAY"; do
     upsert_record "A" "$d" "$IP" || {
         echo ""
         read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
         menu
     }
-    upsert_record "NS" "$d" "$HOST_DOMAIN" || {
+    upsert_record "NS" "$d" "$d" || {
         echo ""
         read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
         menu
