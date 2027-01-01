@@ -200,6 +200,19 @@ else
     fi
 fi
 echo -e "Domain dipilih  : ${G}${DOMAIN}${NC}"
+# Verifikasi zona benar milik akun ini & aktif sebelum mengubah apa pun.
+# (Kasus cp46.nsidik77.cc.cd: nama berubah di VPS tapi delegasi tidak
+# pernah ada -- record harus terbukti dibuat dulu, baru config ditulis.)
+zone_body="$(curl -sS "https://api.cloudflare.com/client/v4/zones/${ZONE}" "${CF_HEADER[@]}" 2>/dev/null || true)"
+zone_name="$(jq -r '.result.name // empty' <<<"$zone_body" 2>/dev/null || true)"
+zone_status="$(jq -r '.result.status // empty' <<<"$zone_body" 2>/dev/null || true)"
+if [[ "$zone_name" != "$DOMAIN" || "$zone_status" != "active" ]]; then
+    echo -e "${R}[ERROR]${NC} Zona ${DOMAIN} tidak terverifikasi di akun Cloudflare ini (name=${zone_name:-?} status=${zone_status:-?})."
+    jq -r '.errors[]? | "  Cloudflare: \(.code) \(.message)"' <<<"$zone_body" 2>/dev/null || true
+    echo -e "${GN}Tidak ada perubahan di VPS.${NC}"
+    die_menu
+fi
+echo -e "${G}Zona terverifikasi aktif:${NC} ${DOMAIN}"
 echo ""
 
 HOST_LABEL="$(random_host_label)"
@@ -223,94 +236,146 @@ echo -e "NS NSDNS        : ${G}${NS_NSDNS}${NC}"
 echo -e "IP VPS          : ${G}${IP}${NC}"
 echo ""
 
-upsert_record() {
-    local TYPE="$1"
-    local NAME="$2"
-    local CONTENT="$3"
-    local ID DATA RESPONSE
-
-    ID=$(curl -fsS \
+# --- Record Cloudflare: buat -> baca-balik verifikasi -> baru config ---
+# Setiap record WAJIB terbukti ada di Cloudflare (GET ulang, type/name/
+# content cocok) sebelum config VPS/akun diubah. Gagal di titik mana pun:
+# record yang sudah terbuat dihapus lagi (rollback), error Cloudflare
+# ditampilkan apa adanya, config lama TIDAK disentuh.
+CREATED_IDS=()
+cf_error() {
+    # $1=body JSON Cloudflare
+    jq -r '.errors[]? | "  Cloudflare: \(.code) \(.message)"' <<<"$1" 2>/dev/null || true
+}
+rollback_records() {
+    local id
+    for id in "${CREATED_IDS[@]}"; do
+        [[ -n "$id" ]] || continue
+        curl -sS -X DELETE \
+            "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records/${id}" \
+            "${CF_HEADER[@]}" >/dev/null 2>&1 || true
+    done
+    CREATED_IDS=()
+}
+fail_records() {
+    echo -e "${R}[ERROR]${NC} $1"
+    echo -e "${GN}Rollback: record baru dihapus, config VPS lama tidak diubah.${NC}"
+    rollback_records
+    die_menu
+}
+# GET record persis type+name; cetak "id<TAB>content" bila ada.
+find_record() {
+    local TYPE="$1" NAME="$2" body
+    body="$(curl -sS \
         "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records?type=${TYPE}&name=${NAME}" \
-        "${CF_HEADER[@]}" |
-        jq -r '.result[0].id // empty') || return 1
-
-    if [[ "$TYPE" == "NS" ]]; then
-        DATA=$(jq -n \
-            --arg n "$NAME" \
-            --arg c "$CONTENT" \
-            '{type:"NS",name:$n,content:$c,ttl:1}')
-    else
-        DATA=$(jq -n \
-            --arg n "$NAME" \
-            --arg c "$CONTENT" \
-            '{type:"A",name:$n,content:$c,ttl:1,proxied:false}')
-    fi
-
-    if [[ -n "$ID" ]]; then
-        RESPONSE=$(curl -fsS -X PUT \
-            "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records/${ID}" \
-            "${CF_HEADER[@]}" \
-            --data "$DATA") || return 1
-    else
-        RESPONSE=$(curl -fsS -X POST \
-            "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records" \
-            "${CF_HEADER[@]}" \
-            --data "$DATA") || return 1
-    fi
-
-    if ! echo "$RESPONSE" | jq -e '.success == true' >/dev/null; then
-        echo -e "${R}[ERROR]${NC} Gagal membuat record ${TYPE}: ${NAME}"
-        echo "$RESPONSE" | jq -r '.errors[]?.message'
+        "${CF_HEADER[@]}" 2>/dev/null || true)"
+    if ! jq -e '.success == true' <<<"$body" >/dev/null 2>&1; then
+        cf_error "$body" >&2
         return 1
     fi
-
-    echo -e "${G}Berhasil:${NC} ${TYPE} ${NAME} -> ${CONTENT}"
+    jq -r '.result[0] // empty | [.id, .content] | @tsv' <<<"$body"
+}
+verify_record() {
+    # $1 type $2 name $3 content yang diharapkan
+    local got id content
+    got="$(find_record "$1" "$2")" || return 1
+    IFS=$'\t' read -r id content <<<"$got"
+    # NS content dari Cloudflare kadang bertitik akhir; samakan.
+    [[ -n "$id" && "${content%.}" == "${3%.}" ]]
+}
+upsert_record() {
+    local TYPE="$1" NAME="$2" CONTENT="$3"
+    local existing ID DATA RESPONSE new_id
+    existing="$(find_record "$TYPE" "$NAME")" || return 1
+    ID="${existing%%$'\t'*}"
+    if [[ "$TYPE" == "NS" ]]; then
+        DATA=$(jq -n --arg n "$NAME" --arg c "$CONTENT" \
+            '{type:"NS",name:$n,content:$c,ttl:1}')
+    else
+        DATA=$(jq -n --arg n "$NAME" --arg c "$CONTENT" \
+            '{type:"A",name:$n,content:$c,ttl:1,proxied:false}')
+    fi
+    # Tanpa -f: body error Cloudflare harus terbaca & ditampilkan.
+    if [[ -n "$ID" ]]; then
+        RESPONSE=$(curl -sS -X PUT \
+            "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records/${ID}" \
+            "${CF_HEADER[@]}" --data "$DATA" 2>/dev/null || true)
+    else
+        RESPONSE=$(curl -sS -X POST \
+            "https://api.cloudflare.com/client/v4/zones/${ZONE}/dns_records" \
+            "${CF_HEADER[@]}" --data "$DATA" 2>/dev/null || true)
+    fi
+    if ! jq -e '.success == true' <<<"$RESPONSE" >/dev/null 2>&1; then
+        echo -e "${R}[ERROR]${NC} Gagal membuat record ${TYPE}: ${NAME} -> ${CONTENT}"
+        cf_error "$RESPONSE"
+        return 1
+    fi
+    new_id="$(jq -r '.result.id // empty' <<<"$RESPONSE")"
+    # Hanya record BARU (POST) yang di-rollback; record lama (PUT) tidak dihapus.
+    [[ -z "$ID" && -n "$new_id" ]] && CREATED_IDS+=("$new_id")
+    if ! verify_record "$TYPE" "$NAME" "$CONTENT"; then
+        echo -e "${R}[ERROR]${NC} Record ${TYPE} ${NAME} -> ${CONTENT} tidak terverifikasi ada di Cloudflare setelah dibuat."
+        return 1
+    fi
+    echo -e "${G}Terverifikasi:${NC} ${TYPE} ${NAME} -> ${CONTENT}"
 }
 
-echo "Membuat A record Host..."
-upsert_record "A" "$HOST_DOMAIN" "$IP" || {
-    echo ""
-    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
-    menu
-}
-echo ""
-echo "Membuat record 3 domain terowongan (A glue + NS self-NS)..."
+echo "Membuat + memverifikasi record di Cloudflare (config VPS belum diubah)..."
+upsert_record "A" "$HOST_DOMAIN" "$IP" || fail_records "A Host gagal."
 for d in "$NS_TUNNEL" "$NS_HC" "$NS_XRAY"; do
-    upsert_record "A" "$d" "$IP" || {
-        echo ""
-        read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
-        menu
-    }
-    upsert_record "NS" "$d" "$d" || {
-        echo ""
-        read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
-        menu
-    }
+    upsert_record "A" "$d" "$IP" || fail_records "A glue ${d} gagal."
+    upsert_record "NS" "$d" "$d" || fail_records "NS self ${d} gagal."
 done
-echo "Membuat record NS NSDNS (SlowDNS sendiri)..."
-upsert_record "NS" "$NS_NSDNS" "$HOST_DOMAIN" || {
-    echo ""
-    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
-    menu
+upsert_record "NS" "$NS_NSDNS" "$HOST_DOMAIN" || fail_records "NS NSDNS gagal."
+
+# Verifikasi akhir SEMUA record sekali lagi sebelum config ditulis.
+echo "Verifikasi akhir delegasi..."
+verify_record "A" "$HOST_DOMAIN" "$IP" || fail_records "Verifikasi akhir A Host gagal."
+for d in "$NS_TUNNEL" "$NS_HC" "$NS_XRAY"; do
+    verify_record "A" "$d" "$IP" || fail_records "Verifikasi akhir A glue ${d} gagal."
+    verify_record "NS" "$d" "$d" || fail_records "Verifikasi akhir NS self ${d} gagal (delegasi tidak ada)."
+done
+verify_record "NS" "$NS_NSDNS" "$HOST_DOMAIN" || fail_records "Verifikasi akhir NS NSDNS gagal."
+echo -e "${G}Semua record terverifikasi di Cloudflare. Baru menulis config VPS...${NC}"
+
+# Cadangkan config lama; pulihkan bila penulisan gagal di tengah.
+CFG_FILES=(/etc/xray/domain /etc/xray/dns /root/domain /root/nsdomain \
+    /etc/slowdns/nsdomain /etc/slowdns/hc-domain /etc/slowdns/xray-domain \
+    /root/ns-installer-domains)
+CFG_BAK="$(mktemp -d /tmp/pasangdomain-bak.XXXXXX)"
+for f in "${CFG_FILES[@]}"; do
+    [[ -f "$f" ]] && cp -a "$f" "$CFG_BAK/$(echo "$f" | tr '/' '_')" || true
+done
+restore_cfg() {
+    local f
+    for f in "${CFG_FILES[@]}"; do
+        if [[ -f "$CFG_BAK/$(echo "$f" | tr '/' '_')" ]]; then
+            cp -a "$CFG_BAK/$(echo "$f" | tr '/' '_')" "$f" || true
+        else
+            rm -f "$f" || true
+        fi
+    done
 }
 
-mkdir -p /etc/xray /etc/slowdns /var/lib/klmpk
+mkdir -p /etc/xray /etc/slowdns /var/lib/klmpk || { restore_cfg; fail_records "Gagal membuat direktori config."; }
 
-echo "$HOST_DOMAIN" > /etc/xray/domain
-echo "$NS_TUNNEL" > /etc/xray/dns
-echo "$HOST_DOMAIN" > /root/domain
-echo "$NS_TUNNEL" > /root/nsdomain
-echo "$NS_TUNNEL" > /etc/slowdns/nsdomain
-echo "$NS_HC" > /etc/slowdns/hc-domain
-echo "$NS_XRAY" > /etc/slowdns/xray-domain
+{
+echo "$HOST_DOMAIN" > /etc/xray/domain &&
+echo "$NS_TUNNEL" > /etc/xray/dns &&
+echo "$HOST_DOMAIN" > /root/domain &&
+echo "$NS_TUNNEL" > /root/nsdomain &&
+echo "$NS_TUNNEL" > /etc/slowdns/nsdomain &&
+echo "$NS_HC" > /etc/slowdns/hc-domain &&
+echo "$NS_XRAY" > /etc/slowdns/xray-domain &&
 {
     printf 'HOST=%s\n' "$HOST_DOMAIN"
     printf 'NS_TUNNEL=%s\n' "$NS_TUNNEL"
     printf 'NS_HC=%s\n' "$NS_HC"
     printf 'NS_XRAY=%s\n' "$NS_XRAY"
     printf 'NS_NSDNS=%s\n' "$NS_NSDNS"
-} > /root/ns-installer-domains
+} > /root/ns-installer-domains &&
 chmod 0600 /root/ns-installer-domains
+} || { restore_cfg; fail_records "Gagal menulis config VPS; config lama dipulihkan."; }
+rm -rf "$CFG_BAK"
 
 touch /var/lib/klmpk/ipvps.conf
 sed -i '/^IP=/d' /var/lib/klmpk/ipvps.conf
