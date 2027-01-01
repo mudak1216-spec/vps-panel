@@ -265,25 +265,17 @@ ensure_dnstt_key() {
     fi
 }
 ensure_hc_key() {
-    # Kunci HC relay TERPISAH (seperti standalone). Bila sudah ada (v11),
-    # dipakai ulang; bila belum, generate sekali.
+    # Kunci HC relay DISAMAKAN dengan kunci dnstt utama (2.7.29):
+    # satu pubkey akun berlaku untuk NS 1FTunnel, Xray, dan HC.
+    # Sebelumnya kunci HC terpisah sehingga client classic Dark VPN
+    # yang memakai pubkey akun ke NS HC gagal Noise diam-diam
+    # (handshake timeout, lanes=0/4 di log perangkat).
     install -d -o root -g dnstt -m 0750 "$HC_DIR"
-    if [[ -s "$HC_KEY_FILE" && -s "$HC_PUB_FILE" ]]; then
-        chown dnstt:dnstt "$HC_KEY_FILE"; chmod 0600 "$HC_KEY_FILE"
-        chmod 0644 "$HC_PUB_FILE"
-        derive_pub "$HC_KEY_FILE" "$HC_PUB_FILE"
-        say 'Kunci HC relay lama dipakai ulang (tidak dibuat baru).'
-    else
-        local wd
-        wd="$(mktemp -d /tmp/ns-merged-hckey.XXXXXX)"
-        trap 'rm -rf -- "$wd"' EXIT
-        (cd "$wd" && "$BIN_HC" -gen-key -privkey-file server.key -pubkey-file server.pub) \
-            || fail 'Gagal membuat kunci HC relay.'
-        install -o dnstt -g dnstt -m 0600 "$wd/server.key" "$HC_KEY_FILE"
-        install -o root -g root -m 0644 "$wd/server.pub" "$HC_PUB_FILE"
-        trap - EXIT; rm -rf -- "$wd"
-        say 'Kunci HC relay baru dibuat.'
-    fi
+    [[ -s "$KEY_FILE" ]] || fail 'Kunci dnstt utama belum ada untuk disalin ke HC relay.'
+    install -o dnstt -g dnstt -m 0600 "$KEY_FILE" "$HC_KEY_FILE"
+    derive_pub "$HC_KEY_FILE" "$HC_PUB_FILE"
+    chmod 0644 "$HC_PUB_FILE"
+    say 'Kunci HC relay disamakan dengan kunci dnstt utama (satu pubkey semua NS).'
 }
 
 # --- Unit -------------------------------------------------------------------
