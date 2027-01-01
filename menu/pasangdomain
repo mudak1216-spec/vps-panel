@@ -80,6 +80,7 @@ HOST_DOMAIN="${HOST_LABEL}.${DOMAIN}"
 # panjang/bersarang -- total panjang NS minimal untuk payload SlowDNS.
 # NSDNS wajib awalan nsinject- (routing demux), suffix dipendekkan 2.
 NS_TUNNEL="$(random_host_label).${DOMAIN}"
+while [[ "$NS_TUNNEL" == "$HOST_DOMAIN" ]]; do NS_TUNNEL="$(random_host_label).${DOMAIN}"; done
 NS_HC="$(random_host_label).${DOMAIN}"
 while [[ "$NS_HC" == "$NS_TUNNEL" || "$NS_HC" == "$HOST_DOMAIN" ]]; do NS_HC="$(random_host_label).${DOMAIN}"; done
 NS_XRAY="$(random_host_label).${DOMAIN}"
@@ -220,6 +221,8 @@ echo -e "NS HC           : ${G}${NS_HC}${NC}"
 echo -e "NS Xray         : ${G}${NS_XRAY}${NC}"
 echo -e "NS NSDNS        : ${G}${NS_NSDNS}${NC}"
 echo -e "IP VPS          : ${G}${IP}${NC}"
+echo -e "${GN}NS terpisah per aplikasi, jangan ditukar: satu NS tidak bisa${NC}"
+echo -e "${GN}melayani dua handshake/mesin (server membedakan dari NS saja).${NC}"
 echo ""
 # Tawarkan langsung pasang SlowDNS merged dengan nama baru ini.
 if [[ -x /usr/local/sbin/ns-slowdns-setup ]]; then
