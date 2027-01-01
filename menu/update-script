@@ -58,6 +58,7 @@ echo -e "${Y}──────────────────────�
 echo -e "        ${W}NS TUNNELING · UPDATE SCRIPT${NC}"
 echo -e "${Y}──────────────────────────────────────────${NC}"
 echo -e "Sumber : $BASE"
+echo -e "Versi update-script: 2027-01-01.3 (domain dari sertifikat)"
 echo -e "Tujuan : $SBIN_DIR (menu+helper), $SYSTEMD_DIR (unit)"
 [[ $DRY_RUN -eq 1 ]] && echo -e "${Y}Mode dry-run: tidak ada file yang dipasang.${NC}"
 if [[ $YES -eq 0 && -t 0 ]]; then
@@ -175,7 +176,7 @@ fi
 # merasa sudah update tapi perilaku lama. Bila versi terunduh beda,
 # eksekusi ulang versi baru sekali dengan argumen sama.
 if [[ "${NS_UPDATE_REEXEC:-0}" != "1" && -s "$STAGE_DIR/menu/update-script" ]] \
-   && ! cmp -s "$STAGE_DIR/menu/update-script" "$0" 2>/dev/null; then
+   && { ! cmp -s "$STAGE_DIR/menu/update-script" "$0" 2>/dev/null || ! cmp -s "$STAGE_DIR/menu/update-script" "$SBIN_DIR/update-script" 2>/dev/null; }; then
     echo -e "${Y}Versi update-script baru terunduh; menjalankan versi baru...${NC}"
     cp -f "$STAGE_DIR/menu/update-script" /tmp/ns-update-script-new.$$ && chmod 755 /tmp/ns-update-script-new.$$
     REEXEC_ARGS=(--yes)
@@ -297,6 +298,7 @@ if [[ -n "$HA_BIN" ]]; then
         HA_DOMAIN=""
         if [[ -s /etc/xray/xray.crt ]] && command -v openssl >/dev/null 2>&1; then
             HA_DOMAIN=$(openssl x509 -in /etc/xray/xray.crt -noout -ext subjectAltName 2>/dev/null | grep -oE 'DNS:[^,[:space:]]+' | head -n1 | cut -d: -f2- | tr '[:upper:]' '[:lower:]')
+            [[ -n "$HA_DOMAIN" ]] || HA_DOMAIN=$(openssl x509 -in /etc/xray/xray.crt -noout -text 2>/dev/null | grep -oE 'DNS:[^,[:space:]]+' | head -n1 | cut -d: -f2- | tr '[:upper:]' '[:lower:]')
             HA_DOMAIN="${HA_DOMAIN%.}"; HA_DOMAIN="${HA_DOMAIN#\*.}"
             if [[ ! "$HA_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ || "$HA_DOMAIN" =~ ^[0-9.]+$ ]]; then
                 HA_DOMAIN=$(openssl x509 -in /etc/xray/xray.crt -noout -subject -nameopt RFC2253 2>/dev/null | sed -n 's/.*CN=\([^,]*\).*/\1/p' | tr '[:upper:]' '[:lower:]')
@@ -315,6 +317,7 @@ if [[ -n "$HA_BIN" ]]; then
         fi
         HA_NGINX_DOMAIN=$(grep -oE 'server_name [^;]+' /etc/nginx/conf.d/xray.conf 2>/dev/null | head -n1 | awk '{print $2}')
         [[ -z "$HA_DOMAIN" ]] && HA_DOMAIN="$HA_NGINX_DOMAIN"
+        echo -e "Domain HAProxy terdeteksi: ${HA_DOMAIN:-kosong} (nginx: ${HA_NGINX_DOMAIN:-kosong})"
         # Sinkronkan file domain yang basi ke domain sertifikat,
         # supaya menu/probe berikutnya tidak membaca domain lama.
         if [[ -n "$HA_DOMAIN" ]]; then
