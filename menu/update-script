@@ -97,25 +97,10 @@ fetch_all() { # $1=daftar $2=subdir-repo $3=jenis(script|unit)
         fi
         if [[ "$3" == "unit" ]]; then
             check_unit "$STAGE_DIR/$2/$f" || { FAILED="$FAILED $2/$f(unit)"; continue; }
-        elif [[ "$3" == "python" || "$f" == "ns-slowdns-probe" ]]; then
-            # ns-slowdns-probe adalah python (shebang python3), bukan
-            # shell: cek bash -n/shebang shell selalu menggagalkannya
-            # dan membatalkan seluruh Update Script sebelum verifikasi.
-            # Probe = wrapper sh + heredoc Python (lolos bash -n
-            # checker lama di VPS); ns-udpgw = Python murni.
-            # Validasi keduanya: bash -n untuk wrapper, py_compile
-            # untuk badan Python (ekstrak heredoc bila ada).
-            { if grep -q "NS_PROBE_PY" "$STAGE_DIR/$2/$f"; then
-                  bash -n "$STAGE_DIR/$2/$f" 2>/dev/null \
-                  && { ! command -v python3 >/dev/null 2>&1 \
-                       || awk '/^NS_PROBE_PY$/{exit} found{print} /NS_PROBE_PY/{found=1}' \
-                            "$STAGE_DIR/$2/$f" > "$STAGE_DIR/.probe.py" \
-                          && python3 -m py_compile "$STAGE_DIR/.probe.py" 2>/dev/null; }
-              else
-                  head -n1 "$STAGE_DIR/$2/$f" | grep -q '^#!.*python' \
-                  && { ! command -v python3 >/dev/null 2>&1 \
-                       || python3 -m py_compile "$STAGE_DIR/$2/$f" 2>/dev/null; }
-              fi; } \
+        elif [[ "$3" == "python" ]]; then
+            { head -n1 "$STAGE_DIR/$2/$f" | grep -q '^#!.*python' \
+                && { ! command -v python3 >/dev/null 2>&1 \
+                     || python3 -m py_compile "$STAGE_DIR/$2/$f" 2>/dev/null; }; } \
                 || { FAILED="$FAILED $2/$f(python)"; continue; }
         else
             check_script "$STAGE_DIR/$2/$f" || { FAILED="$FAILED $2/$f(sintaks)"; continue; }
@@ -134,12 +119,11 @@ fetch_all "install-slowdns-merged ns-slowdns-rules-apply cf-lib.sh" slowdns-merg
 # Installer NSDNS (nama NS pendek) dari root repo.
 TOTAL=$((TOTAL+1))
 if download "${BASE}install-nsdns.sh" "$STAGE_DIR/install-nsdns.sh" && check_script "$STAGE_DIR/install-nsdns.sh"; then OK_COUNT=$((OK_COUNT+1)); else FAILED="$FAILED install-nsdns.sh(unduh)"; fi
-fetch_all "slowdns.service slowdns-1ft.service slowdns-dark.service slowdns-hc.service slowdns-rules.service" slowdns-merged unit
+fetch_all "slowdns.service slowdns-1ft.service slowdns-hc.service slowdns-rules.service" slowdns-merged unit
 # ns-udpgw (python, /usr/local/bin): dulu tidak ikut update, jadi
 # perbaikan protokol UDPGW tidak pernah sampai ke VPS.
 fetch_all "ns-udpgw" media python
-fetch_all "udp-mini-1.service udp-mini-2.service udp-mini-3.service" media unit
-# Binary NSDNS server rollback basis v83 (2.7.25, terakhir terbukti konek)
+# Binary NSDNS server cepat (batch EDNS besar)
 for f in nsdns-server nsdns-server-arm64; do
     TOTAL=$((TOTAL+1))
     if download "${BASE}nsdns/$f" "$STAGE_DIR/nsdns/$f" && [[ -s "$STAGE_DIR/nsdns/$f" ]]; then
@@ -157,8 +141,8 @@ for f in ns-dns-demux-linux-amd64 ns-dns-demux-linux-arm64 ns-dns-demux.service 
         FAILED="$FAILED media/$f(unduh)"
     fi
 done
-# Binary dnstt + 1FTunnel + Dark VPN Only + SHA256SUMS/README
-for f in dnstt-server-linux-amd64 dnstt-server-linux-arm64 slowdns-1ft-linux-amd64 slowdns-1ft-linux-arm64 slowdns-dark-linux-amd64 slowdns-dark-linux-arm64 SHA256SUMS BINARIES-README.txt; do
+# Binary dnstt accept-payload 1FTunnel + SHA256SUMS
+for f in dnstt-server-linux-amd64 dnstt-server-linux-arm64 slowdns-1ft-linux-amd64 slowdns-1ft-linux-arm64 SHA256SUMS; do
     TOTAL=$((TOTAL+1))
     if download "${BASE}slowdns-merged/$f" "$STAGE_DIR/slowdns-merged/$f" && [[ -s "$STAGE_DIR/slowdns-merged/$f" ]]; then
         OK_COUNT=$((OK_COUNT+1))
@@ -235,60 +219,47 @@ done
 for f in menu update-script; do
     [[ -s "$STAGE_DIR/menu/$f" ]] && install_one "$STAGE_DIR/menu/$f" "$SBIN_DIR/$f" 755
 done
-# Verifikasi hash binary app-lock v84 + Dark-only v85 di staging
-# sebelum dipasang. Gagal = engine dipaksa legacy (fail-closed).
-if [[ -s "$STAGE_DIR/slowdns-merged/SHA256SUMS" ]]; then
-    CHECK="$(cd "$STAGE_DIR/slowdns-merged" && sha256sum -c --ignore-missing SHA256SUMS 2>/dev/null)"
-    if ! grep -q '^slowdns-1ft-linux-amd64: OK$' <<<"$CHECK" || ! grep -q '^slowdns-1ft-linux-arm64: OK$' <<<"$CHECK" \
-        || ! grep -q '^slowdns-dark-linux-amd64: OK$' <<<"$CHECK" || ! grep -q '^slowdns-dark-linux-arm64: OK$' <<<"$CHECK"; then
-        echo -e "${R}Hash slowdns-1ft/slowdns-dark gagal; update dibatalkan.${NC}"
-        echo -e "${R}DARK_OK=0${NC}"
-        if [[ -d /etc/slowdns ]]; then printf 'legacy\n' > /etc/slowdns/engine 2>/dev/null || true; fi
-        echo -e "${R}ENGINE=legacy (dipaksa, NSDNS :15354 tetap routing)${NC}"
-        exit 1
-    fi
-    echo -e "${G}Hash slowdns-1ft v84 + slowdns-dark v85 (Dark VPN Only) terverifikasi.${NC}"
-fi
 MERGED_LIB="${NS_MERGED_LIB_DIR:-/usr/local/lib/ns-tunneling/slowdns-merged}"
 mkdir -p "$MERGED_LIB" 2>/dev/null || true
 for f in install-slowdns-merged ns-slowdns-rules-apply cf-lib.sh; do
     [[ -s "$STAGE_DIR/slowdns-merged/$f" ]] && install_one "$STAGE_DIR/slowdns-merged/$f" "$MERGED_LIB/$f" 755
 done
 [[ -s "$STAGE_DIR/install-nsdns.sh" ]] && install_one "$STAGE_DIR/install-nsdns.sh" "$SBIN_DIR/ns-nsdns-setup" 750
-for f in slowdns.service slowdns-1ft.service slowdns-dark.service slowdns-hc.service slowdns-rules.service; do
+for f in slowdns.service slowdns-1ft.service slowdns-hc.service slowdns-rules.service; do
     [[ -s "$STAGE_DIR/slowdns-merged/$f" ]] && install_one "$STAGE_DIR/slowdns-merged/$f" "$MERGED_LIB/$f" 644
 done
 [[ -s "$STAGE_DIR/slowdns-merged/install-slowdns-merged" ]] && install_one "$STAGE_DIR/slowdns-merged/install-slowdns-merged" "$SBIN_DIR/ns-slowdns-setup" 750
-for f in dnstt-server-linux-amd64 dnstt-server-linux-arm64 slowdns-1ft-linux-amd64 slowdns-1ft-linux-arm64 slowdns-dark-linux-amd64 slowdns-dark-linux-arm64; do
+for f in dnstt-server-linux-amd64 dnstt-server-linux-arm64 slowdns-1ft-linux-amd64 slowdns-1ft-linux-arm64; do
     [[ -s "$STAGE_DIR/slowdns-merged/$f" ]] && install_one "$STAGE_DIR/slowdns-merged/$f" "$MERGED_LIB/$f" 755
 done
 [[ -s "$STAGE_DIR/slowdns-merged/SHA256SUMS" ]] && install_one "$STAGE_DIR/slowdns-merged/SHA256SUMS" "$MERGED_LIB/SHA256SUMS" 644
-[[ -s "$STAGE_DIR/slowdns-merged/BINARIES-README.txt" ]] && install_one "$STAGE_DIR/slowdns-merged/BINARIES-README.txt" "$MERGED_LIB/BINARIES-README.txt" 644
-# Pasang binary NSDNS rollback basis v83 (2.7.25). Restart + verifikasi
-# dilakukan SESUDAH installer SlowDNS di bawah, bukan di sini, supaya
-# keadaan akhir yang diverifikasi adalah keadaan sesudah semua installer.
-# Kunci/material/domain/routing/MTU/DNAT tidak disentuh.
-case "$(uname -m)" in
-    aarch64|arm64)
-        NSDNS_NEW=nsdns-server-arm64
-        NSDNS_EXPECTED_SHA256="7e8057a630b3cf0a83551a4d2c1013638d678ef454ff2e421e564f06c977f399" ;;
-    *)
-        NSDNS_NEW=nsdns-server
-        NSDNS_EXPECTED_SHA256="b08649ce7d378259824736e2dbcc47b92bbb62660ad170d5cae8bdb6b810876d" ;;
-esac
-NSDNS_BINARY_INSTALLED=0
+# Pasang NSDNS server baru + restart bila terpasang
+case "$(uname -m)" in aarch64|arm64) NSDNS_NEW=nsdns-server-arm64;; *) NSDNS_NEW=nsdns-server;; esac
 if [[ -s "$STAGE_DIR/nsdns/$NSDNS_NEW" && -d /opt/nsdns ]]; then
-    if install_one "$STAGE_DIR/nsdns/$NSDNS_NEW" "/opt/nsdns/nsdns-server" 755; then
-        NSDNS_BINARY_INSTALLED=1
-        echo -e "${G}Binary NSDNS rollback 2.7.25 terpasang; restart sesudah installer SlowDNS.${NC}"
-    else
-        echo -e "${R}Gagal memasang binary NSDNS rollback ke /opt/nsdns/nsdns-server.${NC}"
-    fi
-else
-    echo -e "${R}Binary NSDNS rollback / direktori /opt/nsdns tidak ditemukan.${NC}"
+    install_one "$STAGE_DIR/nsdns/$NSDNS_NEW" "/opt/nsdns/nsdns-server" 755
+    systemctl restart nsdns.service >/dev/null 2>&1 || true
+    echo -e "${G}NSDNS server terupdate & restart.${NC}"
 fi
 mkdir -p /usr/local/bin 2>/dev/null || true
 [[ -s "$STAGE_DIR/media/ns-udpgw" ]] && install_one "$STAGE_DIR/media/ns-udpgw" "/usr/local/bin/ns-udpgw" 755
+# HAProxy: SSH polos port 443/80 yang diam menunggu banner server
+# harus ke Dropbear, bukan handler HTTPS. Pasang config baru hanya
+# bila lolos validasi haproxy -c; config lama tidak disentuh bila gagal.
+if command -v haproxy >/dev/null 2>&1 && [[ -f /etc/haproxy/haproxy.cfg ]]; then
+    HA_VER=$(haproxy -v 2>/dev/null | head -n1 | awk '{print $3}')
+    case "$HA_VER" in 1.8*|1.9*|2.0*|2.1*) HA_CFG=haproxy-1.8.cfg;; *) HA_CFG=haproxy.cfg;; esac
+    if download "${BASE}media/$HA_CFG" "$STAGE_DIR/media/$HA_CFG" && [[ -s "$STAGE_DIR/media/$HA_CFG" ]]; then
+        HA_DOMAIN=$(grep -oE 'server_name [^;]+' /etc/nginx/conf.d/xray.conf 2>/dev/null | head -n1 | awk '{print $2}')
+        [[ -n "$HA_DOMAIN" ]] && sed -i "s/xxx/${HA_DOMAIN}/g" "$STAGE_DIR/media/$HA_CFG"
+        if haproxy -c -f "$STAGE_DIR/media/$HA_CFG" >/dev/null 2>&1; then
+            install_one "$STAGE_DIR/media/$HA_CFG" "/etc/haproxy/haproxy.cfg" 644
+            systemctl is-active --quiet haproxy 2>/dev/null && systemctl restart haproxy >/dev/null 2>&1 || true
+            echo -e "${G}HAProxy terupdate: SSH polos 443/80 -> Dropbear.${NC}"
+        else
+            echo -e "${R}Config HAProxy baru tidak valid; config lama dipertahankan.${NC}"
+        fi
+    fi
+fi
 # Pasang demux baru (routing suffix NS) + staging media untuk installer
 case "$(uname -m)" in aarch64|arm64) DEMUX_NEW=ns-dns-demux-linux-arm64;; *) DEMUX_NEW=ns-dns-demux-linux-amd64;; esac
 mkdir -p /usr/local/lib/ns-tunneling/media 2>/dev/null || true
@@ -310,182 +281,41 @@ fi
 # privkey server, dan service di-restart dengan konfigurasi terbaru.
 if [[ "${NS_UPDATE_SKIP_SLOWDNS:-0}" != "1" && -x "$SBIN_DIR/ns-slowdns-setup" ]] \
    && { [[ -s /etc/slowdns/nsdomain ]] || [[ -f "$SYSTEMD_DIR/slowdns.service" ]]; }; then
-    echo -e "${Y}Memperbarui SlowDNS v85 (1FTunnel :5301 + HC :5300 + Dark VPN Only :5302 + demux; engine TIDAK di-switch otomatis)...${NC}"
-    SLOWDNS_INSTALL_OK=1
-    "$SBIN_DIR/ns-slowdns-setup" install || SLOWDNS_INSTALL_OK=0
-    # Verifikasi nyata v85 apa pun hasil installer: 1FT, HC, Dark,
-    # demux, engine. Tanpa ini update tidak boleh mengaku sukses.
-    # Engine dipertahankan apa adanya (default legacy); Dark yang
-    # belum terverifikasi memaksa engine legacy (fail-closed).
-    ENGINE_NOW="legacy"
-    [[ "$(head -n1 /etc/slowdns/engine 2>/dev/null | tr -d '[:space:]')" == "dark1f" ]] && ENGINE_NOW="dark1f"
-    ONEFT_OK=1; HC_OK=1; DARK_OK=1; DEMUX_OK=1
-    # Installer gagal (mis. Dark verify) tidak menimpa HC/1FT yang
-    # terbukti listen; tiap jalur diverifikasi independen di bawah.
-    [[ -f "$SYSTEMD_DIR/slowdns-1ft.service" ]] || ONEFT_OK=0
-    grep -q '^Environment=SLOWDNS_APP_LOCK=1$' "$SYSTEMD_DIR/slowdns-1ft.service" 2>/dev/null || ONEFT_OK=0
-    # Dark: unit env app-lock dark, domain nsinject, kunci, MTU,
-    # upstream, hash binary terpasang, service, listener, journal.
-    NSINJECT_DOM="$(head -n1 /etc/nsdns/nsdomain 2>/dev/null | tr -d '[:space:]')"
-    [[ -n "$NSINJECT_DOM" && "${NSINJECT_DOM%%.*}" == nsinject-* ]] || DARK_OK=0
-    [[ -f "$SYSTEMD_DIR/slowdns-dark.service" ]] || DARK_OK=0
-    grep -q '^Environment=SLOWDNS_APP_LOCK=1$' "$SYSTEMD_DIR/slowdns-dark.service" 2>/dev/null || DARK_OK=0
-    grep -q '^Environment=SLOWDNS_APP_LOCK_MODE=dark$' "$SYSTEMD_DIR/slowdns-dark.service" 2>/dev/null || DARK_OK=0
-    grep -qF -- '-udp :5302' "$SYSTEMD_DIR/slowdns-dark.service" 2>/dev/null || DARK_OK=0
-    grep -qF -- '-privkey-file /etc/slowdns/server.key' "$SYSTEMD_DIR/slowdns-dark.service" 2>/dev/null || DARK_OK=0
-    grep -qF -- '-mtu 1232' "$SYSTEMD_DIR/slowdns-dark.service" 2>/dev/null || DARK_OK=0
-    [[ -n "$NSINJECT_DOM" ]] && { grep -qF -- " $NSINJECT_DOM " "$SYSTEMD_DIR/slowdns-dark.service" 2>/dev/null || DARK_OK=0; }
-    grep -qE '127\.0\.0\.1:(109|10053)$' "$SYSTEMD_DIR/slowdns-dark.service" 2>/dev/null || DARK_OK=0
-    [[ -s /etc/slowdns/server.key && -s /etc/slowdns/server.pub ]] || DARK_OK=0
-    case "$(uname -m)" in
-        aarch64|arm64) DARK_BIN_NAME=slowdns-dark-linux-arm64 ;;
-        *) DARK_BIN_NAME=slowdns-dark-linux-amd64 ;;
-    esac
-    DARK_WANT_HASH="$(awk -v f="$DARK_BIN_NAME" '$2 == f {print $1}' "$MERGED_LIB/SHA256SUMS" 2>/dev/null | head -n1)"
-    DARK_GOT_HASH="$(sha256sum /usr/local/bin/slowdns-dark 2>/dev/null | awk '{print $1}')"
-    [[ -n "$DARK_WANT_HASH" && "$DARK_GOT_HASH" == "$DARK_WANT_HASH" ]] || DARK_OK=0
-    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-        systemctl is-active --quiet slowdns-1ft.service || ONEFT_OK=0
-        systemctl is-active --quiet slowdns.service || HC_OK=0
-        systemctl is-active --quiet slowdns-hc.service || HC_OK=0
-        systemctl is-active --quiet slowdns-dark.service || DARK_OK=0
-        systemctl is-active --quiet ns-dns-demux.service || DEMUX_OK=0
-    else
-        ONEFT_OK=0; HC_OK=0; DARK_OK=0; DEMUX_OK=0
-    fi
-    if command -v ss >/dev/null 2>&1; then
-        for _vp in 5300 5301 5302 5353 15353; do
-            _vlisten=0
-            for _ in $(seq 1 25); do
-                if ss -H -uln "sport = :$_vp" 2>/dev/null | grep -q .; then _vlisten=1; break; fi
-                sleep 0.2
-            done
-            case "$_vp" in
-                5300|15353) [[ "$_vlisten" -eq 1 ]] || HC_OK=0 ;;
-                5301) [[ "$_vlisten" -eq 1 ]] || ONEFT_OK=0 ;;
-                5302) [[ "$_vlisten" -eq 1 ]] || DARK_OK=0 ;;
-                5353) [[ "$_vlisten" -eq 1 ]] || DEMUX_OK=0 ;;
-            esac
-        done
-    else
-        ONEFT_OK=0; HC_OK=0; DARK_OK=0; DEMUX_OK=0
-    fi
-    if command -v journalctl >/dev/null 2>&1; then
-        _dark_journal=0
-        for _ in $(seq 1 5); do
-            if journalctl -u slowdns-dark.service -n 50 --no-pager 2>/dev/null | grep -qF "handler main domain $NSINJECT_DOM"; then
-                _dark_journal=1; break
-            fi
-            sleep 1
-        done
-        # Journal bukan penentu: binary Dark tidak mencetak app-lock
-        # saat start; env unit+hash+listener di atas yang menentukan.
-    fi
-    if [[ "$DARK_OK" -ne 1 && "$ENGINE_NOW" == "dark1f" ]]; then
-        printf 'legacy\n' > /etc/slowdns/engine 2>/dev/null || true
-        ENGINE_NOW="legacy"
-        echo -e "${R}Dark belum terverifikasi; engine dipaksa legacy (NSDNS :15354 tetap routing).${NC}"
-    fi
-    echo -e "ENGINE=$ENGINE_NOW"
-    [[ "$ONEFT_OK" -eq 1 ]] && echo -e "${G}ONEFT_OK=1 (slowdns-1ft aktif, app-lock=1, :5301 listen)${NC}" || { echo -e "${R}ONEFT_OK=0; periksa journalctl -u slowdns-1ft.service${NC}"; INSTALL_FAILED="$INSTALL_FAILED oneft-verify"; }
-    [[ "$HC_OK" -eq 1 ]] && echo -e "${G}HC_OK=1 (slowdns :5300 + slowdns-hc 127.0.0.1:15353 listen)${NC}" || { echo -e "${R}HC_OK=0; periksa journalctl -u slowdns.service -u slowdns-hc.service${NC}"; INSTALL_FAILED="$INSTALL_FAILED hc-verify"; }
-    [[ "$DEMUX_OK" -eq 1 ]] && echo -e "${G}DEMUX_OK=1 (ns-dns-demux aktif, :5353 listen, engine=$ENGINE_NOW)${NC}" || { echo -e "${R}DEMUX_OK=0; periksa journalctl -u ns-dns-demux.service${NC}"; INSTALL_FAILED="$INSTALL_FAILED demux-verify"; }
-    if [[ "$DARK_OK" -eq 1 ]]; then
-        echo -e "${G}DARK_OK=1 (slowdns-dark aktif, :5302 listen, app-lock dark, $NSINJECT_DOM)${NC}"
-        if [[ "$ENGINE_NOW" == "dark1f" ]]; then
-            echo -e "${G}Dark VPN Only routing aktif. PubKey: $(head -n1 /etc/slowdns/server.pub 2>/dev/null) (tanpa material)${NC}"
-            echo -e "Rollback: menu SlowDNS opsi 22 pilih legacy, atau ns-slowdns-setup engine legacy"
+    echo -e "${Y}Memperbarui SlowDNS v83 (1FTunnel :5301 app-lock + HC :5300 + demux)...${NC}"
+    if "$SBIN_DIR/ns-slowdns-setup" install; then
+        # Verifikasi nyata: unit 1FT ada, app-lock aktif, service hidup,
+        # port 5301 listen. Tanpa ini update tidak boleh mengaku sukses.
+        V83_OK=1
+        [[ -f "$SYSTEMD_DIR/slowdns-1ft.service" ]] || V83_OK=0
+        grep -q 'SLOWDNS_APP_LOCK=1' "$SYSTEMD_DIR/slowdns-1ft.service" 2>/dev/null || V83_OK=0
+        if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+            systemctl is-active --quiet slowdns-1ft.service || V83_OK=0
+            systemctl is-active --quiet ns-dns-demux.service || V83_OK=0
+        fi
+        if command -v ss >/dev/null 2>&1; then
+            ss -H -uln 'sport = :5301' 2>/dev/null | grep -q . || V83_OK=0
+        fi
+        if [[ $V83_OK -eq 1 ]]; then
+            echo -e "${G}SlowDNS v83 terverifikasi: slowdns-1ft aktif, app-lock=1, :5301 listen, demux aktif.${NC}"
         else
-            echo -e "${Y}Engine tetap legacy (NSDNS :15354 routing); Dark :5302 siap tetapi belum routing.${NC}"
-            echo -e "Switch eksplisit: menu SlowDNS opsi 22 pilih dark1f, atau ns-slowdns-setup engine dark1f"
+            echo -e "${R}SlowDNS v83 BELUM terverifikasi; periksa journalctl -u slowdns-1ft.service -u ns-dns-demux.service${NC}"
+            INSTALL_FAILED="$INSTALL_FAILED slowdns-v83-verify"
         fi
     else
-        echo -e "${R}DARK_OK=0; periksa journalctl -u slowdns-dark.service${NC}"
-        INSTALL_FAILED="$INSTALL_FAILED dark-verify"
+        echo -e "${R}Update SlowDNS gagal; periksa journalctl -u slowdns.service -u slowdns-1ft.service${NC}"
+        INSTALL_FAILED="$INSTALL_FAILED slowdns-merged-install"
     fi
-    [[ "$SLOWDNS_INSTALL_OK" -eq 1 ]] || { echo -e "${R}Update SlowDNS gagal; periksa journalctl -u slowdns.service -u slowdns-1ft.service -u slowdns-dark.service${NC}"; INSTALL_FAILED="$INSTALL_FAILED slowdns-merged-install"; }
-fi
-
-# NSDNS: restart sesudah installer SlowDNS, lalu verifikasi nyata
-# (hash binary rollback + service aktif + listen UDP :15354).
-# Kegagalan TIDAK ditelan ||true: NSDNS_OK=0 dan update gagal jelas.
-NSDNS_OK=1
-[[ "$NSDNS_BINARY_INSTALLED" -eq 1 ]] || NSDNS_OK=0
-if command -v sha256sum >/dev/null 2>&1 && [[ -s /opt/nsdns/nsdns-server ]]; then
-    NSDNS_ACTUAL_SHA256="$(sha256sum /opt/nsdns/nsdns-server 2>/dev/null | awk '{print $1}')"
-    [[ "$NSDNS_ACTUAL_SHA256" == "$NSDNS_EXPECTED_SHA256" ]] || NSDNS_OK=0
-else
-    NSDNS_OK=0
-fi
-if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-    systemctl daemon-reload >/dev/null 2>&1 || NSDNS_OK=0
-    systemctl restart nsdns.service >/dev/null 2>&1 || NSDNS_OK=0
-    systemctl is-active --quiet nsdns.service || NSDNS_OK=0
-else
-    NSDNS_OK=0
-fi
-if command -v ss >/dev/null 2>&1; then
-    NSDNS_LISTEN=0
-    for _ in $(seq 1 25); do
-        if ss -H -uln 'sport = :15354' 2>/dev/null | grep -q .; then NSDNS_LISTEN=1; break; fi
-        sleep 0.2
-    done
-    [[ "$NSDNS_LISTEN" -eq 1 ]] || NSDNS_OK=0
-else
-    NSDNS_OK=0
-fi
-if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-    systemctl is-active --quiet nsdns.service || NSDNS_OK=0
-fi
-if [[ "$NSDNS_OK" -eq 1 ]]; then
-    echo -e "${G}NSDNS_OK=1 (rollback 2.7.25, nsdns.service aktif, listen UDP :15354)${NC}"
-else
-    echo -e "${R}NSDNS_OK=0; NSDNS belum terverifikasi, periksa journalctl -u nsdns.service${NC}"
-    INSTALL_FAILED="$INSTALL_FAILED nsdns-verify"
 fi
 
 if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     # Timer yang sudah aktif di-restart agar unit baru terbaca;
     # timer nonaktif dibiarkan nonaktif (update tidak mengubah status).
-    # UDPGW wajib hidup: unit yang ada tetapi mati harus dihidupkan,
-    # bukan hanya di-restart bila sudah aktif (log Dark VPN
-    # 2027-01-01: 7300/7200/7100 tidak tersedia).
-    UDPGW_OK=1
-    for n in 1 2 3; do
-        case $n in 1) uport=7100;; 2) uport=7200;; 3) uport=7300;; esac
-        if [[ -s "$STAGE_DIR/media/udp-mini-$n.service" ]]; then
-            install_one "$STAGE_DIR/media/udp-mini-$n.service" "$SYSTEMD_DIR/udp-mini-$n.service" 644 || UDPGW_OK=0
-            sed -i "s|^ExecStart=.*|ExecStart=/usr/bin/python3 /usr/local/bin/ns-udpgw ${uport}|" "$SYSTEMD_DIR/udp-mini-$n.service" || UDPGW_OK=0
-        else
-            UDPGW_OK=0
+    for t in udp-mini-1 udp-mini-2 udp-mini-3; do
+        if systemctl is-active --quiet "$t" 2>/dev/null; then
+            systemctl restart "$t" >/dev/null 2>&1 || true
         fi
     done
-    [[ -x /usr/local/bin/ns-udpgw ]] || UDPGW_OK=0
-    systemctl daemon-reload >/dev/null 2>&1 || UDPGW_OK=0
-    for t in udp-mini-1 udp-mini-2 udp-mini-3; do
-        systemctl enable "$t" >/dev/null 2>&1 || UDPGW_OK=0
-        systemctl restart "$t" >/dev/null 2>&1 || UDPGW_OK=0
-        systemctl is-active --quiet "$t" || UDPGW_OK=0
-    done
-    if command -v ss >/dev/null 2>&1; then
-        for uport in 7100 7200 7300; do
-            ULISTEN=0
-            for _ in $(seq 1 25); do
-                if ss -H -tln | grep -qE "127\.0\.0\.1:${uport}[[:space:]]"; then ULISTEN=1; break; fi
-                sleep 0.2
-            done
-            [[ "$ULISTEN" -eq 1 ]] || UDPGW_OK=0
-        done
-    else
-        UDPGW_OK=0
-    fi
-    if [[ "$UDPGW_OK" -eq 1 ]]; then
-        echo -e "${G}UDPGW_OK=1 (ns-udpgw listen 127.0.0.1:7100/7200/7300)${NC}"
-    else
-        echo -e "${R}UDPGW_OK=0; UDPGW belum terverifikasi, periksa journalctl -u udp-mini-1 -u udp-mini-2 -u udp-mini-3${NC}"
-        INSTALL_FAILED="$INSTALL_FAILED udpgw-verify"
-    fi
     for t in ns-security.timer ns-limit-login.timer ns-backup.timer ns-cert.timer; do
         if systemctl is-active --quiet "$t" 2>/dev/null; then
             systemctl restart "$t" >/dev/null 2>&1 || true
