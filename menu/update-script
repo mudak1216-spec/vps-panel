@@ -101,9 +101,21 @@ fetch_all() { # $1=daftar $2=subdir-repo $3=jenis(script|unit)
             # ns-slowdns-probe adalah python (shebang python3), bukan
             # shell: cek bash -n/shebang shell selalu menggagalkannya
             # dan membatalkan seluruh Update Script sebelum verifikasi.
-            { head -n1 "$STAGE_DIR/$2/$f" | grep -q '^#!.*python' \
-                && { ! command -v python3 >/dev/null 2>&1 \
-                     || python3 -m py_compile "$STAGE_DIR/$2/$f" 2>/dev/null; }; } \
+            # Probe = wrapper sh + heredoc Python (lolos bash -n
+            # checker lama di VPS); ns-udpgw = Python murni.
+            # Validasi keduanya: bash -n untuk wrapper, py_compile
+            # untuk badan Python (ekstrak heredoc bila ada).
+            { if grep -q "NS_PROBE_PY" "$STAGE_DIR/$2/$f"; then
+                  bash -n "$STAGE_DIR/$2/$f" 2>/dev/null \
+                  && { ! command -v python3 >/dev/null 2>&1 \
+                       || awk '/^NS_PROBE_PY$/{exit} found{print} /NS_PROBE_PY/{found=1}' \
+                            "$STAGE_DIR/$2/$f" > "$STAGE_DIR/.probe.py" \
+                          && python3 -m py_compile "$STAGE_DIR/.probe.py" 2>/dev/null; }
+              else
+                  head -n1 "$STAGE_DIR/$2/$f" | grep -q '^#!.*python' \
+                  && { ! command -v python3 >/dev/null 2>&1 \
+                       || python3 -m py_compile "$STAGE_DIR/$2/$f" 2>/dev/null; }
+              fi; } \
                 || { FAILED="$FAILED $2/$f(python)"; continue; }
         else
             check_script "$STAGE_DIR/$2/$f" || { FAILED="$FAILED $2/$f(sintaks)"; continue; }

@@ -1,4 +1,9 @@
-#!/usr/bin/env python3
+#!/bin/sh
+# Wrapper sh: update-script lama di VPS memvalidasi helper dengan
+# shebang shell + bash -n (bash mem-parse seluruh file), sehingga file
+# Python murni selalu gagal (sintaks) dan membatalkan update sebelum
+# checker baru terpasang. Badan Python di heredoc di bawah tidak berubah.
+exec python3 - "$@" <<'NS_PROBE_PY'
 """ns-slowdns-probe (panel v85) - probe DNS NYATA SlowDNS + NSDNS/Dark.
 
 v79 (19 Des 2026, ns-xmc7 + nsinject-9hyz): delegasi benar dan poll
@@ -503,3 +508,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+NS_PROBE_PY
