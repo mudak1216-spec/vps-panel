@@ -242,30 +242,72 @@ if [[ -s "$STAGE_DIR/nsdns/$NSDNS_NEW" && -d /opt/nsdns ]]; then
 fi
 mkdir -p /usr/local/bin 2>/dev/null || true
 [[ -s "$STAGE_DIR/media/ns-udpgw" ]] && install_one "$STAGE_DIR/media/ns-udpgw" "/usr/local/bin/ns-udpgw" 755
-# HAProxy: SSH polos port 443/80 yang diam menunggu banner server
-# harus ke Dropbear, bukan handler HTTPS. Pasang config baru hanya
-# bila lolos validasi haproxy -c; config lama tidak disentuh bila gagal.
-if command -v haproxy >/dev/null 2>&1 && [[ -f /etc/haproxy/haproxy.cfg ]]; then
-    HA_VER=$(haproxy -v 2>/dev/null | head -n1 | awk '{print $3}')
+# HAProxy: TLS 443 -> handler HTTPS, HTTP -> plain, SSH polos 443/80
+# yang diam menunggu banner server -> Dropbear. Kegagalan di sini HARUS
+# terlihat dan menggagalkan update (INSTALL_FAILED), bukan diam-diam
+# mempertahankan config lama: itu sebab TLS pernah tetap ke Dropbear
+# walau update mengaku sukses.
+HA_BIN="$(command -v haproxy 2>/dev/null || true)"
+[[ -z "$HA_BIN" && -x /usr/sbin/haproxy ]] && HA_BIN=/usr/sbin/haproxy
+if [[ -n "$HA_BIN" ]]; then
+    HA_VER=$("$HA_BIN" -v 2>/dev/null | head -n1 | awk '{print $3}')
     case "$HA_VER" in 1.8*|1.9*|2.0*|2.1*) HA_CFG=haproxy-1.8.cfg;; *) HA_CFG=haproxy.cfg;; esac
+    mkdir -p /etc/haproxy /run/haproxy 2>/dev/null || true
+    # hap.pem wajib ada untuk validasi/start; bangun dari cert Xray bila hilang.
+    if [[ ! -s /etc/haproxy/hap.pem && -s /etc/xray/xray.crt && -s /etc/xray/xray.key ]]; then
+        (umask 077; cat /etc/xray/xray.crt /etc/xray/xray.key > /etc/haproxy/hap.pem) 2>/dev/null || true
+        chmod 0600 /etc/haproxy/hap.pem 2>/dev/null || true
+    fi
     if download "${BASE}media/$HA_CFG" "$STAGE_DIR/media/$HA_CFG" && [[ -s "$STAGE_DIR/media/$HA_CFG" ]]; then
         HA_DOMAIN=$(grep -oE 'server_name [^;]+' /etc/nginx/conf.d/xray.conf 2>/dev/null | head -n1 | awk '{print $2}')
         [[ -n "$HA_DOMAIN" ]] && sed -i "s/xxx/${HA_DOMAIN}/g" "$STAGE_DIR/media/$HA_CFG"
-        if haproxy -c -f "$STAGE_DIR/media/$HA_CFG" >/dev/null 2>&1; then
+        HA_CHECK_OUT=$("$HA_BIN" -c -f "$STAGE_DIR/media/$HA_CFG" 2>&1)
+        if [[ $? -eq 0 ]]; then
             cp -f /etc/haproxy/haproxy.cfg /etc/haproxy/haproxy.cfg.bak 2>/dev/null || true
             install_one "$STAGE_DIR/media/$HA_CFG" "/etc/haproxy/haproxy.cfg" 644
+            # Unit hilang (build source tanpa unit): buat supaya restart bisa.
+            if [[ ! -f "$SYSTEMD_DIR/haproxy.service" ]] && command -v systemctl >/dev/null 2>&1; then
+                cat > "$SYSTEMD_DIR/haproxy.service" <<EOF_HA
+[Unit]
+Description=HAProxy Load Balancer
+After=network.target
+[Service]
+ExecStartPre=/bin/mkdir -p /run/haproxy
+ExecStartPre=$HA_BIN -f /etc/haproxy/haproxy.cfg -c -q
+ExecStart=$HA_BIN -Ws -f /etc/haproxy/haproxy.cfg -p /run/haproxy.pid
+ExecReload=/bin/kill -USR2 \$MAINPID
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
+EOF_HA
+                systemctl daemon-reload >/dev/null 2>&1 || true
+                systemctl enable haproxy >/dev/null 2>&1 || true
+            fi
             systemctl restart haproxy >/dev/null 2>&1 || true
             sleep 1
-            if systemctl is-active --quiet haproxy 2>/dev/null; then
-                echo -e "${G}HAProxy terupdate & aktif: TLS/WS 443 -> HTTPS, SSH polos 443/80 -> Dropbear.${NC}"
+            HA_LISTEN=0
+            if command -v ss >/dev/null 2>&1; then
+                ss -tln 2>/dev/null | grep -qE '[:.]443[[:space:]]' && HA_LISTEN=1
+            else
+                HA_LISTEN=1
+            fi
+            if systemctl is-active --quiet haproxy 2>/dev/null && [[ $HA_LISTEN -eq 1 ]] \
+               && grep -q 'is_tls_record' /etc/haproxy/haproxy.cfg; then
+                echo -e "${G}HAProxy terupdate & aktif (versi $HA_VER, :443 listen): TLS/WS 443 -> HTTPS, SSH polos 443/80 -> Dropbear.${NC}"
             else
                 cp -f /etc/haproxy/haproxy.cfg.bak /etc/haproxy/haproxy.cfg 2>/dev/null || true
                 systemctl restart haproxy >/dev/null 2>&1 || true
-                echo -e "${R}HAProxy gagal start dengan config baru; config lama dikembalikan. Cek: journalctl -u haproxy${NC}"
+                INSTALL_FAILED="$INSTALL_FAILED haproxy-start"
+                echo -e "${R}HAProxy gagal start/listen 443 dengan config baru; config lama dikembalikan. Cek: journalctl -u haproxy${NC}"
             fi
         else
-            echo -e "${R}Config HAProxy baru tidak valid; config lama dipertahankan.${NC}"
+            INSTALL_FAILED="$INSTALL_FAILED haproxy-config"
+            echo -e "${R}Config HAProxy baru tidak valid; config lama dipertahankan. Error validasi:${NC}"
+            echo "$HA_CHECK_OUT" | tail -n 5
         fi
+    else
+        INSTALL_FAILED="$INSTALL_FAILED haproxy-unduh"
+        echo -e "${R}Gagal mengunduh media/$HA_CFG; config HAProxy lama dipertahankan.${NC}"
     fi
 fi
 # Pasang demux baru (routing suffix NS) + staging media untuk installer
