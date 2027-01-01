@@ -421,7 +421,11 @@ cf_manual_instructions() { # $1=ip
     local _ns
     for _ns in "${NS_TUNNEL:-}" "${NS_HC:-}" "${NS_XRAY:-}"; do
         [[ -n "$_ns" ]] || continue
-        echo "   NS  $_ns -> $DOMAIN_VIP"
+        # Self-NS delegation (bukti Klmpk v2.9.1): A glue di nama NS
+        # sendiri -> IP VPS + NS content = nama NS itu sendiri.
+        # Tanpa pola ini Cloudflare menjawab NXDOMAIN untuk NS tunnel.
+        echo "   A   $_ns -> $1 (glue, DNS only)"
+        echo "   NS  $_ns -> $_ns"
     done
     [[ -n "${NS_NSDNS:-}" ]] && echo "   NS  $NS_NSDNS -> $DOMAIN_VIP"
 }
@@ -683,15 +687,22 @@ cloudflare_autopoint() {
     else
         fail_n=$((fail_n+1)); echo -e "${R}  [GAGAL] A   $DOMAIN_VIP -> $ip: ${CF_LAST_ERROR:-tidak diketahui}${NC}"
     fi
-    # Delegasi NS saja, TANPA record A di nama delegasi (pola NSDNS
-    # yang terbukti jalan; A di nama delegasi = data occluded yang
-    # bisa membuat resolver tidak mendelegasikan ke VPS).
+    # Self-NS delegation untuk NS 1FTunnel/HC/Xray (bukti installer
+    # Klmpk v2.9.1): record A glue di nama NS itu sendiri -> IP VPS,
+    # lalu record NS dengan content = nama NS itu sendiri. Tanpa
+    # pola ini Cloudflare menjawab NXDOMAIN dan SlowDNS tidak konek.
+    # NSDNS di bawah TETAP pola lama NS -> Host (terbukti konek).
     for _ns in "${NS_TUNNEL:-}" "${NS_HC:-}" "${NS_XRAY:-}"; do
         [[ -n "$_ns" ]] || continue
-        if cf_upsert_record NS "$_ns" "$DOMAIN_VIP"; then
-            ok=$((ok+1)); echo -e "${G}  [OK] NS  $_ns -> $DOMAIN_VIP${NC}"
+        if cf_upsert_record A "$_ns" "$ip"; then
+            ok=$((ok+1)); echo -e "${G}  [OK] A   $_ns -> $ip (glue, DNS only)${NC}"
         else
-            fail_n=$((fail_n+1)); echo -e "${R}  [GAGAL] NS  $_ns -> $DOMAIN_VIP: ${CF_LAST_ERROR:-tidak diketahui}${NC}"
+            fail_n=$((fail_n+1)); echo -e "${R}  [GAGAL] A   $_ns -> $ip: ${CF_LAST_ERROR:-tidak diketahui}${NC}"
+        fi
+        if cf_upsert_record NS "$_ns" "$_ns"; then
+            ok=$((ok+1)); echo -e "${G}  [OK] NS  $_ns -> $_ns${NC}"
+        else
+            fail_n=$((fail_n+1)); echo -e "${R}  [GAGAL] NS  $_ns -> $_ns: ${CF_LAST_ERROR:-tidak diketahui}${NC}"
         fi
     done
     if [[ -n "${NS_NSDNS:-}" ]]; then
@@ -2037,8 +2048,9 @@ print_install "Menyiapkan modul SlowDNS Server (merged v58.5)"
     # supaya record NS NSDNS ikut dicek dan di-pointing.
     # v81: kegagalan NSDNS membatalkan instalasi (tidak ditelan).
     install_nsdns_now || return 1
-    # Verifikasi delegasi NS: ketiga nama tunnel harus punya record
-    # NS yang menunjuk host VPS. Tanpa delegasi, query SlowDNS tidak
+    # Verifikasi delegasi NS: ketiga nama tunnel harus self-NS
+    # (NS content = nama itu sendiri + A glue -> IP VPS, pola Klmpk
+    # v2.9.1); NS NSDNS tetap menunjuk host VPS. Tanpa delegasi, query SlowDNS tidak
     # pernah sampai ke VPS walau service aktif (dig NS kosong).
     # Hanya peringatan jelas, tidak menggagalkan instalasi (propagasi
     # DNS bisa terlambat; auto-pointing sesudah ini bisa memperbaikinya).
@@ -2047,11 +2059,16 @@ print_install "Menyiapkan modul SlowDNS Server (merged v58.5)"
         _host="$(cat /etc/xray/domain 2>/dev/null)"
         for _f in /etc/slowdns/nsdomain /etc/slowdns/hc-domain /etc/slowdns/xray-domain /etc/nsdns/nsdomain; do
             _ns="$(cat "$_f" 2>/dev/null)"; [[ -n "$_ns" ]] || continue
+            # Tunnel/HC/Xray: self-NS (content = nama sendiri).
+            # NSDNS: tetap NS -> Host (terbukti konek, jangan diubah).
+            if [[ "$_f" == "/etc/nsdns/nsdomain" ]]; then _want="$_host"; else _want="$_ns"; fi
             _ans="$(dig +short +time=3 +tries=1 NS "$_ns" 2>/dev/null | head -1)"
-            if [[ "${_ans%.}" == "$_host" ]]; then
-                echo -e "${G} Delegasi NS OK: $_ns -> $_host${NC}"
+            if [[ "${_ans%.}" == "$_want" ]]; then
+                echo -e "${G} Delegasi NS OK: $_ns -> $_want${NC}"
+            elif [[ "$_f" == "/etc/nsdns/nsdomain" ]]; then
+                echo -e "${Y} PERINGATAN delegasi NS belum terlihat: dig NS $_ns menjawab '${_ans:-kosong}', seharusnya $_want. Buat record manual di Cloudflare: NS $_ns -> $_host.${NC}"
             else
-                echo -e "${Y} PERINGATAN delegasi NS belum terlihat: dig NS $_ns menjawab '${_ans:-kosong}', seharusnya $_host. SlowDNS tidak akan konek sampai record NS delegasi dibuat (auto-pointing NS Installer v1.3.4+ / manual di Cloudflare: NS $_ns -> $_host, TANPA record A di nama $_ns).${NC}"
+                echo -e "${Y} PERINGATAN delegasi NS belum terlihat: dig NS $_ns menjawab '${_ans:-kosong}', seharusnya $_want (self-NS). SlowDNS tidak akan konek sampai record dibuat (auto-pointing / manual di Cloudflare: A $_ns -> IP VPS (glue, DNS only) + NS $_ns -> $_ns).${NC}"
             fi
         done
     fi
@@ -2998,7 +3015,7 @@ verify_slowdns_before_reboot() {
 if ! verify_slowdns_before_reboot; then
     echo -e "${R} [ERROR] INSTALASI BELUM SELESAI: probe SlowDNS/NSDNS GAGAL (lihat SLOWDNS_PROBE_OK/NSDNS_PROBE_OK/SLOWDNS_RULES_OK/SLOWDNS_DEMUX_OK di atas, /root/slowdns-probe.log, /root/slowdns-rules.log).${NC}"
     echo -e "${R} VPS TIDAK di-reboot supaya log dan sesi ini tidak hilang.${NC}"
-    echo "Periksa: delegasi NS di Cloudflare (NS <ns> -> host VPS, tanpa record A di nama NS),"
+    echo "Periksa: delegasi NS di Cloudflare (tunnel/HC/Xray: A glue <ns> -> IP VPS + NS <ns> -> <ns> sendiri; NSDNS: NS -> host VPS),"
     echo "  systemctl status slowdns nsdns ns-dns-demux slowdns-rules ns-dns53-split"
     echo "  /usr/local/sbin/ns-slowdns-rules-apply status"
     echo "Sesudah diperbaiki dan probe lulus, reboot manual: reboot"
