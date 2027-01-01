@@ -38,3 +38,13 @@ Parameter unit mengikuti panduan resmi fast22: -mtu 1232 (respons
 adaptif per EDNS klien), -record-queue 2048, env KCP window 2048 /
 interval 10 / ACK nodelay, app-lock off (default), upstream SSH
 Dropbear 127.0.0.1:109 bila listen (fallback mux 10053).
+
+UPDATE v83 -- SlowDNS 1FTunnel backend terpisah:
+Binary slowdns-1ft-linux-amd64/arm64 adalah paket slowdns-1ft yang
+diunggah Ns (server khusus 1FTunnel, app-lock aktif). Dipasang sebagai
+/usr/local/bin/slowdns-1ft, service slowdns-1ft.service, bind UDP :5301.
+Demux mengarahkan NS 1FTunnel + NS Xray ke :5301; NS HC tetap ke dnstt
+merged :5300 lalu relay HC :15353; NSDNS tetap :15354. Kunci yang dipakai
+sama /etc/slowdns/server.key, jadi pubkey akun 1FTunnel tidak berubah.
+SHA-256 amd64 22f26d02..., arm64 ea8928ff... (lihat SHA256SUMS).
+Catatan: paket binary ini tidak disertai source code di repo panel.
