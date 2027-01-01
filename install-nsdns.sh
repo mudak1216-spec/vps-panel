@@ -18,8 +18,10 @@
 #
 # Kontrak NS Installer (auto-pointing end-to-end, v62):
 #   Domain : argumen > env SLOWDNS_NSDNS_DOMAIN (alias NSDNS_DOMAIN,
-#            NS_INSTALLER_NS_NSDNS) > /etc/nsdns/nsdomain lama >
-#            nsinject-XXXX.<domain VPS> acak. Nama WAJIB label pertama
+#            NS_INSTALLER_NS_NSDNS) > NSDNS_RANDOMIZE=1 (input kosong
+#            dari menu: nsinject-xx.<zona> acak pendek BARU) >
+#            /etc/nsdns/nsdomain lama (update internal, idempotent) >
+#            nsinject-xx.<zona> acak. Nama WAJIB label pertama
 #            nsinject-XXXX; APK yang membuat record NS sendiri harus
 #            mengirim nama yang sama persis lewat env di atas.
 #   Cloudflare (server yang pointing): CF_API_TOKEN, atau CF_EMAIL +
@@ -218,25 +220,38 @@ if [[ "$NSDNS_MATERIAL_FRESH" == "1" ]]; then
     say "PERINGATAN: material NSDNS FRESH (root baru) dibuat di VPS ini. Apex+poll akan NOERROR, tetapi APK NS Inject/Tunnel Pro sekarang membawa client material root lama sehingga auth HC NSDNS dari APK sekarang TIDAK cocok dengan root fresh ini (NSDNS_AUTH_COMPAT=0). Client material pasangan root fresh ada di $OPT_NSDNS/client-material.json (0600, rahasia). Agar APK sekarang langsung bisa HC, salin material lama root lama ke $OPT_NSDNS dari VPS lama lalu jalankan ulang installer ini."
 fi
 
-# Domain NS: argumen > env NS Installer > file lama (idempotent) > baru.
+# Domain NS: argumen > env NS Installer > NSDNS_RANDOMIZE=1 (kosong
+# dari menu = acak pendek baru) > file lama (update internal) > baru.
 NS_DOMAIN="${1:-}"
 [[ -z "$NS_DOMAIN" ]] && NS_DOMAIN="${SLOWDNS_NSDNS_DOMAIN:-${NSDNS_DOMAIN:-${NS_INSTALLER_NS_NSDNS:-}}}"
 NS_DOMAIN="$(printf '%s' "$NS_DOMAIN" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
 NS_DOMAIN="${NS_DOMAIN%.}"
-if [[ -z "$NS_DOMAIN" && -s "$ETC_NSDNS/nsdomain" ]]; then
-    NS_DOMAIN="$(head -n1 "$ETC_NSDNS/nsdomain" | tr -d '[:space:]')"
+_OLD_NSDNS=""
+[[ -s "$ETC_NSDNS/nsdomain" ]] && _OLD_NSDNS="$(head -n1 "$ETC_NSDNS/nsdomain" | tr -d '[:space:]')"
+if [[ -z "$NS_DOMAIN" && "${NSDNS_RANDOMIZE:-0}" != "1" && -n "$_OLD_NSDNS" ]]; then
+    NS_DOMAIN="$_OLD_NSDNS"
 fi
 if [[ -z "$NS_DOMAIN" ]]; then
     ZONE=""
     [[ -s /etc/xray/domain ]] && ZONE="$(head -n1 /etc/xray/domain | tr -d '[:space:]')"
+    # Zona dari host (buang label host) atau dari nama lama bersarang
+    # nsinject-xx.<host>.<zona> bila host belum ada.
+    if [[ -n "$ZONE" && "$ZONE" == *.* ]]; then
+        ZONE="${ZONE#*.}"
+    elif [[ -n "$_OLD_NSDNS" && "$_OLD_NSDNS" == *.*.* ]]; then
+        ZONE="${_OLD_NSDNS#*.}"
+        [[ "$ZONE" == *.*.* ]] && ZONE="${ZONE#*.}"
+    fi
     [[ -n "$ZONE" ]] || die "domain VPS tidak ditemukan di /etc/xray/domain; beri argumen: bash install-nsdns.sh nsinject-xx.domainmu"
-    # NS langsung di bawah zona (buang label host), bukan bersarang
-    # di bawah host -- total panjang NS minimal untuk payload.
-    _labels="$(awk -F. '{print NF}' <<<"$ZONE")"
-    (( _labels >= 3 )) && ZONE="${ZONE#*.}"
-    SUFFIX="$(tr -dc 'a-z0-9' </dev/urandom | head -c2 || true)"
-    [[ -n "$SUFFIX" ]] || SUFFIX="n1"
-    NS_DOMAIN="nsinject-${SUFFIX}.${ZONE}"
+    # NS langsung di bawah zona, suffix 2 -- total panjang minimal.
+    # Acak ulang sampai beda dari nama lama.
+    for _try in 1 2 3 4 5 6 7 8 9 10; do
+        SUFFIX="$(tr -dc 'a-z0-9' </dev/urandom | head -c2 || true)"
+        [[ -n "$SUFFIX" ]] || SUFFIX="n$_try"
+        NS_DOMAIN="nsinject-${SUFFIX}.${ZONE}"
+        [[ "$NS_DOMAIN" != "$_OLD_NSDNS" ]] && break
+    done
+    say "[INFO] NS NSDNS acak pendek baru: $NS_DOMAIN (lama: ${_OLD_NSDNS:-tidak ada})"
 fi
 if [[ ! "$NS_DOMAIN" =~ ^nsinject-[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
     die "domain NS harus hostname berlabel pertama nsinject-XXXX (untuk routing iptables), contoh: nsinject-ab12.domainmu"
