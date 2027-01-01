@@ -99,6 +99,32 @@ read_first_line() { [[ -s "$1" ]] && head -n 1 "$1" | tr -d '[:space:]' || echo 
 valid_domain() {
     [[ "$1" =~ ^[A-Za-z0-9.-]+$ && "$1" == *.* && "$1" != .* && "$1" != *. && "$1" != *..* ]]
 }
+# NS WAJIB TERPISAH per mesin/aplikasi. Query DNS antar-mesin (mis.
+# 1FTunnel app-lock KK vs mesin NK/SVCB) bentuknya sama persis dan
+# server tidak bisa membedakan siapa yang datang sebelum handshake;
+# satu-satunya pembeda adalah suffix NS. Satu NS untuk dua peran =
+# handshake nyasar ke mesin yang salah. Tolak, jangan ditebak.
+check_ns_separate() { # $1=host $2=tunnel $3=hc $4=xray
+    local host="${1,,}" tun="${2,,}" hc="${3,,}" xray="${4,,}" nsdns
+    nsdns="$(dom_nsdns)"; nsdns="${nsdns,,}"
+    local pair a b
+    for pair in "1FTunnel:$tun:HC:$hc" "1FTunnel:$tun:Xray:$xray" \
+                "HC:$hc:Xray:$xray" "1FTunnel:$tun:NSDNS:$nsdns" \
+                "HC:$hc:NSDNS:$nsdns" "Xray:$xray:NSDNS:$nsdns" \
+                "Host:$host:1FTunnel:$tun" "Host:$host:HC:$hc" \
+                "Host:$host:Xray:$xray" "Host:$host:NSDNS:$nsdns"; do
+        IFS=: read -r _ra a _rb b <<<"$pair"
+        if [[ -n "$a" && "$a" == "$b" ]]; then
+            fail "NS $_ra dan NS $_rb sama ($a). Satu NS tidak bisa melayani dua handshake/mesin: query DNS-nya sama persis dan server tidak bisa membedakan sebelum handshake. Buat NS terpisah per aplikasi (menu SlowDNS opsi 10, kosongkan = acak pendek baru)."
+        fi
+    done
+    for pair in "1FTunnel:$tun" "HC:$hc" "Xray:$xray"; do
+        IFS=: read -r _ra a <<<"$pair"
+        [[ "${a%%.*}" == nsinject-* ]] && \
+            fail "NS $_ra ($a) memakai awalan nsinject- yang khusus NSDNS/Dark VPN. Pakai NS terpisah tanpa awalan itu untuk $_ra."
+    done
+    return 0
+}
 trim_ws() { printf '%s' "$1" | tr -d '[:space:]'; }
 stdin_is_interactive() { [[ -t 0 || -p /dev/stdin || -f /dev/stdin ]]; }
 
@@ -377,7 +403,10 @@ print_info() {
     say "  PubKey dnstt  : $pub"
     [[ -n "$(pub_nsdns)" ]] && say "  PubKey NSDNS  : $(pub_nsdns)"
     say "  PubKey HC     : $hpub"
-    say "  Dispatcher    : ns-dns-demux :5353 (satu DNAT :53 -> 127.0.0.1:5353, routing per QNAME)"
+    say "  Dispatcher    : ns-dns-demux :5353 (satu DNAT :53 -> 127.0.0.1:5353, routing per suffix NS)"
+    say '  PENTING       : NS terpisah per aplikasi, JANGAN ditukar/dipakai bersama.'
+    say '                  Satu NS tidak bisa melayani dua handshake: query DNS antar-mesin'
+    say '                  sama persis, server hanya bisa membedakan dari suffix NS.'
     say ''
     say 'Record DNS yang dibutuhkan (di Cloudflare, A harus DNS-only):'
     say "  A   $host  -> $(hostname -I 2>/dev/null | awk '{print $1}')"
@@ -419,6 +448,7 @@ do_install() {
     local host
     host="$(dom_host)"
     [[ -n "$host" ]] || fail 'Host VPS kosong (/etc/xray/domain). Isi dulu lewat menu PASANG DOMAIN.'
+    check_ns_separate "$host" "$tun" "$hc" "$xray"
 
     # Prasyarat panel: mux + Xray panel harus sudah ada.
     [[ -f "$MUX_UNIT" ]] || fail 'Multiplexer SlowDNS belum terpasang (slowdns-mux.service tidak ada). Jalankan setup.sh panel dulu.'
