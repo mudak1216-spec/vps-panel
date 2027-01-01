@@ -63,6 +63,30 @@ ensure_helper() {
     return 1
 }
 first_line() { [[ -s "$1" ]] && head -n1 "$1" | tr -d '[:space:]' || echo ""; }
+# Input kosong = nama pendek acak BARU langsung di bawah zona, bukan
+# memakai ulang nama lama yang panjang/bersarang (payload terpotong).
+short_label() {
+    local a b
+    a="$(tr -dc 'a-z' < /dev/urandom | head -c 2 || true)"
+    b="$(tr -dc 'a-z0-9' < /dev/urandom | head -c 2 || true)"
+    while (( ${#a} < 2 )); do a+="x"; done
+    while (( ${#b} < 2 )); do b+="1"; done
+    printf '%s%s' "$a" "$b"
+}
+zone_of() { # nama lama/host -> zona (buang label host bersarang)
+    local n="$1" host
+    host="$(first_line /etc/xray/domain)"
+    if [[ -n "$host" && "$n" == *."$host" ]]; then
+        printf '%s' "${host#*.}"
+    elif [[ "$n" == *.*.* ]]; then
+        printf '%s' "${n#*.}"
+    elif [[ -n "$host" && "$host" == *.* ]]; then
+        printf '%s' "${host#*.}"
+    else
+        printf '%s' "$n"
+    fi
+}
+new_short_ns() { printf '%s.%s' "$(short_label)" "$(zone_of "$1")"; }
 svc_dot() { systemctl is-active --quiet "$1" 2>/dev/null && echo "aktif" || echo "MATI"; }
 
 show_info() {
@@ -161,13 +185,20 @@ case $opt in
     [[ -n "$cur_hc" ]] && ui_kv_plain "NS HC saat ini" "$cur_hc"
     [[ -n "$cur_xray" ]] && ui_kv_plain "NS Xray saat ini" "$cur_xray"
     echo ""
-    ui_note "Kosongkan = pakai yang saat ini. Nama baru harus sudah di-pointing ke Host VPS."
-    read -rp 'NS 1FTunnel (ns-xxxx): ' NEW_TUN
-    read -rp 'NS HC (slow-xxxx): ' NEW_HC
-    read -rp 'NS Xray (nsx-xxxx): ' NEW_XRAY
-    NEW_TUN="$(printf '%s' "${NEW_TUN:-$cur_tun}" | tr -d '[:space:]')"
-    NEW_HC="$(printf '%s' "${NEW_HC:-$cur_hc}" | tr -d '[:space:]')"
-    NEW_XRAY="$(printf '%s' "${NEW_XRAY:-$cur_xray}" | tr -d '[:space:]')"
+    ui_note "Kosongkan = buat nama pendek acak baru di bawah zona (auto-pointing Cloudflare ditanyakan sesudahnya)."
+    read -rp 'NS 1FTunnel (kosong=acak pendek): ' NEW_TUN
+    read -rp 'NS HC (kosong=acak pendek): ' NEW_HC
+    read -rp 'NS Xray (kosong=acak pendek): ' NEW_XRAY
+    _gen=0
+    NEW_TUN="$(printf '%s' "$NEW_TUN" | tr -d '[:space:]')"
+    NEW_HC="$(printf '%s' "$NEW_HC" | tr -d '[:space:]')"
+    NEW_XRAY="$(printf '%s' "$NEW_XRAY" | tr -d '[:space:]')"
+    [[ -z "$NEW_TUN" ]] && { NEW_TUN="$(new_short_ns "$cur_tun")"; _gen=1; }
+    [[ -z "$NEW_HC" ]] && { NEW_HC="$(new_short_ns "$cur_hc")"; _gen=1; }
+    [[ -z "$NEW_XRAY" ]] && { NEW_XRAY="$(new_short_ns "$cur_xray")"; _gen=1; }
+    # Nama acak tidak boleh kembar satu sama lain.
+    while [[ "$NEW_HC" == "$NEW_TUN" ]]; do NEW_HC="$(new_short_ns "$cur_hc")"; done
+    while [[ "$NEW_XRAY" == "$NEW_TUN" || "$NEW_XRAY" == "$NEW_HC" ]]; do NEW_XRAY="$(new_short_ns "$cur_xray")"; done
     for d in "$NEW_TUN" "$NEW_HC" "$NEW_XRAY"; do
         if ! [[ "$d" =~ ^[A-Za-z0-9.-]+$ && "$d" == *.* && "$d" != .* && "$d" != *. && "$d" != *..* ]]; then
             ui_err "Nama domain tidak valid: ${d:-'(kosong)'}."
@@ -179,6 +210,9 @@ case $opt in
     ensure_helper || { echo ""; read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"; menu; }
     ui_note "Memasang SlowDNS merged untuk ${NEW_TUN} / ${NEW_HC} / ${NEW_XRAY}..."
     "$HELPER" install "$NEW_TUN" "$NEW_HC" "$NEW_XRAY"
+    # Nama acak baru belum ada record-nya: langsung auto-pointing
+    # (kredensial Cloudflare ditanyakan; kosong/gagal = manual).
+    [[ "${_gen:-0}" == "1" ]] && "$HELPER" auto-point || true
     echo ""
     read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
     exec menu
@@ -271,16 +305,19 @@ case $opt in
     else
         _cur="$(first_line /etc/nsdns/nsdomain)"
         [[ -n "$_cur" ]] && ui_kv_plain "NS NSDNS saat ini" "$_cur"
-        ui_note "Kosongkan = pakai nama saat ini / otomatis nsinject-XXXX.<host>."
+        ui_note "Kosongkan = buat NS NSDNS pendek acak baru nsinject-xx.<zona> (bukan nama lama)."
         ui_note "Kredensial Cloudflare akan ditanyakan untuk auto-pointing (boleh kosong = manual)."
-        read -rp 'NS NSDNS (nsinject-xxxx.domain): ' NEW_NSDNS
+        read -rp 'NS NSDNS (kosong=acak pendek): ' NEW_NSDNS
         NEW_NSDNS="$(printf '%s' "${NEW_NSDNS:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
         if [[ -n "$NEW_NSDNS" && ! "$NEW_NSDNS" =~ ^nsinject-[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
             ui_err "Nama NSDNS tidak valid: harus nsinject-XXXX.<zona>."
         elif [[ -n "$NEW_NSDNS" ]]; then
             bash "$_inst" "$NEW_NSDNS"
         else
-            bash "$_inst"
+            # Kosong dari menu = acak baru. Update script internal tetap
+            # memanggil installer tanpa env ini sehingga nama tidak
+            # berubah sendiri tiap update.
+            NSDNS_RANDOMIZE=1 bash "$_inst"
         fi
     fi
     echo ""
