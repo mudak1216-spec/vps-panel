@@ -259,7 +259,15 @@ render_units() {
     for t in slowdns.service slowdns-hc.service slowdns-rules.service; do
         [[ -f "$LIB_DIR/$t" ]] || fail "Template unit $t tidak ditemukan di $LIB_DIR."
     done
+    # Upstream 1FTunnel resmi: SSH langsung. Dropbear :109 bila listen,
+    # selain itu fallback mux panel :10053 (HC/NSDNS tetap lewat mux).
+    local ssh_upstream="127.0.0.1:10053"
+    if ss -H -tln "sport = :109" 2>/dev/null | grep -q .; then
+        ssh_upstream="127.0.0.1:109"
+    fi
+    say "Upstream SSH 1FTunnel: $ssh_upstream"
     sed -e "s/__SSH_DOMAIN__/${tun}/g" \
+        -e "s/__SSH_UPSTREAM__/${ssh_upstream}/g" \
         -e "s/__HC_DOMAIN__/${hc}/g" \
         -e "s/__XRAY_DOMAIN__/${xray}/g" \
         "$LIB_DIR/slowdns.service" > /tmp/slowdns.service.tmp
@@ -354,7 +362,7 @@ print_info() {
     say ''
     say 'SELESAI -- SlowDNS merged aktif (satu dnstt :5300, 3 jalur).'
     say "  Host VPS      : $host"
-    say "  NS 1FTunnel   : $tun  -> SSH (mux 127.0.0.1:10053)"
+    say "  NS 1FTunnel   : $tun  -> SSH langsung (Dropbear 127.0.0.1:109 bila listen, selain itu mux 127.0.0.1:10053)"
     say "  NS HC         : $hc  -> relay HC (127.0.0.1:15353)"
     say "  NS Xray       : $xray  -> Xray WS (127.0.0.1:10001-10003)"
     [[ -n "$(dom_nsdns)" ]] && say "  NS NSDNS      : $(dom_nsdns)  -> NSDNS HC (127.0.0.1:10053, UDP :15354)"
