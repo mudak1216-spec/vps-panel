@@ -1,7 +1,7 @@
 #!/bin/bash
 # Pasang Domain (Cloudflare) -- buat 5 domain SlowDNS + nameserver.
-# v58.5 merged: Host + NS 1FTunnel (ns-xxxx) + NS HC (slow-xxxx) + NS Xray
-# (nsx-xxxx) + NS NSDNS (nsinject-xxxx, SlowDNS sendiri), semua random di
+# Host + NS 1FTunnel/HC/Xray (label 4) + NS NSDNS (nsinject-xx),
+# semua nama pendek acak BARU tiap jalan (tidak memakai nama lama) di
 # bawah zona yang dipilih. Pola NS -> Host VPS
 # (BUKAN self-NS -- self-NS terbukti SERVFAIL 2026-12-06).
 # 8 record: A Host + (A + NS) x 3 domain terowongan + NS NSDNS, DNS-only.
@@ -81,7 +81,9 @@ HOST_DOMAIN="${HOST_LABEL}.${DOMAIN}"
 # NSDNS wajib awalan nsinject- (routing demux), suffix dipendekkan 2.
 NS_TUNNEL="$(random_host_label).${DOMAIN}"
 NS_HC="$(random_host_label).${DOMAIN}"
+while [[ "$NS_HC" == "$NS_TUNNEL" || "$NS_HC" == "$HOST_DOMAIN" ]]; do NS_HC="$(random_host_label).${DOMAIN}"; done
 NS_XRAY="$(random_host_label).${DOMAIN}"
+while [[ "$NS_XRAY" == "$NS_TUNNEL" || "$NS_XRAY" == "$NS_HC" || "$NS_XRAY" == "$HOST_DOMAIN" ]]; do NS_XRAY="$(random_host_label).${DOMAIN}"; done
 NS_NSDNS="nsinject-$(random_suffix | cut -c1-2).${DOMAIN}"
 
 echo -e "Host VPS        : ${G}${HOST_DOMAIN}${NC}"
