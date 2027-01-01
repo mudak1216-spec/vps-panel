@@ -132,6 +132,15 @@ for f in nsdns-server nsdns-server-arm64; do
         FAILED="$FAILED nsdns/$f(unduh)"
     fi
 done
+# Binary demux (routing per suffix NS, NS terpisah per mesin)
+for f in ns-dns-demux-linux-amd64 ns-dns-demux-linux-arm64 ns-dns-demux.service ns-dns-demux.go; do
+    TOTAL=$((TOTAL+1))
+    if download "${BASE}media/$f" "$STAGE_DIR/media/$f" && [[ -s "$STAGE_DIR/media/$f" ]]; then
+        OK_COUNT=$((OK_COUNT+1))
+    else
+        FAILED="$FAILED media/$f(unduh)"
+    fi
+done
 # Binary dnstt accept-payload 1FTunnel + SHA256SUMS
 for f in dnstt-server-linux-amd64 dnstt-server-linux-arm64 SHA256SUMS; do
     TOTAL=$((TOTAL+1))
@@ -233,6 +242,22 @@ if [[ -s "$STAGE_DIR/nsdns/$NSDNS_NEW" && -d /opt/nsdns ]]; then
 fi
 mkdir -p /usr/local/bin 2>/dev/null || true
 [[ -s "$STAGE_DIR/media/ns-udpgw" ]] && install_one "$STAGE_DIR/media/ns-udpgw" "/usr/local/bin/ns-udpgw" 755
+# Pasang demux baru (routing suffix NS) + staging media untuk installer
+case "$(uname -m)" in aarch64|arm64) DEMUX_NEW=ns-dns-demux-linux-arm64;; *) DEMUX_NEW=ns-dns-demux-linux-amd64;; esac
+mkdir -p /usr/local/lib/ns-tunneling/media 2>/dev/null || true
+for f in ns-dns-demux-linux-amd64 ns-dns-demux-linux-arm64 ns-dns-demux.go; do
+    [[ -s "$STAGE_DIR/media/$f" ]] && install_one "$STAGE_DIR/media/$f" "/usr/local/lib/ns-tunneling/media/$f" 755
+done
+[[ -s "$STAGE_DIR/media/ns-dns-demux.service" ]] && install_one "$STAGE_DIR/media/ns-dns-demux.service" "/usr/local/lib/ns-tunneling/media/ns-dns-demux.service" 644
+if [[ -s "$STAGE_DIR/media/$DEMUX_NEW" ]]; then
+    install_one "$STAGE_DIR/media/$DEMUX_NEW" "/usr/local/sbin/ns-dns-demux" 755
+    [[ -s "$STAGE_DIR/media/ns-dns-demux.service" ]] && install_one "$STAGE_DIR/media/ns-dns-demux.service" "$SYSTEMD_DIR/ns-dns-demux.service" 644
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet ns-dns-demux.service 2>/dev/null; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl restart ns-dns-demux.service >/dev/null 2>&1 || true
+        echo -e "${G}ns-dns-demux terupdate (routing per suffix NS) & restart.${NC}"
+    fi
+fi
 # SlowDNS merged sudah terpasang: jalankan installer barunya supaya
 # unit dirender ulang dari file domain, pubkey diturunkan ulang dari
 # privkey server, dan service di-restart dengan konfigurasi terbaru.
