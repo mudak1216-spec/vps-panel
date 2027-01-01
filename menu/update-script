@@ -58,7 +58,7 @@ echo -e "${Y}──────────────────────�
 echo -e "        ${W}NS TUNNELING · UPDATE SCRIPT${NC}"
 echo -e "${Y}──────────────────────────────────────────${NC}"
 echo -e "Sumber : $BASE"
-echo -e "Versi update-script: 2027-01-01.3 (domain dari sertifikat)"
+echo -e "Versi update-script: 2027-01-01.4 (nginx WS 1010 tanpa http2 + bridge)"
 echo -e "Tujuan : $SBIN_DIR (menu+helper), $SYSTEMD_DIR (unit)"
 [[ $DRY_RUN -eq 1 ]] && echo -e "${Y}Mode dry-run: tidak ada file yang dipasang.${NC}"
 if [[ $YES -eq 0 && -t 0 ]]; then
@@ -429,6 +429,72 @@ EOF_HA
     else
         INSTALL_FAILED="$INSTALL_FAILED haproxy-unduh"
         echo -e "${R}Gagal mengunduh media/$HA_CFG; config HAProxy lama dipertahankan.${NC}"
+    fi
+fi
+# Nginx WS + bridge SSH-WS: dulu TIDAK ikut update, jadi config nginx
+# lama (listen 1010 http2 tanpa ssl = h2c saja) menutup payload
+# WebSocket HTTP/1.1 hasil dekripsi HAProxy ("koneksi ditutup server"
+# sesudah TLS OK), dan bridge ns-onering :10016 tidak pernah
+# diperbarui/di-restart. Pasang keduanya + probe WS 101.
+WS_OK=1
+for f in xray.conf ns-onering-bridge ns-onering.service; do
+    if ! download "${BASE}media/$f" "$STAGE_DIR/media/$f" || [[ ! -s "$STAGE_DIR/media/$f" ]]; then
+        WS_OK=0; INSTALL_FAILED="$INSTALL_FAILED media/$f-unduh"
+        echo -e "${R}Gagal mengunduh media/$f; nginx/bridge WS tidak diperbarui.${NC}"
+    fi
+done
+if [[ $WS_OK -eq 1 ]]; then
+    WS_DOMAIN="${HA_DOMAIN:-}"
+    [[ -z "$WS_DOMAIN" && -s /etc/xray/domain ]] && WS_DOMAIN=$(head -n1 /etc/xray/domain | tr -d ' \r\n')
+    [[ -n "$WS_DOMAIN" ]] && sed -i "s/xxx/${WS_DOMAIN}/g" "$STAGE_DIR/media/xray.conf"
+    install_one "$STAGE_DIR/media/ns-onering-bridge" "/usr/local/bin/ns-onering-bridge" 755
+    install_one "$STAGE_DIR/media/ns-onering.service" "$SYSTEMD_DIR/ns-onering.service" 644
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable ns-onering >/dev/null 2>&1 || true
+    systemctl restart ns-onering >/dev/null 2>&1 || true
+    if [[ -d /etc/nginx/conf.d ]]; then
+        cp -f /etc/nginx/conf.d/xray.conf /etc/nginx/conf.d/xray.conf.bak-ws 2>/dev/null || true
+        install_one "$STAGE_DIR/media/xray.conf" "/etc/nginx/conf.d/xray.conf" 644
+        if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+            systemctl restart nginx >/dev/null 2>&1 || nginx -s reload >/dev/null 2>&1 || true
+        else
+            cp -f /etc/nginx/conf.d/xray.conf.bak-ws /etc/nginx/conf.d/xray.conf 2>/dev/null || true
+            systemctl restart nginx >/dev/null 2>&1 || true
+            INSTALL_FAILED="$INSTALL_FAILED nginx-xray-conf"
+            echo -e "${R}Config nginx baru tidak lolos nginx -t; config lama dikembalikan.${NC}"
+            nginx -t 2>&1 | tail -n 3
+        fi
+    fi
+    sleep 1
+    # Probe WS dua lapis: bridge :10016 langsung, dan nginx :1010
+    # dengan PROXY protocol seperti kiriman HAProxy. Keduanya wajib
+    # menjawab 101; gagal = update dinyatakan gagal, bukan sukses palsu.
+    if command -v python3 >/dev/null 2>&1; then
+        if python3 - "$WS_DOMAIN" <<'PYEOF'
+import socket, sys
+host = sys.argv[1] or "localhost"
+req = ("GET / HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\n"
+       "Connection: Upgrade\r\nUser-Agent: DarkVPN\r\n\r\n" % host).encode()
+def probe(port, prefix=b""):
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        s.sendall(prefix + req)
+        data = s.recv(4096)
+        s.close()
+        return b" 101" in data.split(b"\r\n", 1)[0]
+    except Exception:
+        return False
+ok_bridge = probe(10016)
+ok_nginx = probe(1010, b"PROXY TCP4 127.0.0.1 127.0.0.1 12345 443\r\n")
+print("probe bridge10016=%s nginx1010=%s" % (ok_bridge, ok_nginx))
+sys.exit(0 if (ok_bridge and ok_nginx) else 1)
+PYEOF
+        then
+            echo -e "${G}Nginx WS + bridge SSH-WS terupdate & probe 101 OK (1010 -> 10016 -> Dropbear).${NC}"
+        else
+            INSTALL_FAILED="$INSTALL_FAILED ws-probe"
+            echo -e "${R}Probe WebSocket gagal (bridge :10016 / nginx :1010 tidak menjawab 101). Cek: journalctl -u ns-onering -u nginx${NC}"
+        fi
     fi
 fi
 # Pasang demux baru (routing suffix NS) + staging media untuk installer
