@@ -548,7 +548,9 @@ cf_pick_domain_mode3() { # $1 = tty untuk prompt
             read -rp "  Prefix host [acak]: " prefix < "$tty_in" || return 1
         fi
         prefix="$(printf '%s' "$prefix" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
-        [[ -z "$prefix" ]] && prefix="$(od -An -N3 -tx1 /dev/urandom | tr -d " \n")"
+        # Host acak pendek 4 karakter (2 huruf + 2 alnum) supaya
+        # total panjang NS SlowDNS minimal (payload QNAME lebih lega).
+        [[ -z "$prefix" ]] && prefix="$(tr -dc 'a-z' </dev/urandom | head -c2)$(tr -dc 'a-z0-9' </dev/urandom | head -c2)"
         prefix="${prefix%.}"
         if [[ "$prefix" == *.* ]]; then
             # Ketik nama host lengkap sekalian: pakai apa adanya.
@@ -908,13 +910,18 @@ input_domain_ns() {
             echo -e "${R} Domain harus punya minimal 2 bagian (contoh: example.com) untuk NS otomatis.${NC}"
             exit 1
         fi
-        # Nama NS acak semua (v88): tiga label berbeda ns-<6 hex>
-        # dari /dev/urandom, dijamin tidak bentrok satu sama lain
-        # dan tidak sama dengan host/NS NSDNS yang sudah terisi.
+        # Nama NS acak PENDEK: label 4 karakter langsung di bawah
+        # ZONA (bukan bersarang di bawah host, tanpa awalan ns-),
+        # contoh ab12.nsstore.qzz.io -- total panjang NS minimal
+        # supaya payload SlowDNS di QNAME tidak terpotong resolver.
+        local _zone="${CF_PICKED_ZONE_NAME:-}"
+        if [[ -z "$_zone" ]]; then
+            if (( _labels >= 3 )); then _zone="${DOMAIN_VIP#*.}"; else _zone="$DOMAIN_VIP"; fi
+        fi
         local _rand_ns=() _cand _taken
         while (( ${#_rand_ns[@]} < 3 )); do
-            _cand="ns-$(od -An -N3 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n').$DOMAIN_VIP"
-            [[ "$_cand" =~ ^ns-[0-9a-f]{6}\. ]] || continue
+            _cand="$(tr -dc 'a-z' </dev/urandom | head -c2)$(tr -dc 'a-z0-9' </dev/urandom | head -c2).$_zone"
+            [[ "$_cand" =~ ^[a-z]{2}[a-z0-9]{2}\. ]] || continue
             _taken=0
             for _x in "${_rand_ns[@]}" "${DOMAIN_VIP:-}" "${NS_NSDNS:-}"; do
                 [[ "${_cand,,}" == "${_x,,}" ]] && _taken=1
