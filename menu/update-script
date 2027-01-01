@@ -289,7 +289,38 @@ if [[ -n "$HA_BIN" ]]; then
         chmod 0600 /etc/haproxy/hap.pem 2>/dev/null || true
     fi
     if download "${BASE}media/$HA_CFG" "$STAGE_DIR/media/$HA_CFG" && [[ -s "$STAGE_DIR/media/$HA_CFG" ]]; then
-        HA_DOMAIN=$(grep -oE 'server_name [^;]+' /etc/nginx/conf.d/xray.conf 2>/dev/null | head -n1 | awk '{print $2}')
+        # Domain saat ini dari file domain (ditulis pasangdomain/
+        # fixcert), BUKAN server_name nginx: nginx bisa masih domain
+        # lama sesudah ganti domain, sehingga probe menolak cert
+        # domain baru yang benar dan HAProxy rollback (kasus rug2
+        # vs 5127a8 lama). Urutan: file domain -> CN cert -> nginx.
+        HA_DOMAIN=""
+        for _df in /etc/xray/domain /root/domain; do
+            [[ -r "$_df" ]] || continue
+            _dh=$(tr -d '[:space:]' < "$_df" | tr '[:upper:]' '[:lower:]'); _dh="${_dh%.}"
+            if [[ "$_dh" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ && ! "$_dh" =~ ^[0-9.]+$ ]]; then
+                HA_DOMAIN="$_dh"; break
+            fi
+        done
+        if [[ -z "$HA_DOMAIN" && -s /etc/xray/xray.crt ]] && command -v openssl >/dev/null 2>&1; then
+            HA_DOMAIN=$(openssl x509 -in /etc/xray/xray.crt -noout -subject -nameopt RFC2253 2>/dev/null | sed -n 's/.*CN=\([^,]*\).*/\1/p' | tr '[:upper:]' '[:lower:]')
+        fi
+        HA_NGINX_DOMAIN=$(grep -oE 'server_name [^;]+' /etc/nginx/conf.d/xray.conf 2>/dev/null | head -n1 | awk '{print $2}')
+        [[ -z "$HA_DOMAIN" ]] && HA_DOMAIN="$HA_NGINX_DOMAIN"
+        # Sinkronkan server_name nginx yang basi ke domain saat ini,
+        # hanya bila config hasil edit lolos nginx -t; bila tidak,
+        # config lama dikembalikan.
+        if [[ -n "$HA_DOMAIN" && -n "$HA_NGINX_DOMAIN" && "$HA_NGINX_DOMAIN" != "$HA_DOMAIN" && -f /etc/nginx/conf.d/xray.conf ]]; then
+            cp -f /etc/nginx/conf.d/xray.conf /etc/nginx/conf.d/xray.conf.bak-domain 2>/dev/null || true
+            sed -i "s/server_name[[:space:]]\+${HA_NGINX_DOMAIN//./\\.}[[:space:]]*;/server_name ${HA_DOMAIN};/g" /etc/nginx/conf.d/xray.conf 2>/dev/null || true
+            if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+                systemctl reload nginx >/dev/null 2>&1 || nginx -s reload >/dev/null 2>&1 || true
+                echo -e "${G}server_name nginx disinkronkan: $HA_NGINX_DOMAIN -> $HA_DOMAIN${NC}"
+            else
+                cp -f /etc/nginx/conf.d/xray.conf.bak-domain /etc/nginx/conf.d/xray.conf 2>/dev/null || true
+                echo -e "${R}server_name nginx lama ($HA_NGINX_DOMAIN) tidak bisa disinkronkan (nginx -t gagal); config lama dikembalikan.${NC}"
+            fi
+        fi
         [[ -n "$HA_DOMAIN" ]] && sed -i "s/xxx/${HA_DOMAIN}/g" "$STAGE_DIR/media/$HA_CFG"
         if ! grep -q 'is_tls_record' "$STAGE_DIR/media/$HA_CFG"; then
             INSTALL_FAILED="$INSTALL_FAILED haproxy-config-lama"
