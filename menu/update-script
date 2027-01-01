@@ -289,24 +289,45 @@ if [[ -n "$HA_BIN" ]]; then
         chmod 0600 /etc/haproxy/hap.pem 2>/dev/null || true
     fi
     if download "${BASE}media/$HA_CFG" "$STAGE_DIR/media/$HA_CFG" && [[ -s "$STAGE_DIR/media/$HA_CFG" ]]; then
-        # Domain saat ini dari file domain (ditulis pasangdomain/
-        # fixcert), BUKAN server_name nginx: nginx bisa masih domain
-        # lama sesudah ganti domain, sehingga probe menolak cert
-        # domain baru yang benar dan HAProxy rollback (kasus rug2
-        # vs 5127a8 lama). Urutan: file domain -> CN cert -> nginx.
+        # Domain saat ini: SERTIFIKAT yang otoritatif. File domain
+        # dan server_name nginx bisa sama-sama basi sesudah ganti
+        # domain (kasus rug2: cert CN/SAN rug2, file+nginx masih
+        # 5127a8 lama, probe menolak cert benar -> rollback).
+        # Urutan: SAN cert -> CN cert -> file domain -> nginx.
         HA_DOMAIN=""
-        for _df in /etc/xray/domain /root/domain; do
-            [[ -r "$_df" ]] || continue
-            _dh=$(tr -d '[:space:]' < "$_df" | tr '[:upper:]' '[:lower:]'); _dh="${_dh%.}"
-            if [[ "$_dh" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ && ! "$_dh" =~ ^[0-9.]+$ ]]; then
-                HA_DOMAIN="$_dh"; break
+        if [[ -s /etc/xray/xray.crt ]] && command -v openssl >/dev/null 2>&1; then
+            HA_DOMAIN=$(openssl x509 -in /etc/xray/xray.crt -noout -ext subjectAltName 2>/dev/null | grep -oE 'DNS:[^,[:space:]]+' | head -n1 | cut -d: -f2- | tr '[:upper:]' '[:lower:]')
+            HA_DOMAIN="${HA_DOMAIN%.}"; HA_DOMAIN="${HA_DOMAIN#\*.}"
+            if [[ ! "$HA_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ || "$HA_DOMAIN" =~ ^[0-9.]+$ ]]; then
+                HA_DOMAIN=$(openssl x509 -in /etc/xray/xray.crt -noout -subject -nameopt RFC2253 2>/dev/null | sed -n 's/.*CN=\([^,]*\).*/\1/p' | tr '[:upper:]' '[:lower:]')
+                HA_DOMAIN="${HA_DOMAIN%.}"; HA_DOMAIN="${HA_DOMAIN#\*.}"
+                [[ "$HA_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ && ! "$HA_DOMAIN" =~ ^[0-9.]+$ ]] || HA_DOMAIN=""
             fi
-        done
-        if [[ -z "$HA_DOMAIN" && -s /etc/xray/xray.crt ]] && command -v openssl >/dev/null 2>&1; then
-            HA_DOMAIN=$(openssl x509 -in /etc/xray/xray.crt -noout -subject -nameopt RFC2253 2>/dev/null | sed -n 's/.*CN=\([^,]*\).*/\1/p' | tr '[:upper:]' '[:lower:]')
+        fi
+        if [[ -z "$HA_DOMAIN" ]]; then
+            for _df in /etc/xray/domain /root/domain; do
+                [[ -r "$_df" ]] || continue
+                _dh=$(tr -d '[:space:]' < "$_df" | tr '[:upper:]' '[:lower:]'); _dh="${_dh%.}"
+                if [[ "$_dh" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ && ! "$_dh" =~ ^[0-9.]+$ ]]; then
+                    HA_DOMAIN="$_dh"; break
+                fi
+            done
         fi
         HA_NGINX_DOMAIN=$(grep -oE 'server_name [^;]+' /etc/nginx/conf.d/xray.conf 2>/dev/null | head -n1 | awk '{print $2}')
         [[ -z "$HA_DOMAIN" ]] && HA_DOMAIN="$HA_NGINX_DOMAIN"
+        # Sinkronkan file domain yang basi ke domain sertifikat,
+        # supaya menu/probe berikutnya tidak membaca domain lama.
+        if [[ -n "$HA_DOMAIN" ]]; then
+            for _df in /etc/xray/domain /root/domain; do
+                _dh=""; [[ -r "$_df" ]] && _dh=$(tr -d '[:space:]' < "$_df" | tr '[:upper:]' '[:lower:]')
+                if [[ "$_dh" != "$HA_DOMAIN" ]]; then
+                    mkdir -p "$(dirname "$_df")" 2>/dev/null || true
+                    if printf '%s\n' "$HA_DOMAIN" > "$_df" 2>/dev/null; then
+                        echo -e "${G}File domain disinkronkan: $_df ${_dh:-kosong} -> $HA_DOMAIN${NC}"
+                    fi
+                fi
+            done
+        fi
         # Sinkronkan server_name nginx yang basi ke domain saat ini,
         # hanya bila config hasil edit lolos nginx -t; bila tidak,
         # config lama dikembalikan.
