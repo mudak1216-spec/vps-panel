@@ -201,9 +201,13 @@ fi
 if [[ -z "$NS_DOMAIN" ]]; then
     ZONE=""
     [[ -s /etc/xray/domain ]] && ZONE="$(head -n1 /etc/xray/domain | tr -d '[:space:]')"
-    [[ -n "$ZONE" ]] || die "domain VPS tidak ditemukan di /etc/xray/domain; beri argumen: bash install-nsdns.sh nsinject-xxxx.domainmu"
-    SUFFIX="$(tr -dc 'a-z0-9' </dev/urandom | head -c4 || true)"
-    [[ -n "$SUFFIX" ]] || SUFFIX="ns01"
+    [[ -n "$ZONE" ]] || die "domain VPS tidak ditemukan di /etc/xray/domain; beri argumen: bash install-nsdns.sh nsinject-xx.domainmu"
+    # NS langsung di bawah zona (buang label host), bukan bersarang
+    # di bawah host -- total panjang NS minimal untuk payload.
+    _labels="$(awk -F. '{print NF}' <<<"$ZONE")"
+    (( _labels >= 3 )) && ZONE="${ZONE#*.}"
+    SUFFIX="$(tr -dc 'a-z0-9' </dev/urandom | head -c2 || true)"
+    [[ -n "$SUFFIX" ]] || SUFFIX="n1"
     NS_DOMAIN="nsinject-${SUFFIX}.${ZONE}"
 fi
 if [[ ! "$NS_DOMAIN" =~ ^nsinject-[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
