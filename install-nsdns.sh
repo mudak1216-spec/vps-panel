@@ -37,6 +37,13 @@
 set -euo pipefail
 
 VIP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Bila dijalankan sebagai /usr/local/sbin/ns-nsdns-setup (pasangdomain/
+# menu), payload TIDAK ada di /usr/local/sbin/nsdns -- pakai staging
+# panel-vip. Tanpa ini: "payload tidak lengkap: /usr/local/sbin/nsdns/
+# nsdns-server tidak ada".
+if [[ ! -s "$VIP_DIR/nsdns/nsdns.service" && -s /usr/local/lib/ns-tunneling/panel-vip/nsdns/nsdns.service ]]; then
+    VIP_DIR=/usr/local/lib/ns-tunneling/panel-vip
+fi
 SRC="$VIP_DIR/nsdns"
 ETC_NSDNS=/etc/nsdns
 OPT_NSDNS=/opt/nsdns
@@ -68,8 +75,29 @@ case "$(uname -m)" in
     aarch64|arm64) NSDNS_BIN="nsdns-server-arm64" ;;
     *) die "arsitektur $(uname -m) tidak didukung NSDNS" ;;
 esac
+# Payload hilang (staging kosong/rusak): unduh dari repo vps-panel
+# ke staging, jangan langsung die. Binary terpasang di /opt/nsdns
+# juga dipakai bila unduhan gagal.
+for f in "$NSDNS_BIN" nsdns.service nsdns-keygen.py; do
+    if [[ ! -s "$SRC/$f" ]]; then
+        install -d -o root -g root -m 0700 /usr/local/lib/ns-tunneling/panel-vip/nsdns 2>/dev/null || true
+        curl -fsSL --max-time 120 \
+            "https://raw.githubusercontent.com/mudak1216-spec/vps-panel/main/nsdns/$f" \
+            -o "/usr/local/lib/ns-tunneling/panel-vip/nsdns/$f" 2>/dev/null || true
+        if [[ -s "/usr/local/lib/ns-tunneling/panel-vip/nsdns/$f" ]]; then
+            VIP_DIR=/usr/local/lib/ns-tunneling/panel-vip
+            SRC="$VIP_DIR/nsdns"
+        fi
+    fi
+done
+if [[ ! -s "$SRC/$NSDNS_BIN" && -s /opt/nsdns/nsdns-server ]]; then
+    install -d -o root -g root -m 0700 /usr/local/lib/ns-tunneling/panel-vip/nsdns 2>/dev/null || true
+    install -o root -g root -m 0755 /opt/nsdns/nsdns-server \
+        "/usr/local/lib/ns-tunneling/panel-vip/nsdns/$NSDNS_BIN" 2>/dev/null || true
+    [[ -s "/usr/local/lib/ns-tunneling/panel-vip/nsdns/$NSDNS_BIN" ]] && { VIP_DIR=/usr/local/lib/ns-tunneling/panel-vip; SRC="$VIP_DIR/nsdns"; }
+fi
 for f in "$NSDNS_BIN" nsdns.service; do
-    [[ -s "$SRC/$f" ]] || die "payload tidak lengkap: $SRC/$f tidak ada"
+    [[ -s "$SRC/$f" ]] || die "payload tidak lengkap: $SRC/$f tidak ada (unduh dari repo gagal; jalankan Update Script dari menu Extras lalu ulangi)"
 done
 
 # --- v81: demux dipasang+enable TANPA SYARAT, sebelum material -------
