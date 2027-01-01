@@ -130,15 +130,23 @@ re_randomize() {
     fi
     first="${name%%.*}"
     if [[ "$name" == *.* ]]; then rest="${name#*.}"; else rest=""; fi
-    if [[ "$first" =~ ^(.*)-[a-z0-9]{4}$ ]]; then
-        base="${BASH_REMATCH[1]}"
+    # NS pendek langsung di bawah zona: bila nama lama bersarang di
+    # bawah host (ns-xxxx.<host>.<zona>), buang label host-nya.
+    local _host=""
+    _host="$(dom_host 2>/dev/null || true)"
+    if [[ -n "$_host" && "$rest" == "$_host" ]]; then
+        rest="$(derive_zone "$_host")"
+    fi
+    if [[ "$first" == nsinject-* ]]; then
+        # Awalan nsinject- wajib (routing demux); suffix 2 saja.
+        base="nsinject-$(random_suffix 2)"
     else
-        base="$first"
+        base="$(random_host_label)"
     fi
     if [[ -n "$rest" ]]; then
-        printf '%s-%s.%s' "$base" "$(random_suffix)" "$rest"
+        printf '%s.%s' "$base" "$rest"
     else
-        printf '%s-%s' "$base" "$(random_suffix)"
+        printf '%s' "$base"
     fi
 }
 derive_zone() { # zona = Host tanpa label pertama (bukan 2 label terakhir)
