@@ -254,8 +254,20 @@ if [[ -z "$NS_DOMAIN" ]]; then
     say "[INFO] NS NSDNS acak pendek baru: $NS_DOMAIN (lama: ${_OLD_NSDNS:-tidak ada})"
 fi
 if [[ ! "$NS_DOMAIN" =~ ^nsinject-[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
-    die "domain NS harus hostname berlabel pertama nsinject-XXXX (untuk routing iptables), contoh: nsinject-ab12.domainmu"
+    die "domain NS harus hostname berlabel pertama nsinject-XXXX (untuk routing demux per suffix NS), contoh: nsinject-ab12.domainmu"
 fi
+# NS NSDNS wajib terpisah dari NS 1FTunnel/HC/Xray/Host: satu NS tidak
+# bisa melayani dua handshake (query DNS antar-mesin sama persis,
+# server hanya bisa membedakan dari suffix NS sebelum handshake).
+for _other in "1FTunnel:/etc/slowdns/nsdomain" "HC:/etc/slowdns/hc-domain" \
+              "Xray:/etc/slowdns/xray-domain" "Host:/etc/xray/domain"; do
+    _role="${_other%%:*}"; _file="${_other#*:}"
+    _name=""
+    [[ -s "$_file" ]] && _name="$(head -n1 "$_file" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+    if [[ -n "$_name" && "$_name" == "$NS_DOMAIN" ]]; then
+        die "NS NSDNS sama dengan NS $_role ($NS_DOMAIN). Satu NS tidak bisa melayani dua handshake/mesin; buat NS NSDNS terpisah (menu SlowDNS opsi 21, kosongkan = acak pendek baru)."
+    fi
+done
 
 # --- v73: sysctl buffer UDP + conntrack ---------------------------------
 # NSDNS menerima burst query resolver (poll+ACK+data, ratusan qps) di
