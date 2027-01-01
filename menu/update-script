@@ -21,7 +21,7 @@ BACKUP_ROOT="${NS_BACKUP_DIR:-/root}"
 # Daftar menu sama dengan update-menu, ditambah menu baru.
 MENU_FILES="addhost addhy addss addssh addslowdns addtr addvless addws edit-quota autobackup autokill autoreboot backup bw cek-keamanan cekakun cekhy ceklim ceklimslowdns cekloginslowdns cekss cekssh cektr cekvless cekws change-color clearcache clearlog delexp delexpslowdns delhy delss delssh delslowdns deltr delvless delws fixcert cek-udp fix-haproxy limitspeed lock m-hy m-sshws m-slowdns ns-slowdns-display m-ssws m-system m-trojan m-vless m-vmess member memberslowdns menu menu-backup ns-slowdns pasangdomain prot renewhy renewss renewssh renewslowdns renewtr renewvless renewws restart restore restore-backup run sdo speedtest tendang tendangslowdns killuser lockxray editpass trial trialhy trialss trialtr trialvless trialws trialslowdns udepe ui-theme unlock update-menu web-accounts xp fixweb ns-cert-lib ns-nat-ports ns-onering-link telegram backup-otomatis cek-sertifikat limit-login laporan-bandwidth update-script"
 # Helper media -> /usr/local/sbin, unit media -> /etc/systemd/system.
-HELPER_FILES="ns-telegram ns-backup-run ns-cert-check ns-limit-login"
+HELPER_FILES="ns-telegram ns-backup-run ns-cert-check ns-limit-login ns-slowdns-probe"
 UNIT_FILES="ns-security.service ns-security.timer ns-limit-login.service ns-limit-login.timer ns-backup.service ns-backup.timer ns-cert.service ns-cert.timer"
 
 R="\e[1;31m"; G="\e[92;1m"; Y="\e[1;33m"; C="\e[36m"; W="\e[37;1m"; NC="\e[0m"
@@ -261,10 +261,28 @@ fi
 # SlowDNS merged sudah terpasang: jalankan installer barunya supaya
 # unit dirender ulang dari file domain, pubkey diturunkan ulang dari
 # privkey server, dan service di-restart dengan konfigurasi terbaru.
-if [[ "${NS_UPDATE_SKIP_SLOWDNS:-0}" != "1" && -f /etc/slowdns/merged && -s /etc/slowdns/nsdomain && -x "$SBIN_DIR/ns-slowdns-setup" ]]; then
-    echo -e "${Y}Memperbarui SlowDNS merged (render unit + pubkey + restart)...${NC}"
+if [[ "${NS_UPDATE_SKIP_SLOWDNS:-0}" != "1" && -x "$SBIN_DIR/ns-slowdns-setup" ]] \
+   && { [[ -s /etc/slowdns/nsdomain ]] || [[ -f "$SYSTEMD_DIR/slowdns.service" ]]; }; then
+    echo -e "${Y}Memperbarui SlowDNS v83 (1FTunnel :5301 app-lock + HC :5300 + demux)...${NC}"
     if "$SBIN_DIR/ns-slowdns-setup" install; then
-        echo -e "${G}SlowDNS merged terupdate.${NC}"
+        # Verifikasi nyata: unit 1FT ada, app-lock aktif, service hidup,
+        # port 5301 listen. Tanpa ini update tidak boleh mengaku sukses.
+        V83_OK=1
+        [[ -f "$SYSTEMD_DIR/slowdns-1ft.service" ]] || V83_OK=0
+        grep -q 'SLOWDNS_APP_LOCK=1' "$SYSTEMD_DIR/slowdns-1ft.service" 2>/dev/null || V83_OK=0
+        if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+            systemctl is-active --quiet slowdns-1ft.service || V83_OK=0
+            systemctl is-active --quiet ns-dns-demux.service || V83_OK=0
+        fi
+        if command -v ss >/dev/null 2>&1; then
+            ss -H -uln 'sport = :5301' 2>/dev/null | grep -q . || V83_OK=0
+        fi
+        if [[ $V83_OK -eq 1 ]]; then
+            echo -e "${G}SlowDNS v83 terverifikasi: slowdns-1ft aktif, app-lock=1, :5301 listen, demux aktif.${NC}"
+        else
+            echo -e "${R}SlowDNS v83 BELUM terverifikasi; periksa journalctl -u slowdns-1ft.service -u ns-dns-demux.service${NC}"
+            INSTALL_FAILED="$INSTALL_FAILED slowdns-v83-verify"
+        fi
     else
         echo -e "${R}Update SlowDNS gagal; periksa journalctl -u slowdns.service -u slowdns-1ft.service${NC}"
         INSTALL_FAILED="$INSTALL_FAILED slowdns-merged-install"
