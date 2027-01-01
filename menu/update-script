@@ -279,9 +279,13 @@ if [[ -n "$HA_BIN" ]]; then
     HA_VER=$("$HA_BIN" -v 2>/dev/null | head -n1 | awk '{print $3}')
     case "$HA_VER" in 1.8*|1.9*|2.0*|2.1*) HA_CFG=haproxy-1.8.cfg;; *) HA_CFG=haproxy.cfg;; esac
     mkdir -p /etc/haproxy /run/haproxy 2>/dev/null || true
-    # hap.pem wajib ada untuk validasi/start; bangun dari cert Xray bila hilang.
-    if [[ ! -s /etc/haproxy/hap.pem && -s /etc/xray/xray.crt && -s /etc/xray/xray.key ]]; then
-        (umask 077; cat /etc/xray/xray.crt /etc/xray/xray.key > /etc/haproxy/hap.pem) 2>/dev/null || true
+    # hap.pem SELALU disinkronkan dari cert Xray, bukan hanya bila
+    # hilang: sesudah ganti domain, hap.pem lama berisi sertifikat
+    # domain lama sehingga TLS SNI domain baru di-reset/ditolak
+    # walau probe SNI localhost lolos.
+    if [[ -s /etc/xray/xray.crt && -s /etc/xray/xray.key ]]; then
+        (umask 077; cat /etc/xray/xray.crt /etc/xray/xray.key > /etc/haproxy/hap.pem.tmp) 2>/dev/null \
+            && mv -f /etc/haproxy/hap.pem.tmp /etc/haproxy/hap.pem 2>/dev/null || true
         chmod 0600 /etc/haproxy/hap.pem 2>/dev/null || true
     fi
     if download "${BASE}media/$HA_CFG" "$STAGE_DIR/media/$HA_CFG" && [[ -s "$STAGE_DIR/media/$HA_CFG" ]]; then
@@ -328,10 +332,21 @@ EOF_HA
             # banner SSH Dropbear. Salah satu gagal = update GAGAL.
             HA_PROBE=1
             if command -v openssl >/dev/null 2>&1; then
-                HA_TLS_OUT=$(timeout 6 openssl s_client -connect 127.0.0.1:443 -servername localhost </dev/null 2>/dev/null)
+                # Probe dengan SNI domain ASLI (bukan localhost):
+                # sertifikat domain lama lolos probe localhost tapi
+                # TLS perangkat dengan SNI domain baru tetap reset.
+                HA_SNI="${HA_DOMAIN:-localhost}"
+                HA_TLS_OUT=$(timeout 6 openssl s_client -connect 127.0.0.1:443 -servername "$HA_SNI" </dev/null 2>/dev/null)
                 if ! printf '%s' "$HA_TLS_OUT" | grep -q 'BEGIN CERTIFICATE'; then
                     HA_PROBE=0
-                    echo -e "${R}Probe TLS 443 gagal: tidak ada sertifikat (TLS jatuh ke Dropbear?).${NC}"
+                    echo -e "${R}Probe TLS 443 SNI $HA_SNI gagal: tidak ada sertifikat (TLS jatuh ke Dropbear?).${NC}"
+                elif [[ -n "$HA_DOMAIN" ]]; then
+                    HA_CERT_NAMES=$(printf '%s' "$HA_TLS_OUT" | sed -n '/BEGIN CERTIFICATE/,/END CERTIFICATE/p' | openssl x509 -noout -subject -ext subjectAltName 2>/dev/null)
+                    if ! printf '%s' "$HA_CERT_NAMES" | grep -qF "$HA_DOMAIN"; then
+                        HA_PROBE=0
+                        echo -e "${R}Sertifikat HAProxy tidak cocok domain $HA_DOMAIN (masih domain lama?). Jalankan menu fixcert/pasang domain, lalu update lagi.${NC}"
+                        echo "$HA_CERT_NAMES" | head -n 3
+                    fi
                 fi
             fi
             if command -v timeout >/dev/null 2>&1; then
