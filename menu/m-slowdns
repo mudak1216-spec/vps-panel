@@ -109,6 +109,7 @@ show_info() {
     local nsdns npub
     nsdns="$(first_line /etc/nsdns/nsdomain)"; npub="$(first_line /etc/nsdns/server.pub)"
     [[ -n "$nsdns" ]] && { ui_kv_plain "NS NSDNS" "$nsdns"; ui_kv_plain "PubKey NSDNS" "${npub:-'-'}"; }
+    ui_note "Setiap NS hanya untuk aplikasinya sendiri, jangan ditukar/dipakai bersama."
     echo ""
     ui_note "Isi di aplikasi 1FTunnel (>= 0.7.22), Metode koneksi SlowDNS:"
     ui_row "NS         : $tun"
@@ -185,6 +186,8 @@ case $opt in
     [[ -n "$cur_hc" ]] && ui_kv_plain "NS HC saat ini" "$cur_hc"
     [[ -n "$cur_xray" ]] && ui_kv_plain "NS Xray saat ini" "$cur_xray"
     echo ""
+    ui_note "NS wajib TERPISAH per aplikasi: satu NS tidak bisa melayani dua handshake"
+    ui_note "(query DNS antar-mesin sama persis, server membedakan dari suffix NS saja)."
     ui_note "Kosongkan = buat nama pendek acak baru di bawah zona (auto-pointing Cloudflare ditanyakan sesudahnya)."
     read -rp 'NS 1FTunnel (kosong=acak pendek): ' NEW_TUN
     read -rp 'NS HC (kosong=acak pendek): ' NEW_HC
@@ -199,6 +202,14 @@ case $opt in
     # Nama acak tidak boleh kembar satu sama lain.
     while [[ "$NEW_HC" == "$NEW_TUN" ]]; do NEW_HC="$(new_short_ns "$cur_hc")"; done
     while [[ "$NEW_XRAY" == "$NEW_TUN" || "$NEW_XRAY" == "$NEW_HC" ]]; do NEW_XRAY="$(new_short_ns "$cur_xray")"; done
+    _nsdns_cur="$(first_line /etc/nsdns/nsdomain)"
+    _host_cur="$(first_line /etc/xray/domain)"
+    if [[ "${NEW_TUN,,}" == "${NEW_HC,,}" || "${NEW_TUN,,}" == "${NEW_XRAY,,}" || "${NEW_HC,,}" == "${NEW_XRAY,,}" \
+       || ( -n "$_nsdns_cur" && ( "${NEW_TUN,,}" == "${_nsdns_cur,,}" || "${NEW_HC,,}" == "${_nsdns_cur,,}" || "${NEW_XRAY,,}" == "${_nsdns_cur,,}" ) ) \
+       || ( -n "$_host_cur" && ( "${NEW_TUN,,}" == "${_host_cur,,}" || "${NEW_HC,,}" == "${_host_cur,,}" || "${NEW_XRAY,,}" == "${_host_cur,,}" ) ) ]]; then
+        ui_err "NS tidak boleh sama antar-aplikasi/host. Satu NS tidak bisa melayani dua handshake; kosongkan untuk nama acak terpisah."
+        echo ""; read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"; exec menu
+    fi
     for d in "$NEW_TUN" "$NEW_HC" "$NEW_XRAY"; do
         if ! [[ "$d" =~ ^[A-Za-z0-9.-]+$ && "$d" == *.* && "$d" != .* && "$d" != *. && "$d" != *..* ]]; then
             ui_err "Nama domain tidak valid: ${d:-'(kosong)'}."
