@@ -155,6 +155,35 @@ nsd_load() {
     [[ -n "$NSD_HC" && "${NSD_HC,,}" == "${NSD_XRAY,,}" ]] && NSD_NS_DUP="$NSD_HC"
     [[ -n "$NSD_HC" && "${NSD_HC,,}" == "${NSD_NSDNS,,}" ]] && NSD_NS_DUP="$NSD_HC"
     [[ -n "$NSD_XRAY" && "${NSD_XRAY,,}" == "${NSD_NSDNS,,}" ]] && NSD_NS_DUP="$NSD_XRAY"
+    # Guard sinkron conf <-> output akun: NS/pubkey yang ditampilkan
+    # WAJIB sama dengan yang dipakai server. Cek silang file domain,
+    # unit systemd (domain hasil substitusi installer), dan format
+    # pubkey; beda = peringatan di output akun (tidak mengubah apa
+    # pun, supaya admin sadar sebelum akun dibagikan dan gagal konek).
+    NSD_SYNC_WARN=""
+    local _xdns _unit
+    _xdns="$(nsd_first_line /etc/xray/dns)"
+    if [[ -n "$_xdns" && -n "$NSD_TUNNEL" && "${_xdns,,}" != "${NSD_TUNNEL,,}" ]]; then
+        NSD_SYNC_WARN="NS di /etc/xray/dns ($_xdns) beda dengan /etc/slowdns/nsdomain ($NSD_TUNNEL)"
+    fi
+    _unit="/etc/systemd/system/slowdns.service"
+    if [[ -r "$_unit" ]]; then
+        for _a in "$NSD_TUNNEL" "$NSD_HC" "$NSD_XRAY"; do
+            if [[ -n "$_a" ]] && ! grep -qF -- "$_a" "$_unit" 2>/dev/null; then
+                NSD_SYNC_WARN="${NSD_SYNC_WARN:+$NSD_SYNC_WARN; }NS $_a tidak ada di unit slowdns.service (server masih pakai domain lama, jalankan ulang konfigurasi NS menu [05])"
+            fi
+        done
+    fi
+    _unit="/etc/systemd/system/slowdns-hc.service"
+    if [[ -r "$_unit" && -n "$NSD_HC" ]] && ! grep -qF -- "$NSD_HC" "$_unit" 2>/dev/null; then
+        NSD_SYNC_WARN="${NSD_SYNC_WARN:+$NSD_SYNC_WARN; }NS HC $NSD_HC tidak ada di unit slowdns-hc.service"
+    fi
+    if [[ -n "$NSD_PUB" && ! "$NSD_PUB" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        NSD_SYNC_WARN="${NSD_SYNC_WARN:+$NSD_SYNC_WARN; }PubKey dnstt tidak valid (bukan 64 hex), jangan bagikan akun ini"
+    fi
+    if [[ -n "$NSD_HC_PUB" && ! "$NSD_HC_PUB" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        NSD_SYNC_WARN="${NSD_SYNC_WARN:+$NSD_SYNC_WARN; }PubKey HC tidak valid (bukan 64 hex)"
+    fi
     return 0
 }
 
@@ -202,6 +231,7 @@ nsd_show_3path() {
     acct_row "NS terpisah per aplikasi, jangan ditukar: satu NS tidak bisa"
     acct_row "melayani dua handshake/mesin (server membedakan dari NS saja)."
     [[ -n "${NSD_NS_DUP:-}" ]] && acct_row "PERINGATAN: NS $NSD_NS_DUP dipakai dua aplikasi sekaligus, buat NS terpisah di menu SlowDNS." 
+    [[ -n "${NSD_SYNC_WARN:-}" ]] && acct_row "PERINGATAN SINKRON: $NSD_SYNC_WARN."
     if [[ "$primary" == "xray" ]]; then
         acct_kv "NS Xray" "$NSD_XRAY" "$CY"; acct_kv "PubKey" "${NSD_PUB:--}"
         # NS 1FTunnel/HC sengaja tidak ditampilkan di akun Xray.
