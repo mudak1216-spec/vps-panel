@@ -322,12 +322,23 @@ EOF_HA
             else
                 HA_LISTEN=1
             fi
-            # Probe fungsional: TLS ke 127.0.0.1:443 tidak boleh
-            # dibalas banner SSH (Dropbear). Tanpa openssl, lewati.
+            # Probe fungsional KETAT dua arah (bukan hanya "tidak ada
+            # wrong version"): (1) TLS ke 127.0.0.1:443 wajib menerima
+            # sertifikat server; (2) koneksi diam ke :443 wajib dibalas
+            # banner SSH Dropbear. Salah satu gagal = update GAGAL.
             HA_PROBE=1
             if command -v openssl >/dev/null 2>&1; then
-                if timeout 6 openssl s_client -connect 127.0.0.1:443 -servername localhost </dev/null 2>&1 | grep -q 'wrong version number'; then
+                HA_TLS_OUT=$(timeout 6 openssl s_client -connect 127.0.0.1:443 -servername localhost </dev/null 2>/dev/null)
+                if ! printf '%s' "$HA_TLS_OUT" | grep -q 'BEGIN CERTIFICATE'; then
                     HA_PROBE=0
+                    echo -e "${R}Probe TLS 443 gagal: tidak ada sertifikat (TLS jatuh ke Dropbear?).${NC}"
+                fi
+            fi
+            if command -v timeout >/dev/null 2>&1; then
+                HA_SSH_BANNER=$(timeout 4 bash -c 'exec 3<>/dev/tcp/127.0.0.1/443; head -c 7 <&3' 2>/dev/null)
+                if [[ "$HA_SSH_BANNER" != SSH-2.0* && "$HA_SSH_BANNER" != SSH-1.99* ]]; then
+                    HA_PROBE=0
+                    echo -e "${R}Probe SSH diam 443 gagal: banner='$HA_SSH_BANNER' (bukan Dropbear).${NC}"
                 fi
             fi
             if systemctl is-active --quiet haproxy 2>/dev/null && [[ $HA_LISTEN -eq 1 && $HA_PROBE -eq 1 ]] \
