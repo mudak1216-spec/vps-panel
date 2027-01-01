@@ -410,9 +410,9 @@ print_info() {
     say ''
     say 'Record DNS yang dibutuhkan (di Cloudflare, A harus DNS-only):'
     say "  A   $host  -> $(hostname -I 2>/dev/null | awk '{print $1}')"
-    say "  NS  $tun  -> $host"
-    say "  NS  $hc  -> $host"
-    say "  NS  $xray  -> $host"
+    say "  A   $tun  -> IP VPS (glue)  +  NS  $tun  -> $tun"
+    say "  A   $hc  -> IP VPS (glue)  +  NS  $hc  -> $hc"
+    say "  A   $xray  -> IP VPS (glue)  +  NS  $xray  -> $xray"
     [[ -n "$(dom_nsdns)" ]] && say "  NS  $(dom_nsdns)  -> $host"
     say '  (Otomatis: ns-slowdns-setup auto-point -- butuh kredensial Cloudflare.)'
     say ''
@@ -734,7 +734,9 @@ cf_resolve_domain() {
     while :; do
         a_content="$(cf_record_content A "$name" || true)"
         ns_content="$(cf_record_content NS "$name" || true)"
-        if [[ ( -z "$a_content" || "$a_content" == "$ip" ) && ( -z "$ns_content" || "$ns_content" == "$host" ) ]]; then
+        # Self-NS: NS content = nama itu sendiri. NS -> host = pola
+        # lama milik kita, tetap dianggap bebas (akan di-upsert ke self).
+        if [[ ( -z "$a_content" || "$a_content" == "$ip" ) && ( -z "$ns_content" || "$ns_content" == "$name" || "$ns_content" == "$host" ) ]]; then
             printf '%s' "$name"
             return 0
         fi
@@ -880,11 +882,11 @@ do_autopoint() {
         if [[ "$pick" != "2" ]]; then
             say 'Pointing dilewati (Manual). Atur record DNS sendiri:'
             say "  A   $(dom_host) -> $(pub_ip)"
-            say "  NS  $(dom_tunnel) -> $(dom_host)"
-            say "  NS  $(dom_hc) -> $(dom_host)"
-            say "  NS  $(dom_xray) -> $(dom_host)"
+            say "  A   $(dom_tunnel) -> $(pub_ip) (glue)  +  NS  $(dom_tunnel) -> $(dom_tunnel)"
+            say "  A   $(dom_hc) -> $(pub_ip) (glue)  +  NS  $(dom_hc) -> $(dom_hc)"
+            say "  A   $(dom_xray) -> $(pub_ip) (glue)  +  NS  $(dom_xray) -> $(dom_xray)"
             [[ -n "$(dom_nsdns)" ]] && say "  NS  $(dom_nsdns) -> $(dom_host)"
-            say '  (Pola NS -> Host VPS, BUKAN self-NS -- self-NS terbukti SERVFAIL.)'
+            say '  (Tunnel/HC/Xray self-NS + A glue, pola Klmpk v2.9.1; tanpa itu Cloudflare NXDOMAIN. NSDNS tetap NS -> Host.)'
             return 0
         fi
     fi
@@ -936,12 +938,14 @@ do_autopoint() {
             systemctl restart slowdns.service slowdns-hc.service 2>/dev/null || true
         fi
     fi
-    # 4 record: A Host + NS x 3 domain terowongan. Pola NS -> Host VPS,
-    # TANPA record A di nama delegasi (occluded data; pola NSDNS).
+    # Self-NS delegation tunnel/HC/Xray (bukti installer Klmpk
+    # v2.9.1): A glue di nama NS sendiri -> IP VPS + NS content =
+    # nama NS itu sendiri. Tanpa pola ini Cloudflare NXDOMAIN.
     local ok=0 fail_n=0
     if cf_upsert_record A "$host" "$ip"; then ok=$((ok+1)); say "  A   $host -> $ip"; else fail_n=$((fail_n+1)); say "  GAGAL A $host${CF_LAST_ERROR:+ — $CF_LAST_ERROR}"; fi
     for d in "$tun" "$hc" "$xray"; do
-        if cf_upsert_record NS "$d" "$host"; then ok=$((ok+1)); say "  NS  $d -> $host"; else fail_n=$((fail_n+1)); say "  GAGAL NS $d${CF_LAST_ERROR:+ — $CF_LAST_ERROR}"; fi
+        if cf_upsert_record A "$d" "$ip"; then ok=$((ok+1)); say "  A   $d -> $ip (glue)"; else fail_n=$((fail_n+1)); say "  GAGAL A $d${CF_LAST_ERROR:+ — $CF_LAST_ERROR}"; fi
+        if cf_upsert_record NS "$d" "$d"; then ok=$((ok+1)); say "  NS  $d -> $d"; else fail_n=$((fail_n+1)); say "  GAGAL NS $d${CF_LAST_ERROR:+ — $CF_LAST_ERROR}"; fi
     done
     # NSDNS (SlowDNS sendiri, label nsinject-): record NS saja ke Host,
     # tanpa record A di nama delegasi (pola install-nsdns.sh). Ikut
