@@ -20,8 +20,19 @@
 // SETIAP paket berdasarkan QNAME:
 //   - QNAME persis apex delegasi -> jawab NOERROR authoritative
 //     inline (NS/SOA asli, qtype lain NODATA), case-insensitive.
-//   - label berawalan nsinject- (case-insensitive) -> NSDNS :15354.
-//   - selain itu -> dnstt merged :5300 (SSH/HC/Xray di dalamnya).
+//   - QNAME di bawah NS NSDNS terkonfigurasi -> NSDNS :15354.
+//   - QNAME di bawah NS 1FTunnel/HC/Xray terkonfigurasi -> dnstt
+//     merged :5300 (server itu membedakan lagi per suffix NS).
+//
+// NS WAJIB TERPISAH per mesin/aplikasi: query DNS 1FTunnel (app-lock
+// KK) dan mesin lain (NK/SVCB) bentuknya sama persis, server tidak
+// bisa membedakan siapa yang datang sebelum handshake. Satu-satunya
+// pembeda sebelum handshake adalah suffix NS di QNAME. Karena itu
+// routing di sini per suffix NS terkonfigurasi (match terpanjang),
+// BUKAN menebak dari isi query. Bila satu nama NS terdaftar untuk
+// dua peran sekaligus, query di bawahnya ambigu -> dibuang (tidak
+// ditebak ke salah satu mesin). Fallback label nsinject- hanya untuk
+// nama lama yang belum ada di file domain.
 //
 // Relay per query memakai socket upstream sendiri (backend melihat
 // 127.0.0.1:ephemeral; identitas klien dnstt/NSDNS ada di payload
@@ -49,7 +60,7 @@ import (
 	"time"
 )
 
-const version = "ns-dns-demux v81"
+const version = "ns-dns-demux v82 (NS terpisah per mesin)"
 
 var (
 	port        = envInt("NS_DEMUX_PORT", 5353)
@@ -68,6 +79,7 @@ const ttl = 60
 
 var (
 	statApex    atomic.Uint64
+	statAmbig   atomic.Uint64
 	statSlow    atomic.Uint64
 	statNSDNS   atomic.Uint64
 	statDrop    atomic.Uint64
@@ -100,9 +112,15 @@ func splitEnv(k, d string) []string {
 }
 
 // --- domain apex (cache 2 dtk) -------------------------------------------
+type apexRoute struct {
+	name    string
+	role    string // 1ftunnel|hc|xray|nsdns
+	backend int
+}
+
 var (
 	apexMu     sync.Mutex
-	apexCache  []string
+	apexCache  []apexRoute
 	apexLoaded time.Time
 	hostCache  string
 )
@@ -120,19 +138,35 @@ func readNameFile(path string) string {
 	return ""
 }
 
-func apexDomains() ([]string, string) {
+func roleOfFile(path string) (string, int) {
+	switch {
+	case strings.Contains(path, "nsdns"):
+		return "nsdns", nsdnsPort
+	case strings.Contains(path, "hc-domain"):
+		return "hc", slowdnsPort
+	case strings.Contains(path, "xray-domain"):
+		return "xray", slowdnsPort
+	default:
+		return "1ftunnel", slowdnsPort
+	}
+}
+
+func apexDomains() ([]apexRoute, string) {
 	apexMu.Lock()
 	defer apexMu.Unlock()
 	if time.Since(apexLoaded) < 2*time.Second && apexCache != nil {
 		return apexCache, hostCache
 	}
-	seen := map[string]bool{}
-	var out []string
+	var out []apexRoute
 	for _, f := range domainFiles {
-		if name := readNameFile(f); name != "" && !seen[name] {
-			seen[name] = true
-			out = append(out, name)
+		name := readNameFile(f)
+		if name == "" {
+			continue
 		}
+		role, backend := roleOfFile(f)
+		// Nama sama untuk dua peran SENGAJA dipertahankan dua-duanya:
+		// route() mendeteksinya sebagai ambigu, bukan memilih diam-diam.
+		out = append(out, apexRoute{name: name, role: role, backend: backend})
 	}
 	apexCache, hostCache, apexLoaded = out, readNameFile(hostFile), time.Now()
 	return apexCache, hostCache
@@ -307,15 +341,41 @@ func buildApexResponse(msg []byte, q *question, apex, host string) []byte {
 	return resp
 }
 
-// backendPort: 0 = jawab apex inline.
+// backendPort: 0 = jawab apex inline, -1 = ambigu (buang).
 func route(q *question) (backend int, apex string) {
 	qname := strings.ToLower(strings.Join(q.labels, "."))
 	apexes, _ := apexDomains()
 	for _, a := range apexes {
-		if qname == a {
-			return 0, a
+		if qname == a.name {
+			return 0, a.name
 		}
 	}
+	// Match suffix NS terpanjang: inilah pembeda mesin sebelum
+	// handshake. Dua peran dengan nama NS sama = ambigu.
+	best := -1
+	ambig := false
+	for _, a := range apexes {
+		if !strings.HasSuffix(qname, "."+a.name) {
+			continue
+		}
+		if len(a.name) > best {
+			best, backend, ambig = len(a.name), a.backend, false
+		} else if len(a.name) == best && a.backend != backend {
+			ambig = true
+		} else if len(a.name) == best {
+			// Backend sama tapi peran beda (mis. 1FTunnel vs HC di
+			// :5300): server merged tetap tidak bisa membedakan
+			// handshake-nya, jadi sama-sama ambigu.
+			ambig = true
+		}
+	}
+	if best >= 0 {
+		if ambig {
+			return -1, ""
+		}
+		return backend, ""
+	}
+	// Nama belum terkonfigurasi: fallback lama saja.
 	for _, label := range q.labels {
 		if strings.HasPrefix(strings.ToLower(label), "nsinject-") {
 			return nsdnsPort, ""
@@ -330,6 +390,10 @@ func handle(reply func([]byte), msg []byte) {
 	var apex string
 	if q != nil {
 		backend, apex = route(q)
+	}
+	if backend < 0 {
+		statAmbig.Add(1)
+		return // NS sama untuk dua mesin: tidak ditebak
 	}
 	if backend == 0 {
 		_, host := apexDomains()
@@ -411,8 +475,12 @@ func serve(bind string) {
 	srv.SetReadBuffer(4 << 20)
 	srv.SetWriteBuffer(4 << 20)
 	apexes, _ := apexDomains()
-	fmt.Printf("ns-dns-demux listening on %s:%d apex=%s slowdns=127.0.0.1:%d nsdns=127.0.0.1:%d\n",
-		bind, port, strings.Join(apexes, ","), slowdnsPort, nsdnsPort)
+	var routes []string
+	for _, a := range apexes {
+		routes = append(routes, a.role+"="+a.name)
+	}
+	fmt.Printf("ns-dns-demux listening on %s:%d routes=%s slowdns=127.0.0.1:%d nsdns=127.0.0.1:%d\n",
+		bind, port, strings.Join(routes, ","), slowdnsPort, nsdnsPort)
 	buf := make([]byte, 65535)
 	for {
 		n, addr, err := srv.ReadFromUDP(buf)
@@ -440,8 +508,8 @@ func main() {
 		t := time.NewTicker(300 * time.Second)
 		for range t.C {
 			if statApex.Load()+statSlow.Load()+statNSDNS.Load() > 0 {
-				fmt.Printf("ns-dns-demux stats apex=%d slowdns=%d nsdns=%d drop=%d timeout=%d pending=%d\n",
-					statApex.Load(), statSlow.Load(), statNSDNS.Load(),
+				fmt.Printf("ns-dns-demux stats apex=%d slowdns=%d nsdns=%d ambigu=%d drop=%d timeout=%d pending=%d\n",
+					statApex.Load(), statSlow.Load(), statNSDNS.Load(), statAmbig.Load(),
 					statDrop.Load(), statTimeout.Load(), pending.Load())
 			}
 		}
