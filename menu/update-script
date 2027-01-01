@@ -124,7 +124,7 @@ fetch_all "slowdns.service slowdns-1ft.service slowdns-hc.service slowdns-rules.
 # perbaikan protokol UDPGW tidak pernah sampai ke VPS.
 fetch_all "ns-udpgw" media python
 # Binary NSDNS server cepat (batch EDNS besar)
-for f in nsdns-server nsdns-server-arm64; do
+for f in nsdns-server nsdns-server-arm64 nsdns.service; do
     TOTAL=$((TOTAL+1))
     if download "${BASE}nsdns/$f" "$STAGE_DIR/nsdns/$f" && [[ -s "$STAGE_DIR/nsdns/$f" ]]; then
         OK_COUNT=$((OK_COUNT+1))
@@ -304,6 +304,38 @@ if [[ "${NS_UPDATE_SKIP_SLOWDNS:-0}" != "1" && -x "$SBIN_DIR/ns-slowdns-setup" ]
     else
         echo -e "${R}Update SlowDNS gagal; periksa journalctl -u slowdns.service -u slowdns-1ft.service${NC}"
         INSTALL_FAILED="$INSTALL_FAILED slowdns-merged-install"
+    fi
+fi
+
+# NSDNS: binary baru dipasang di atas, tetapi restart-nya bisa gagal
+# diam-diam (|| true) dan installer merged hanya mengecek port.
+# Verifikasi nyata di sini: bila domain NSDNS ada, pastikan unit ada,
+# service aktif, dan :15354 listen; coba perbaiki sebelum gagal.
+if [[ -s /etc/nsdns/nsdomain && -d /opt/nsdns ]]; then
+    # Unit hilang/rusak: render ulang dari template repo.
+    if [[ ! -s "$SYSTEMD_DIR/nsdns.service" && -s "$STAGE_DIR/nsdns/nsdns.service" ]]; then
+        _ns_dom="$(head -n1 /etc/nsdns/nsdomain | tr -d '[:space:]')"
+        _ns_host="$(head -n1 /etc/xray/domain 2>/dev/null | tr -d '[:space:]')"
+        [[ -n "$_ns_host" ]] || _ns_host="$_ns_dom"
+        sed -e "s|__NSDNS_DOMAIN__|$_ns_dom|g" -e "s|__NSDNS_HOST__|$_ns_host|g" \
+            "$STAGE_DIR/nsdns/nsdns.service" > "$SYSTEMD_DIR/nsdns.service" || true
+    fi
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable nsdns.service >/dev/null 2>&1 || true
+    if ! systemctl is-active --quiet nsdns.service 2>/dev/null \
+       || ! ss -H -uln 'sport = :15354' 2>/dev/null | grep -q .; then
+        systemctl restart nsdns.service >/dev/null 2>&1 || true
+        for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+            ss -H -uln 'sport = :15354' 2>/dev/null | grep -q . && break
+            sleep 1
+        done
+    fi
+    if systemctl is-active --quiet nsdns.service 2>/dev/null \
+       && ss -H -uln 'sport = :15354' 2>/dev/null | grep -q .; then
+        echo -e "${G}NSDNS_OK=1 (nsdns aktif, :15354 listen)${NC}"
+    else
+        echo -e "${R}NSDNS_OK=0; NSDNS belum terverifikasi, periksa journalctl -u nsdns.service${NC}"
+        INSTALL_FAILED="$INSTALL_FAILED nsdns-verify"
     fi
 fi
 
