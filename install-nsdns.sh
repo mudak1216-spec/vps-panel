@@ -3,7 +3,9 @@
 # samping SlowDNS merged yang sudah ada (panel v81).
 #   dnstt merged tetap :5300, nsdns-server :15354, SATU DNAT UDP 53
 #   -> ns-dns-demux 127.0.0.1:5353 (routing per paket QNAME: apex
-#   NOERROR inline, nsinject- -> NSDNS, lain -> dnstt). Demux
+#   NOERROR inline, nsinject- -> NSDNS :15354 saat engine legacy
+#   (default) atau slowdns-dark :5302 Dark VPN Only saat engine
+#   dark1f, HC -> :5300, 1FTunnel/Xray -> :5301). Demux
 #   dipasang+enable TANPA SYARAT di awal skrip ini, terpisah dari
 #   material NSDNS, supaya kegagalan NSDNS tidak pernah meninggalkan
 #   DNAT ke port kosong (blackhole UDP53 VPS fresh p9kp di v80).
@@ -869,14 +871,55 @@ if [[ "$NSDNS_ACTIVE" != "1" || "${NSDNS_LISTEN:-0}" != "1" \
         || say "(tidak ada listener UDP :$NSDNS_PORT)"
 fi
 
+# v85 engine nsinject: domain bisa berubah di sini. Bila engine
+# dark1f, unit slowdns-dark wajib dirender ulang + diverifikasi
+# dengan domain baru; gagal = engine dipaksa legacy (fail-closed,
+# NSDNS :15354 routing lagi). Bila legacy, Dark diverifikasi
+# siap-switch tanpa mengubah routing (bila helper+payload ada).
+ENGINE_NOW="legacy"
+[[ "$(head -n1 /etc/slowdns/engine 2>/dev/null | tr -d '[:space:]')" == "dark1f" ]] && ENGINE_NOW="dark1f"
+DARK_OK=0
+if [[ -x /usr/local/sbin/ns-slowdns-setup && -s /etc/slowdns/server.key ]]; then
+    if /usr/local/sbin/ns-slowdns-setup dark-verify; then
+        DARK_OK=1
+    else
+        DARK_OK=0
+        ENGINE_NOW="legacy"
+    fi
+else
+    say "[INFO] DARK_OK=0 (helper/kunci SlowDNS belum ada; engine=$ENGINE_NOW)"
+    if [[ "$ENGINE_NOW" == "dark1f" ]]; then
+        printf 'legacy\n' > /etc/slowdns/engine 2>/dev/null || true
+        ENGINE_NOW="legacy"
+        say "[PERINGATAN] engine dipaksa legacy: Dark tidak bisa diverifikasi sesudah NSDNS dipasang."
+    fi
+fi
+say "ENGINE=$ENGINE_NOW"
+say "DARK_OK=$DARK_OK"
+
 PUB="$(head -n1 "$ETC_NSDNS/server.pub" | tr -d '[:space:]')"
-cat <<EOF
+if [[ "$ENGINE_NOW" == "dark1f" && "$DARK_OK" == "1" ]]; then
+    DARK_PUB="$(head -n1 /etc/slowdns/server.pub 2>/dev/null | tr -d '[:space:]')"
+    cat <<EOF
+
+Dark VPN Only aktif (engine dark1f) berdampingan dengan SlowDNS lama.
+  NS Dark VPN Only: $NS_DOMAIN
+  PubKey          : $DARK_PUB
+  Tipe            : SlowDNS Dark VPN Only (app-lock dark, tanpa material)
+  Resolver        : DNS operator / otomatis
+  Rollback        : ns-slowdns-setup engine legacy (NSDNS :15354)
+EOF
+else
+    cat <<EOF
 
 NSDNS terpasang berdampingan dengan SlowDNS lama.
   NS NS Inject : $NS_DOMAIN
   PubKey       : $PUB
   Tipe         : HC (toggle SlowDNS HC di NS Inject Pro)
   Resolver     : DNS operator / otomatis
+EOF
+fi
+cat <<EOF
 
 Delegasi DNS: bila auto-pointing di atas berhasil, tidak ada yang perlu
 dibuat manual; tunggu propagasi 1-5 menit. Bila belum, buat record:
@@ -886,10 +929,11 @@ Akun: pakai akun SSH/SlowDNS yang sudah ada (username/password sama).
 Info NSDNS di atas juga tampil otomatis saat membuat akun SlowDNS.
 Material server di $OPT_NSDNS bersifat rahasia, jangan dibagikan.
 EOF
-printf 'NSDNS_NS=%s\nNSDNS_PUBKEY=%s\nNSDNS_POINTED=%s\nNSDNS_ACTIVE=%s\nNSDNS_CORE=%s\nNSDNS_LISTEN=%s\nNSDNS_BACKEND_OK=%s\nNSDNS_ZONE=%s\nSLOWDNS_LISTEN=%s\nNSDNS_DEMUX_OK=%s\nSLOWDNS_DEMUX_OK=%s\nNSDNS_MATERIAL_FRESH=%s\nNSDNS_AUTH_COMPAT=%s\n' \
+printf 'NSDNS_NS=%s\nNSDNS_PUBKEY=%s\nNSDNS_POINTED=%s\nNSDNS_ACTIVE=%s\nNSDNS_CORE=%s\nNSDNS_LISTEN=%s\nNSDNS_BACKEND_OK=%s\nNSDNS_ZONE=%s\nSLOWDNS_LISTEN=%s\nNSDNS_DEMUX_OK=%s\nSLOWDNS_DEMUX_OK=%s\nNSDNS_MATERIAL_FRESH=%s\nNSDNS_AUTH_COMPAT=%s\nENGINE=%s\nDARK_OK=%s\n' \
     "$NS_DOMAIN" "$PUB" "$NSDNS_POINTED" "$NSDNS_ACTIVE" "${NSDNS_CORE:-unknown}" \
     "${NSDNS_LISTEN:-0}" "${NSDNS_BACKEND_OK:-0}" "${NSDNS_ZONE:-0}" "${SLOWDNS_LISTEN:-1}" \
-    "${NSDNS_DEMUX_OK:-0}" "${NSDNS_DEMUX_OK:-0}" "${NSDNS_MATERIAL_FRESH:-0}" "${NSDNS_AUTH_COMPAT:-0}"
+    "${NSDNS_DEMUX_OK:-0}" "${NSDNS_DEMUX_OK:-0}" "${NSDNS_MATERIAL_FRESH:-0}" "${NSDNS_AUTH_COMPAT:-0}" \
+    "${ENGINE_NOW:-legacy}" "${DARK_OK:-0}"
 if [[ "$NSDNS_ACTIVE" != "1" || "$NSDNS_RULES_OK" != "1" || "$NSDNS_MUX_OK" != "1" || "${NSDNS_LISTEN:-0}" != "1" || "${NSDNS_BACKEND_OK:-0}" != "1" || "${NSDNS_UNIT_OK:-0}" != "1" || "${NSDNS_MATERIAL_OK:-0}" != "1" || "${SLOWDNS_LISTEN:-1}" != "1" || "${NSDNS_DEMUX_OK:-0}" != "1" ]]; then
     say "[GAGAL] NSDNS belum siap (service aktif=$NSDNS_ACTIVE, listening=${NSDNS_LISTEN:-0}, backend=${NSDNS_BACKEND_OK:-0}, unit=${NSDNS_UNIT_OK:-0}, material=${NSDNS_MATERIAL_OK:-0}, routing=$NSDNS_RULES_OK, demux=${NSDNS_DEMUX_OK:-0}, mux=$NSDNS_MUX_OK). Diagnostik journal/unit di atas; periksa juga journalctl -u slowdns-mux ns-dns-demux."
     exit 1

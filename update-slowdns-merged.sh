@@ -234,11 +234,17 @@ cp -a "$PAYLOAD/slowdns-merged/." /usr/local/lib/ns-tunneling/slowdns-merged/
 chmod 0755 /usr/local/lib/ns-tunneling/slowdns-merged/install-slowdns-merged
 chmod 0755 /usr/local/lib/ns-tunneling/slowdns-merged/dnstt-server-linux-amd64 \
            /usr/local/lib/ns-tunneling/slowdns-merged/dnstt-server-linux-arm64 \
+           /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-1ft-linux-amd64 \
+           /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-1ft-linux-arm64 \
+           /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-dark-linux-amd64 \
+           /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-dark-linux-arm64 \
            /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-hc
 chmod 0644 /usr/local/lib/ns-tunneling/slowdns-merged/SHA256SUMS \
            /usr/local/lib/ns-tunneling/slowdns-merged/BINARIES-README.txt \
            /usr/local/lib/ns-tunneling/slowdns-merged/cf-lib.sh \
            /usr/local/lib/ns-tunneling/slowdns-merged/slowdns.service \
+           /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-1ft.service \
+           /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-dark.service \
            /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-hc.service \
            /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-rules.service
 install -o root -g root -m 0750 /usr/local/lib/ns-tunneling/slowdns-merged/install-slowdns-merged /usr/local/sbin/ns-slowdns-setup

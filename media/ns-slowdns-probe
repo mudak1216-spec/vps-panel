@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ns-slowdns-probe (panel v81) - probe DNS NYATA SlowDNS + NSDNS.
+"""ns-slowdns-probe (panel v85) - probe DNS NYATA SlowDNS + NSDNS/Dark.
 
 v79 (19 Des 2026, ns-xmc7 + nsinject-9hyz): delegasi benar dan poll
 di bawah delegasi NOERROR, tetapi APEX delegasi NXDOMAIN (dnstt) /
@@ -26,8 +26,19 @@ ke dnstt -> NXDOMAIN. Probe v79 karena itu WAJIB, per mode:
 Poll frame valid = clientID 8 byte + opcode 0xe8 + 8 byte pad,
 base32 lowercase (format dnstt/NSDNS), clientID acak anti-cache.
 
+Engine nsinject v85 dibaca dari /etc/slowdns/engine (hanya
+"dark1f" persis = Dark VPN Only :5302, selain itu legacy NSDNS
+:15354, fail-closed). Saat dark1f domain nsinject diprobe sebagai
+DARK (backend :5302 poll TXT + apex demux + publik TXT) dan NSDNS
+:15354 dicek backend-saja untuk rollback; menu/probe menampilkan
+Dark VPN Only + pubkey /etc/slowdns/server.pub tanpa material.
+Saat legacy DARK dicek backend-saja (siap switch, tidak
+menggagalkan probe).
+
 Keluaran mesin (selalu di akhir, urutan tetap):
+  ENGINE=legacy|dark1f
   SLOWDNS_PROBE_OK=1|0
+  DARK_PROBE_OK=1|0
   NSDNS_PROBE_OK=1|0
   SLOWDNS_RULES_OK=1|0
   SLOWDNS_DEMUX_OK=1|0 (v81: demux listen :5353 + tuple apex/poll
@@ -44,6 +55,8 @@ NS_PROBE_NSDNS_DOMAIN, NS_PROBE_SLOWDNS_FILE, NS_PROBE_NSDNS_FILE,
 NS_PROBE_BACKEND_HOST, NS_PROBE_1FTUNNEL_PORT, NS_PROBE_HC_PORT,
 NS_PROBE_NSDNS_PORT,
 NS_PROBE_RESOLVERS (koma), NS_PROBE_TIMEOUT (detik),
+NS_PROBE_ENGINE, NS_PROBE_ENGINE_FILE, NS_PROBE_DARK_PORT,
+NS_PROBE_DARK_PUB_FILE,
 NS_PROBE_SKIP_PUBLIC=1, NS_PROBE_SKIP_RULES=1, NS_PROBE_APEX_PORT,
 NS_IPTABLES.
 Hanya stdlib python3; tidak ada kredensial yang dibaca/dikirim.
@@ -81,6 +94,51 @@ def read_domain(env_name, file_env, default_file):
     except OSError:
         pass
     return ""
+
+
+def read_engine():
+    direct = env("NS_PROBE_ENGINE").lower()
+    if direct:
+        return "dark1f" if direct == "dark1f" else "legacy"
+    path = env("NS_PROBE_ENGINE_FILE", "/etc/slowdns/engine")
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                name = line.strip().lower()
+                if name:
+                    return "dark1f" if name == "dark1f" else "legacy"
+    except OSError:
+        pass
+    return "legacy"
+
+
+def read_first_line(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                name = line.strip()
+                if name:
+                    return name
+    except OSError:
+        pass
+    return ""
+
+
+def backend_poll_ok(label, domain, backend_host, backend_port, poll_qtype,
+                    timeout):
+    """Poll backend-saja (tanpa publik): untuk DARK saat legacy dan
+    NSDNS rollback saat dark1f, domain yang sama tidak bisa diprobe
+    publik ke dua backend sekaligus."""
+    if not domain:
+        print("%s_PROBE_BACKEND=skipped (domain tidak terkonfigurasi)" % label)
+        return True
+    rcode, note = dns_query(backend_host, backend_port,
+                            nsdns_poll_qname(domain), poll_qtype, timeout)
+    ok = rcode == 0
+    print("%s_PROBE_BACKEND=%s:%d %s" % (
+        label, backend_host, backend_port,
+        ("ok rcode=" + note) if ok else ("FAIL " + note)))
+    return ok
 
 
 def build_query(qid, qname, qtype):
@@ -269,7 +327,7 @@ def probe_mode(label, domain, backend_host, backend_port, poll_qtype,
 
 
 def demux_tuple_check(backend_host, demux_port, slow_domain, nsdns_domain,
-                      timeout):
+                      timeout, nsinject_qtype=QTYPE_61):
     """v80: satu socket (satu tuple) ke demux: apex -> poll standar
     -> poll NSDNS -> apex. Semua terkonfigurasi wajib NOERROR."""
     if not slow_domain and not nsdns_domain:
@@ -285,8 +343,9 @@ def demux_tuple_check(backend_host, demux_port, slow_domain, nsdns_domain,
             plan += [("apex-slow", mixed_case(slow_domain), QTYPE_NS),
                      ("poll-slow", nsdns_poll_qname(slow_domain), QTYPE_TXT)]
         if nsdns_domain:
-            plan += [("poll-nsdns", nsdns_poll_qname(nsdns_domain), QTYPE_61),
-                     ("apex-nsdns", mixed_case(nsdns_domain), QTYPE_NS)]
+            plan += [("poll-nsinject", nsdns_poll_qname(nsdns_domain),
+                      nsinject_qtype),
+                     ("apex-nsinject", mixed_case(nsdns_domain), QTYPE_NS)]
         if slow_domain:
             plan += [("poll-slow-2", nsdns_poll_qname(slow_domain), QTYPE_TXT)]
         for name, qname, qtype in plan:
@@ -327,7 +386,7 @@ def check_rules(slowdns_domain, nsdns_domain):
         # v80: tepat satu tujuan DNAT demux :5353; DNAT langsung ke
         # backend lama (5354/15354/5300) = pinning, wajib tidak ada.
         ok = "DNAT" in chain and "127.0.0.1:5353" in chain
-        for old in ("127.0.0.1:5354", "127.0.0.1:15354", "127.0.0.1:5300", "127.0.0.1:5301"):
+        for old in ("127.0.0.1:5354", "127.0.0.1:15354", "127.0.0.1:5300", "127.0.0.1:5301", "127.0.0.1:5302"):
             if old in chain:
                 ok = False
     # Counter paket: bukti query benar-benar melewati chain (naik
@@ -356,6 +415,8 @@ def main():
     slow_port = int(env("NS_PROBE_1FTUNNEL_PORT", env("NS_PROBE_SLOWDNS_PORT", "5301")) or "5301")
     hc_port = int(env("NS_PROBE_HC_PORT", "5300") or "5300")
     nsdns_port = int(env("NS_PROBE_NSDNS_PORT", "15354") or "15354")
+    dark_port = int(env("NS_PROBE_DARK_PORT", "5302") or "5302")
+    engine = read_engine()
     apex_port = int(env("NS_PROBE_DEMUX_PORT", env("NS_PROBE_APEX_PORT", "5353")) or "5353")
     resolvers = [r.strip() for r in
                  env("NS_PROBE_RESOLVERS", "8.8.8.8,1.1.1.1").split(",")
@@ -377,11 +438,32 @@ def main():
     hc_ok, _ = probe_mode("SLOWDNS_HC", hc_domain, backend_host, hc_port,
                           QTYPE_61, apex_port, resolvers, timeout,
                           skip_public)
-    nsdns_ok, _ = probe_mode("NSDNS", nsdns_domain, backend_host, nsdns_port,
-                             QTYPE_61, apex_port, resolvers, timeout,
-                             skip_public)
+    print("ENGINE=%s" % engine)
+    if engine == "dark1f":
+        # Dark VPN Only: tampilkan NS + pubkey server.pub, TANPA material.
+        print("DARK_VPN_ONLY_NS=%s" % (nsdns_domain or "-"))
+        print("DARK_VPN_ONLY_PUBKEY=%s" % (
+            read_first_line(env("NS_PROBE_DARK_PUB_FILE",
+                                "/etc/slowdns/server.pub")) or "-"))
+        dark_ok, _ = probe_mode("DARK", nsdns_domain, backend_host,
+                                dark_port, QTYPE_TXT, apex_port, resolvers,
+                                timeout, skip_public)
+        # NSDNS :15354 tetap dicek backend-saja untuk rollback.
+        nsdns_ok = backend_poll_ok("NSDNS_ROLLBACK", nsdns_domain,
+                                   backend_host, nsdns_port, QTYPE_61,
+                                   timeout)
+        nsinject_qtype = QTYPE_TXT
+    else:
+        nsdns_ok, _ = probe_mode("NSDNS", nsdns_domain, backend_host,
+                                 nsdns_port, QTYPE_61, apex_port, resolvers,
+                                 timeout, skip_public)
+        # Dark siap-switch dicek backend-saja; kegagalan tidak
+        # menggagalkan jalur legacy yang sedang routing.
+        dark_ok = backend_poll_ok("DARK", nsdns_domain, backend_host,
+                                  dark_port, QTYPE_TXT, timeout)
+        nsinject_qtype = QTYPE_61
     demux_ok = demux_tuple_check(backend_host, apex_port, slow_domain,
-                                 nsdns_domain, timeout)
+                                 nsdns_domain, timeout, nsinject_qtype)
     # v81: demux listen eksplisit (socket UDP :5353 di /proc/net/udp),
     # bukan hanya tuple query yang kebetulan dijawab backend lain.
     if slow_domain or nsdns_domain:
@@ -405,12 +487,18 @@ def main():
         demux_ok = demux_ok and listen_ok
     rules_ok = check_rules(slow_domain, nsdns_domain)
 
+    print("ENGINE=%s" % engine)
     print("SLOWDNS_PROBE_OK=%d" % (1 if slow_ok else 0))
     print("SLOWDNS_HC_PROBE_OK=%d" % (1 if hc_ok else 0))
+    print("DARK_PROBE_OK=%d" % (1 if dark_ok else 0))
     print("NSDNS_PROBE_OK=%d" % (1 if nsdns_ok else 0))
     print("SLOWDNS_RULES_OK=%d" % (1 if rules_ok else 0))
     print("SLOWDNS_DEMUX_OK=%d" % (1 if demux_ok else 0))
-    return 0 if (slow_ok and hc_ok and nsdns_ok and rules_ok and demux_ok) else 1
+    # dark_ok wajib hanya saat dark1f (sedang routing); saat legacy
+    # ia informasi siap-switch dan tidak menggagalkan NSDNS.
+    dark_required = dark_ok if engine == "dark1f" else True
+    return 0 if (slow_ok and hc_ok and dark_required and nsdns_ok
+                 and rules_ok and demux_ok) else 1
 
 
 if __name__ == "__main__":

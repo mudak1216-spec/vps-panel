@@ -57,3 +57,21 @@ core/slowdns di repo Dark VPN (dnstt CC0 + fork slowdns-roodyzain
 ditolak. Kunci/pubkey /etc/slowdns/server.key, MTU 1232, port :5301,
 routing suffix, dan DNAT demux tidak berubah.
 SHA-256 amd64 f1899d5b..., arm64 be99cb51... (lihat SHA256SUMS).
+
+UPDATE v85 -- SlowDNS Dark VPN Only backend terpisah:
+Binary slowdns-dark-linux-amd64/arm64 adalah server Dark-only vc128
+yang diunggah Ns. Dipasang sebagai /usr/local/bin/slowdns-dark,
+service slowdns-dark.service, bind UDP :5302, domain nsinject dari
+/etc/nsdns/nsdomain, kunci /etc/slowdns/server.key (pubkey
+/etc/slowdns/server.pub), MTU 1232, upstream Dropbear 127.0.0.1:109
+bila listen selain itu mux 127.0.0.1:10053, env
+SLOWDNS_APP_LOCK=1 + SLOWDNS_APP_LOCK_MODE=dark (hanya Dark VPN).
+Engine default legacy: demux tetap mengarahkan suffix nsinject/NSDNS
+ke NSDNS :15354 sampai Ns switch eksplisit ke dark1f (menu SlowDNS
+opsi 22 atau `ns-slowdns-setup engine dark1f`) sesudah hash binary,
+service, listener :5302, dan app-lock dark terverifikasi. Saat
+dark1f demux mengarahkan suffix nsinject/NSDNS ke :5302; HC tetap
+:5300, 1FTunnel/Xray tetap :5301, NSDNS :15354 tetap jalan untuk
+rollback `ns-slowdns-setup engine legacy`.
+SHA-256 amd64 3b9d9bb0..., arm64 3598c1e1... (lihat SHA256SUMS).
+Catatan: paket binary ini tidak disertai source code di repo panel.

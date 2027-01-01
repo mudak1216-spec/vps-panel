@@ -1989,12 +1989,15 @@ print_install "Menyiapkan modul SlowDNS Server (merged v58.5)"
     fetch_file "slowdns-merged/dnstt-server-linux-arm64" "/usr/local/lib/ns-tunneling/slowdns-merged/dnstt-server-linux-arm64" || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
     fetch_file "slowdns-merged/slowdns-1ft-linux-amd64" "/usr/local/lib/ns-tunneling/slowdns-merged/slowdns-1ft-linux-amd64" || { echo -e "${R} Gagal menyiapkan payload SlowDNS 1FTunnel.${NC}"; return 1; }
     fetch_file "slowdns-merged/slowdns-1ft-linux-arm64" "/usr/local/lib/ns-tunneling/slowdns-merged/slowdns-1ft-linux-arm64" || { echo -e "${R} Gagal menyiapkan payload SlowDNS 1FTunnel.${NC}"; return 1; }
+    fetch_file "slowdns-merged/slowdns-dark-linux-amd64" "/usr/local/lib/ns-tunneling/slowdns-merged/slowdns-dark-linux-amd64" || { echo -e "${R} Gagal menyiapkan payload SlowDNS Dark VPN Only.${NC}"; return 1; }
+    fetch_file "slowdns-merged/slowdns-dark-linux-arm64" "/usr/local/lib/ns-tunneling/slowdns-merged/slowdns-dark-linux-arm64" || { echo -e "${R} Gagal menyiapkan payload SlowDNS Dark VPN Only.${NC}"; return 1; }
     fetch_file "slowdns-merged/slowdns-hc" "/usr/local/lib/ns-tunneling/slowdns-merged/slowdns-hc" || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
     fetch_file "slowdns-merged/SHA256SUMS" "/usr/local/lib/ns-tunneling/slowdns-merged/SHA256SUMS" || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
     fetch_file "slowdns-merged/BINARIES-README.txt" "/usr/local/lib/ns-tunneling/slowdns-merged/BINARIES-README.txt" || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
     fetch_file "slowdns-merged/cf-lib.sh" "/usr/local/lib/ns-tunneling/slowdns-merged/cf-lib.sh" || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
     fetch_file "slowdns-merged/slowdns.service" "/usr/local/lib/ns-tunneling/slowdns-merged/slowdns.service" || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
     fetch_file "slowdns-merged/slowdns-1ft.service" "/usr/local/lib/ns-tunneling/slowdns-merged/slowdns-1ft.service" || { echo -e "${R} Gagal menyiapkan payload SlowDNS 1FTunnel.${NC}"; return 1; }
+    fetch_file "slowdns-merged/slowdns-dark.service" "/usr/local/lib/ns-tunneling/slowdns-merged/slowdns-dark.service" || { echo -e "${R} Gagal menyiapkan payload SlowDNS Dark VPN Only.${NC}"; return 1; }
     fetch_file "slowdns-merged/slowdns-hc.service" "/usr/local/lib/ns-tunneling/slowdns-merged/slowdns-hc.service" || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
     fetch_file "slowdns-merged/slowdns-rules.service" "/usr/local/lib/ns-tunneling/slowdns-merged/slowdns-rules.service" || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
     fetch_file "slowdns-merged/ns-slowdns-rules-apply" "/usr/local/lib/ns-tunneling/slowdns-merged/ns-slowdns-rules-apply" || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
@@ -2002,8 +2005,8 @@ print_install "Menyiapkan modul SlowDNS Server (merged v58.5)"
     fetch_file "slowdns-merged/install-slowdns-merged" "/usr/local/sbin/ns-slowdns-setup" || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
     chown root:root /usr/local/sbin/ns-slowdns-setup || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
     chmod 0750 /usr/local/sbin/ns-slowdns-setup || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
-    chmod 0755 /usr/local/lib/ns-tunneling/slowdns-merged/dnstt-server-linux-amd64 /usr/local/lib/ns-tunneling/slowdns-merged/dnstt-server-linux-arm64 /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-1ft-linux-amd64 /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-1ft-linux-arm64 /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-hc /usr/local/lib/ns-tunneling/slowdns-merged/install-slowdns-merged /usr/local/lib/ns-tunneling/slowdns-merged/ns-slowdns-rules-apply || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
-    chmod 0644 /usr/local/lib/ns-tunneling/slowdns-merged/SHA256SUMS /usr/local/lib/ns-tunneling/slowdns-merged/BINARIES-README.txt /usr/local/lib/ns-tunneling/slowdns-merged/cf-lib.sh /usr/local/lib/ns-tunneling/slowdns-merged/slowdns.service /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-1ft.service /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-hc.service /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-rules.service || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
+    chmod 0755 /usr/local/lib/ns-tunneling/slowdns-merged/dnstt-server-linux-amd64 /usr/local/lib/ns-tunneling/slowdns-merged/dnstt-server-linux-arm64 /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-1ft-linux-amd64 /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-1ft-linux-arm64 /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-dark-linux-amd64 /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-dark-linux-arm64 /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-hc /usr/local/lib/ns-tunneling/slowdns-merged/install-slowdns-merged /usr/local/lib/ns-tunneling/slowdns-merged/ns-slowdns-rules-apply || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
+    chmod 0644 /usr/local/lib/ns-tunneling/slowdns-merged/SHA256SUMS /usr/local/lib/ns-tunneling/slowdns-merged/BINARIES-README.txt /usr/local/lib/ns-tunneling/slowdns-merged/cf-lib.sh /usr/local/lib/ns-tunneling/slowdns-merged/slowdns.service /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-1ft.service /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-dark.service /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-hc.service /usr/local/lib/ns-tunneling/slowdns-merged/slowdns-rules.service || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
     # Multiplexer (SSH/Xray) tetap dipakai -- upstream dnstt merged.
     install -d -o root -g root -m 0755 /usr/local/lib/ns-tunneling/slowdns || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
     fetch_file "slowdns/multiplexer.py" "/usr/local/lib/ns-tunneling/slowdns/multiplexer.py" || { echo -e "${R} Gagal menyiapkan payload SlowDNS merged.${NC}"; return 1; }
@@ -2051,6 +2054,15 @@ print_install "Menyiapkan modul SlowDNS Server (merged v58.5)"
     # supaya record NS NSDNS ikut dicek dan di-pointing.
     # v81: kegagalan NSDNS membatalkan instalasi (tidak ditelan).
     install_nsdns_now || return 1
+    # v85: domain nsinject baru ada sesudah NSDNS; pasang+verifikasi
+    # Dark VPN Only :5302 sekarang, TANPA switch (engine default
+    # legacy, NSDNS :15354 tetap routing sampai Ns switch eksplisit
+    # menu SlowDNS opsi 22 / ns-slowdns-setup engine dark1f).
+    if /usr/local/sbin/ns-slowdns-setup dark-verify; then
+        echo -e "${G} DARK_OK=1 (slowdns-dark :5302 app-lock dark terverifikasi, engine legacy)${NC}"
+    else
+        echo -e "${Y} DARK_OK=0 (Dark belum terverifikasi; engine legacy, NSDNS :15354 tetap routing)${NC}"
+    fi
     # Verifikasi delegasi NS: ketiga nama tunnel harus self-NS
     # (NS content = nama itu sendiri + A glue -> IP VPS, pola Klmpk
     # v2.9.1); NS NSDNS tetap menunjuk host VPS. Tanpa delegasi, query SlowDNS tidak
@@ -2958,7 +2970,7 @@ secs_to_human "$(($(date +%s) - ${start}))"
 hostnamectl set-hostname "$(cat /etc/xray/domain 2>/dev/null || echo ns-tunneling)" || true
 echo -e "${G} Script Successfully Installed"
 echo "Ringkasan service setelah instalasi:"
-for svc in ssh dropbear nginx haproxy xray hysteria-server ws ns-onering ns-tunneling-portal cron netfilter-persistent rc-local slowdns slowdns-1ft slowdns-hc slowdns-mux slowdns-rules nsdns ns-dns-demux ns-dnsfwd ns-dns53-split vmip vlip trip ssip hyip hyquota limitvmess limitvless limittrojan limitshadowsocks udp-mini-1 udp-mini-2 udp-mini-3 udp-custom openvpn-server@server-tcp openvpn-server@server-udp vnstat atd; do
+for svc in ssh dropbear nginx haproxy xray hysteria-server ws ns-onering ns-tunneling-portal cron netfilter-persistent rc-local slowdns slowdns-1ft slowdns-dark slowdns-hc slowdns-mux slowdns-rules nsdns ns-dns-demux ns-dnsfwd ns-dns53-split vmip vlip trip ssip hyip hyquota limitvmess limitvless limittrojan limitshadowsocks udp-mini-1 udp-mini-2 udp-mini-3 udp-custom openvpn-server@server-tcp openvpn-server@server-udp vnstat atd; do
     printf "  %-32s : " "$svc"
     systemctl is-active "$svc" 2>/dev/null || true
 done
@@ -2998,6 +3010,7 @@ verify_slowdns_before_reboot() {
     sleep 1
     [[ -x /usr/local/sbin/ns-dns53-apply ]] && /usr/local/sbin/ns-dns53-apply >/dev/null 2>&1 || true
     [[ -s /etc/slowdns/nsdomain || -f /etc/slowdns/merged ]] && systemctl restart slowdns slowdns-1ft >/dev/null 2>&1 || true
+    [[ -f /etc/systemd/system/slowdns-dark.service ]] && systemctl restart slowdns-dark >/dev/null 2>&1 || true
     [[ -s /etc/nsdns/nsdomain ]] && systemctl restart nsdns >/dev/null 2>&1 || true
     sleep 2
     [[ -x /usr/local/sbin/ns-slowdns-rules-apply ]] && /usr/local/sbin/ns-slowdns-rules-apply apply | tee /root/slowdns-rules.log

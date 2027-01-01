@@ -134,9 +134,15 @@ nsd_load() {
     [[ -z "$NSD_HC_PUB" ]] && NSD_HC_PUB="$(nsd_first_line /etc/slowdns-hc/server.pub)"
     NSD_NSDNS="$(nsd_first_line /etc/nsdns/nsdomain)"
     NSD_NSDNS_PUB="$(nsd_first_line /etc/nsdns/server.pub)"
+    # Engine nsinject v85: hanya "dark1f" persis = Dark VPN Only
+    # :5302 (pubkey /etc/slowdns/server.pub, tanpa material);
+    # selain itu legacy NSDNS :15354 (fail-closed).
+    NSD_ENGINE="legacy"
+    [[ "$(nsd_first_line /etc/slowdns/engine)" == "dark1f" ]] && NSD_ENGINE="dark1f"
     NSD_TUNNEL="${NSD_TUNNEL:-}"; NSD_HC="${NSD_HC:-}"; NSD_XRAY="${NSD_XRAY:-}"
     NSD_PUB="${NSD_PUB:-}"; NSD_HC_PUB="${NSD_HC_PUB:-}"; NSD_HOST="${NSD_HOST:-}"
     NSD_NSDNS="${NSD_NSDNS:-}"; NSD_NSDNS_PUB="${NSD_NSDNS_PUB:-}"
+    NSD_ENGINE="${NSD_ENGINE:-legacy}"
     # Peringatan NS kembar antar-mesin (konfigurasi lama/manual):
     # handshake akan nyasar karena server tidak bisa membedakan.
     NSD_NS_DUP=""
@@ -238,7 +244,12 @@ nsd_show_3path() {
     else
         [[ -n "$NSD_TUNNEL" ]] && { acct_kv "NS 1FTunnel" "$NSD_TUNNEL" "$CY"; acct_kv "PubKey" "${NSD_PUB:--}"; }
         [[ -n "$NSD_HC" ]] && { acct_kv "NS HTTP Custom" "$NSD_HC" "$CY"; acct_kv "PubKey HC" "${NSD_HC_PUB:--}"; }
-        [[ -n "${NSD_NSDNS:-}" ]] && { acct_kv "NS NS Inject" "$NSD_NSDNS" "$CY"; acct_kv "PubKey NSDNS" "${NSD_NSDNS_PUB:--}"; acct_kv "Tipe NSDNS" "HC"; [[ -r /opt/nsdns/client-material.json ]] && { echo "Material NSDNS (tempel ke aplikasi Dark VPN):"; cat /opt/nsdns/client-material.json; echo ""; }; }
+        if [[ -n "${NSD_NSDNS:-}" && "${NSD_ENGINE:-legacy}" == "dark1f" ]]; then
+            # Dark VPN Only: NS nsinject + pubkey server.pub, tanpa material.
+            acct_kv "NS Dark VPN Only" "$NSD_NSDNS" "$CY"; acct_kv "PubKey Dark VPN Only" "${NSD_PUB:--}"; acct_kv "Engine" "dark1f (slowdns-dark :5302, app-lock dark)"
+        elif [[ -n "${NSD_NSDNS:-}" ]]; then
+            acct_kv "NS NS Inject" "$NSD_NSDNS" "$CY"; acct_kv "PubKey NSDNS" "${NSD_NSDNS_PUB:--}"; acct_kv "Tipe NSDNS" "HC"; [[ -r /opt/nsdns/client-material.json ]] && { echo "Material NSDNS (tempel ke aplikasi Dark VPN):"; cat /opt/nsdns/client-material.json; echo ""; }
+        fi
         # NS Xray sengaja tidak ditampilkan di akun SSH/SlowDNS;
         # hanya tampil saat membuat akun Xray (primary=xray).
     fi

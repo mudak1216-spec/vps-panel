@@ -88,6 +88,9 @@ zone_of() { # nama lama/host -> zona (buang label host bersarang)
 }
 new_short_ns() { printf '%s.%s' "$(short_label)" "$(zone_of "$1")"; }
 svc_dot() { systemctl is-active --quiet "$1" 2>/dev/null && echo "aktif" || echo "MATI"; }
+# Engine nsinject v85: hanya "dark1f" persis = Dark VPN Only :5302;
+# selain itu legacy NSDNS :15354 (fail-closed).
+engine_current() { [[ "$(first_line /etc/slowdns/engine)" == "dark1f" ]] && echo "dark1f" || echo "legacy"; }
 
 show_info() {
     local host tun hc xray pub hpub
@@ -106,9 +109,15 @@ show_info() {
     ui_kv_plain "PubKey dnstt" "$pub"
     [[ -n "$hc" ]] && { ui_kv_plain "NS HC" "$hc"; ui_kv_plain "PubKey HC" "${hpub:-'-'}"; }
     [[ -n "$xray" ]] && ui_kv_plain "NS Xray" "$xray"
-    local nsdns npub
+    local nsdns npub engine
     nsdns="$(first_line /etc/nsdns/nsdomain)"; npub="$(first_line /etc/nsdns/server.pub)"
-    [[ -n "$nsdns" ]] && { ui_kv_plain "NS NSDNS" "$nsdns"; ui_kv_plain "PubKey NSDNS" "${npub:-'-'}"; }
+    engine="$(engine_current)"
+    ui_kv_plain "Engine nsinject" "$engine (legacy=NSDNS :15354, dark1f=Dark VPN Only :5302)"
+    if [[ -n "$nsdns" && "$engine" == "dark1f" ]]; then
+        ui_kv_plain "NS Dark VPN Only" "$nsdns"; ui_kv_plain "PubKey Dark VPN Only" "${pub:-'-'}"
+    elif [[ -n "$nsdns" ]]; then
+        ui_kv_plain "NS NSDNS" "$nsdns"; ui_kv_plain "PubKey NSDNS" "${npub:-'-'}"
+    fi
     ui_note "Setiap NS hanya untuk aplikasinya sendiri, jangan ditukar/dipakai bersama."
     echo ""
     ui_note "Isi di aplikasi 1FTunnel (>= 0.7.22), Metode koneksi SlowDNS:"
@@ -117,9 +126,14 @@ show_info() {
     ui_row "Resolver   : otomatis"
     ui_row "Tipe       : Otomatis"
     [[ -n "$hc" ]] && { echo ""; ui_note "Isi di HTTP Custom (mode SLOWDNS, Automatic):"; ui_row "NS         : $hc"; ui_row "Public key : ${hpub:-'-'}"; }
-    if [[ -n "$nsdns" ]]; then
+    if [[ -n "$nsdns" && "$engine" == "dark1f" ]]; then
+        echo ""; ui_note "Isi di Dark VPN (SlowDNS Dark VPN Only, tanpa material):"
+        ui_row "NS         : $nsdns"; ui_row "Public key : ${pub:-'-'}"
+        ui_note "Rollback: menu opsi 22 pilih legacy, atau ns-slowdns-setup engine legacy"
+    elif [[ -n "$nsdns" ]]; then
         echo ""; ui_note "Isi di NS Inject Pro / NS Tunnel Pro (SlowDNS HC, root sendiri):"
         ui_row "NS         : $nsdns"; ui_row "Public key : ${npub:-'-'}"; ui_row "Tipe       : HC"
+        ui_note "Dark VPN Only :5302 siap diverifikasi; switch: menu opsi 22 / ns-slowdns-setup engine dark1f"
     else
         echo ""; ui_note "NSDNS (SlowDNS sendiri) belum terpasang: pilih opsi 21."
     fi
@@ -138,8 +152,9 @@ _nsdns="$(first_line /etc/nsdns/nsdomain)"
 [[ -n "$_tun" ]] && ui_kv_plain "NS 1FTunnel" "$_tun"
 [[ -n "$_hc" ]] && ui_kv_plain "NS HC" "$_hc"
 [[ -n "$_xray" ]] && ui_kv_plain "NS Xray" "$_xray"
-[[ -n "$_nsdns" ]] && ui_kv_plain "NS NSDNS" "$_nsdns"
-ui_row "Service SlowDNS: $(svc_dot slowdns) | 1FT: $(svc_dot slowdns-1ft) | HC: $(svc_dot slowdns-hc) | Mux: $(svc_dot slowdns-mux) | NSDNS: $(svc_dot nsdns)"
+[[ -n "$_nsdns" ]] && ui_kv_plain "NS NSDNS/Dark" "$_nsdns"
+ui_kv_plain "Engine nsinject" "$(engine_current) (legacy=NSDNS :15354, dark1f=Dark VPN Only :5302)"
+ui_row "Service SlowDNS: $(svc_dot slowdns) | 1FT: $(svc_dot slowdns-1ft) | Dark: $(svc_dot slowdns-dark) | HC: $(svc_dot slowdns-hc) | Mux: $(svc_dot slowdns-mux) | NSDNS: $(svc_dot nsdns)"
 ui_end
 ui_item 1 "Create Slowdns Account"
 ui_item 2 "Trial Slowdns Account"
@@ -156,12 +171,13 @@ ui_item 12 "Pasang Domain (Cloudflare)"
 ui_item 13 "Info Koneksi SlowDNS"
 ui_item 14 "Status / Restart Service"
 ui_item 15 "Auto-Pointing DNS (Cloudflare)"
-ui_item 16 "Toggle App Lock (hanya 1FTunnel >= 0.7.22)"
+ui_item 16 "Toggle App Lock 1FTunnel (Dark :5302 tetap app-lock dark)"
 ui_item 17 "Lock Account Slowdns"
 ui_item 18 "Unlock Account Slowdns"
 ui_item 19 "Kill User Slowdns"
 ui_item 20 "Ganti Password Slowdns"
 ui_item 21 "Pasang/Update NSDNS (SlowDNS Sendiri) + Auto-Pointing"
+ui_item 22 "Toggle Engine nsinject (legacy NSDNS :15354 / dark1f Dark VPN Only :5302)"
 ui_item 0 "Back To Menu"
 ui_end
 printf '%b Select menu › %b' "$GN" "$NC"
@@ -239,7 +255,8 @@ case $opt in
     ;;
 14)
     clear
-    for svc in slowdns slowdns-hc slowdns-mux xray nsdns; do
+    ui_kv_plain "Engine nsinject" "$(engine_current) (legacy=NSDNS :15354, dark1f=Dark VPN Only :5302)"
+    for svc in slowdns slowdns-1ft slowdns-dark slowdns-hc slowdns-mux xray nsdns ns-dns-demux; do
         if systemctl is-active --quiet "$svc" 2>/dev/null; then
             ui_ok "$svc aktif"
         else
@@ -250,11 +267,12 @@ case $opt in
     ui_note "begin session terakhir (dnstt merged):"
     journalctl -u slowdns-1ft.service -n 200 --no-pager 2>/dev/null | grep "begin session" | tail -3 || echo "(belum ada sesi masuk)"
     echo ""
-    read -rp "Restart service SlowDNS (slowdns + slowdns-hc)? [y/N] " ans
+    read -rp "Restart service SlowDNS (slowdns + 1FT + Dark + HC)? [y/N] " ans
     if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
         systemctl restart slowdns.service slowdns-1ft.service slowdns-hc.service
+        [[ -f /etc/systemd/system/slowdns-dark.service ]] && systemctl restart slowdns-dark.service
         sleep 1
-        for svc in slowdns slowdns-hc; do
+        for svc in slowdns slowdns-1ft slowdns-dark slowdns-hc; do
             if systemctl is-active --quiet "$svc" 2>/dev/null; then ui_ok "$svc aktif"; else ui_err "$svc TIDAK aktif"; fi
         done
     fi
@@ -331,6 +349,34 @@ case $opt in
             NSDNS_RANDOMIZE=1 bash "$_inst"
         fi
     fi
+    echo ""
+    read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
+    exec m-slowdns
+    ;;
+22)
+    clear
+    ui_title "ENGINE NSINJECT"
+    ui_kv_plain "Engine saat ini" "$(engine_current)"
+    ui_note "legacy = suffix nsinject/NSDNS -> NSDNS :15354 (default/rollback)"
+    ui_note "dark1f = suffix nsinject/NSDNS -> slowdns-dark :5302 (Dark VPN Only, app-lock dark)"
+    ui_note "HC :5300 dan 1FTunnel/Xray :5301 tidak berubah. Switch dark1f hanya"
+    ui_note "jalan sesudah hash binary + service + listener :5302 + app-lock dark"
+    ui_note "terverifikasi; gagal = tetap legacy (fail-closed)."
+    echo ""
+    ui_item 1 "legacy (NSDNS :15354)"
+    ui_item 2 "dark1f (Dark VPN Only :5302)"
+    ui_item 0 "Batal"
+    printf '%b Pilih engine › %b' "$GN" "$NC"
+    read -r _engine_pick || _engine_pick=0
+    case "$_engine_pick" in
+        1)
+            ensure_helper && "$HELPER" engine legacy
+            ;;
+        2)
+            ensure_helper && "$HELPER" engine dark1f
+            ;;
+        *) ui_note "Dibatalkan; engine tetap $(engine_current)." ;;
+    esac
     echo ""
     read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
     exec m-slowdns

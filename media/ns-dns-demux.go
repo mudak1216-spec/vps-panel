@@ -20,7 +20,11 @@
 // SETIAP paket berdasarkan QNAME:
 //   - QNAME persis apex delegasi -> jawab NOERROR authoritative
 //     inline (NS/SOA asli, qtype lain NODATA), case-insensitive.
-//   - QNAME di bawah NS NSDNS terkonfigurasi -> NSDNS :15354.
+//   - QNAME di bawah NS NSDNS terkonfigurasi -> NSDNS :15354 saat
+//     engine legacy (default), atau slowdns-dark :5302 saat engine
+//     dark1f (Dark VPN Only, app-lock dark). Engine dibaca dari
+//     /etc/slowdns/engine tiap cache 2 dtk; file hilang/tidak valid
+//     = legacy (fail-closed, tidak pernah menebak dark1f).
 //   - QNAME di bawah NS 1FTunnel/Xray -> slowdns-1ft :5301
 //     (binary khusus 1FTunnel, app-lock aktif).
 //   - QNAME di bawah NS HC -> dnstt merged :5300 -> relay HC.
@@ -43,9 +47,11 @@
 // paket + batas pending.
 //
 // Env override pengujian: NS_DEMUX_PORT, NS_DEMUX_BIND (koma),
-// NS_DEMUX_SLOWDNS_PORT, NS_DEMUX_NSDNS_PORT, NS_DEMUX_DOMAIN_FILES
-// (koma), NS_DEMUX_HOST_FILE, NS_DEMUX_TIMEOUT_SEC,
-// NS_DEMUX_1FTUNNEL_PORT, NS_DEMUX_IDLE_MS, NS_DEMUX_MAX_PENDING.
+// NS_DEMUX_SLOWDNS_PORT, NS_DEMUX_NSDNS_PORT, NS_DEMUX_DARK_PORT,
+// NS_DEMUX_ENGINE (legacy|dark1f), NS_DEMUX_ENGINE_FILE,
+// NS_DEMUX_DOMAIN_FILES (koma), NS_DEMUX_HOST_FILE,
+// NS_DEMUX_TIMEOUT_SEC, NS_DEMUX_1FTUNNEL_PORT, NS_DEMUX_IDLE_MS,
+// NS_DEMUX_MAX_PENDING.
 // Tidak membaca kredensial/secret apa pun.
 package main
 
@@ -61,13 +67,15 @@ import (
 	"time"
 )
 
-const version = "ns-dns-demux v83 (1FTunnel backend terpisah :5301)"
+const version = "ns-dns-demux v85 (engine legacy NSDNS :15354 / dark1f Dark VPN Only :5302)"
 
 var (
 	port        = envInt("NS_DEMUX_PORT", 5353)
 	slowdnsPort = envInt("NS_DEMUX_SLOWDNS_PORT", 5300)
 	oneFtPort   = envInt("NS_DEMUX_1FTUNNEL_PORT", 5301)
 	nsdnsPort   = envInt("NS_DEMUX_NSDNS_PORT", 15354)
+	darkPort    = envInt("NS_DEMUX_DARK_PORT", 5302)
+	engineFile  = envStr("NS_DEMUX_ENGINE_FILE", "/etc/slowdns/engine")
 	timeoutSec  = envInt("NS_DEMUX_TIMEOUT_SEC", 60)
 	idleMs      = envInt("NS_DEMUX_IDLE_MS", 250)
 	maxPending  = envInt("NS_DEMUX_MAX_PENDING", 16384)
@@ -85,6 +93,7 @@ var (
 	statSlow    atomic.Uint64
 	statOneFt   atomic.Uint64
 	statNSDNS   atomic.Uint64
+	statDark    atomic.Uint64
 	statDrop    atomic.Uint64
 	statTimeout atomic.Uint64
 	pending     atomic.Int64
@@ -122,10 +131,11 @@ type apexRoute struct {
 }
 
 var (
-	apexMu     sync.Mutex
-	apexCache  []apexRoute
-	apexLoaded time.Time
-	hostCache  string
+	apexMu      sync.Mutex
+	apexCache   []apexRoute
+	apexLoaded  time.Time
+	hostCache   string
+	engineCache string
 )
 
 func readNameFile(path string) string {
@@ -141,9 +151,28 @@ func readNameFile(path string) string {
 	return ""
 }
 
-func roleOfFile(path string) (string, int) {
+// currentEngineLocked: hanya nilai persis "dark1f" yang mengaktifkan
+// Dark VPN Only; kosong/hilang/tidak valid = legacy (fail-closed).
+// Override env NS_DEMUX_ENGINE hanya untuk pengujian.
+func currentEngineLocked() string {
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("NS_DEMUX_ENGINE"))); v != "" {
+		if v == "dark1f" {
+			return "dark1f"
+		}
+		return "legacy"
+	}
+	if readNameFile(engineFile) == "dark1f" {
+		return "dark1f"
+	}
+	return "legacy"
+}
+
+func roleOfFile(path, engine string) (string, int) {
 	switch {
 	case strings.Contains(path, "nsdns"):
+		if engine == "dark1f" {
+			return "dark", darkPort
+		}
 		return "nsdns", nsdnsPort
 	case strings.Contains(path, "hc-domain"):
 		return "hc", slowdnsPort
@@ -154,25 +183,26 @@ func roleOfFile(path string) (string, int) {
 	}
 }
 
-func apexDomains() ([]apexRoute, string) {
+func apexDomains() ([]apexRoute, string, string) {
 	apexMu.Lock()
 	defer apexMu.Unlock()
 	if time.Since(apexLoaded) < 2*time.Second && apexCache != nil {
-		return apexCache, hostCache
+		return apexCache, hostCache, engineCache
 	}
+	engine := currentEngineLocked()
 	var out []apexRoute
 	for _, f := range domainFiles {
 		name := readNameFile(f)
 		if name == "" {
 			continue
 		}
-		role, backend := roleOfFile(f)
+		role, backend := roleOfFile(f, engine)
 		// Nama sama untuk dua peran SENGAJA dipertahankan dua-duanya:
 		// route() mendeteksinya sebagai ambigu, bukan memilih diam-diam.
 		out = append(out, apexRoute{name: name, role: role, backend: backend})
 	}
-	apexCache, hostCache, apexLoaded = out, readNameFile(hostFile), time.Now()
-	return apexCache, hostCache
+	apexCache, hostCache, engineCache, apexLoaded = out, readNameFile(hostFile), engine, time.Now()
+	return apexCache, hostCache, engineCache
 }
 
 func validHostname(name string) bool {
@@ -347,7 +377,7 @@ func buildApexResponse(msg []byte, q *question, apex, host string) []byte {
 // backendPort: 0 = jawab apex inline, -1 = ambigu (buang).
 func route(q *question) (backend int, apex string) {
 	qname := strings.ToLower(strings.Join(q.labels, "."))
-	apexes, _ := apexDomains()
+	apexes, _, engine := apexDomains()
 	for _, a := range apexes {
 		if qname == a.name {
 			return 0, a.name
@@ -378,9 +408,13 @@ func route(q *question) (backend int, apex string) {
 		}
 		return backend, ""
 	}
-	// Nama belum terkonfigurasi: fallback lama saja.
+	// Nama belum terkonfigurasi: fallback label nsinject- mengikuti
+	// engine (legacy NSDNS :15354, dark1f Dark VPN Only :5302).
 	for _, label := range q.labels {
 		if strings.HasPrefix(strings.ToLower(label), "nsinject-") {
+			if engine == "dark1f" {
+				return darkPort, ""
+			}
 			return nsdnsPort, ""
 		}
 	}
@@ -399,12 +433,14 @@ func handle(reply func([]byte), msg []byte) {
 		return // NS sama untuk dua mesin: tidak ditebak
 	}
 	if backend == 0 {
-		_, host := apexDomains()
+		_, host, _ := apexDomains()
 		statApex.Add(1)
 		reply(buildApexResponse(msg, q, apex, host))
 		return
 	}
-	if backend == nsdnsPort {
+	if backend == darkPort {
+		statDark.Add(1)
+	} else if backend == nsdnsPort {
 		statNSDNS.Add(1)
 	} else if backend == oneFtPort {
 		statOneFt.Add(1)
@@ -479,13 +515,13 @@ func serve(bind string) {
 	}
 	srv.SetReadBuffer(4 << 20)
 	srv.SetWriteBuffer(4 << 20)
-	apexes, _ := apexDomains()
+	apexes, _, engine := apexDomains()
 	var routes []string
 	for _, a := range apexes {
 		routes = append(routes, a.role+"="+a.name)
 	}
-	fmt.Printf("ns-dns-demux listening on %s:%d routes=%s slowdns=127.0.0.1:%d 1ftunnel=127.0.0.1:%d nsdns=127.0.0.1:%d\n",
-		bind, port, strings.Join(routes, ","), slowdnsPort, oneFtPort, nsdnsPort)
+	fmt.Printf("ns-dns-demux listening on %s:%d engine=%s routes=%s slowdns=127.0.0.1:%d 1ftunnel=127.0.0.1:%d nsdns=127.0.0.1:%d dark=127.0.0.1:%d\n",
+		bind, port, engine, strings.Join(routes, ","), slowdnsPort, oneFtPort, nsdnsPort, darkPort)
 	buf := make([]byte, 65535)
 	for {
 		n, addr, err := srv.ReadFromUDP(buf)
@@ -512,9 +548,9 @@ func main() {
 	go func() {
 		t := time.NewTicker(300 * time.Second)
 		for range t.C {
-			if statApex.Load()+statSlow.Load()+statNSDNS.Load() > 0 {
-				fmt.Printf("ns-dns-demux stats apex=%d slowdns=%d 1ftunnel=%d nsdns=%d ambigu=%d drop=%d timeout=%d pending=%d\n",
-					statApex.Load(), statSlow.Load(), statOneFt.Load(), statNSDNS.Load(), statAmbig.Load(),
+			if statApex.Load()+statSlow.Load()+statNSDNS.Load()+statDark.Load() > 0 {
+				fmt.Printf("ns-dns-demux stats apex=%d slowdns=%d 1ftunnel=%d nsdns=%d dark=%d ambigu=%d drop=%d timeout=%d pending=%d\n",
+					statApex.Load(), statSlow.Load(), statOneFt.Load(), statNSDNS.Load(), statDark.Load(), statAmbig.Load(),
 					statDrop.Load(), statTimeout.Load(), pending.Load())
 			}
 		}

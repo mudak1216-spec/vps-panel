@@ -36,9 +36,19 @@
 #   (setup.sh yang membaca kontrak NS Installer /root/ns-installer-domains
 #   dan stdin, lalu mengekspor env ini -- lihat MERGE_NOTES.md).
 #
+# Engine nsinject (v85): /etc/slowdns/engine = legacy|dark1f.
+#   legacy (default, fail-closed): suffix nsinject/NSDNS -> NSDNS :15354.
+#   dark1f: suffix nsinject/NSDNS -> slowdns-dark :5302 (Dark VPN Only,
+#   app-lock dark). Instance Dark selalu dipasang+diverifikasi saat
+#   domain nsinject ada, tetapi routing TIDAK pindah sampai switch
+#   eksplisit `engine dark1f` sesudah hash/service/listener/app-lock
+#   terverifikasi. HC :5300 dan 1FTunnel/Xray :5301 tidak berubah.
+#
 # Sub-perintah:
 #   install [tunnel [hc [xray]]]  pasang/upgrade SlowDNS merged (default)
 #   render-units                  render ulang unit dari file domain
+#   engine [legacy|dark1f|status] switch/cek engine nsinject
+#   dark-verify                   pasang+verifikasi Dark :5302 (tanpa switch)
 #   auto-point [--offer]          pointing DNS 4 domain ke Host (Cloudflare)
 #   status                        ringkasan service + domain + pubkey
 #   help
@@ -78,10 +88,14 @@ HC_KEY_FILE="$HC_DIR/server.key"         # kunci HC relay (terpisah)
 HC_PUB_FILE="$HC_DIR/server.pub"
 BIN_DNSTT="/usr/local/bin/dnstt-slowdns"
 BIN_1FT="/usr/local/bin/slowdns-1ft"
+BIN_DARK="/usr/local/bin/slowdns-dark"
 BIN_HC="/usr/local/bin/slowdns-hc"
 UNIT_DNSTT="/etc/systemd/system/slowdns.service"
 UNIT_1FT="/etc/systemd/system/slowdns-1ft.service"
+UNIT_DARK="/etc/systemd/system/slowdns-dark.service"
 UNIT_HC="/etc/systemd/system/slowdns-hc.service"
+ENGINE_FILE="$SLOWDNS_DIR/engine"
+NSINJECT_FILE="/etc/nsdns/nsdomain"
 UNIT_RULES="/etc/systemd/system/slowdns-rules.service"
 RULES_APPLY="/usr/local/sbin/ns-slowdns-rules-apply"
 MUX_UNIT="/etc/systemd/system/slowdns-mux.service"
@@ -192,6 +206,101 @@ dom_host()   { read_first_line "$HOST_FILE"; }
 pub_dnstt()  { read_first_line "$PUB_FILE"; }
 pub_hc()     { read_first_line "$HC_PUB_FILE"; }
 
+# --- Engine nsinject legacy|dark1f (v85, fail-closed) ----------------------
+# Hanya nilai persis "dark1f" yang mengaktifkan Dark VPN Only.
+# File hilang/kosong/tidak valid = legacy (NSDNS :15354).
+engine_current() {
+    if [[ "$(read_first_line "$ENGINE_FILE")" == "dark1f" ]]; then
+        printf 'dark1f'
+    else
+        printf 'legacy'
+    fi
+}
+engine_write() { # $1=legacy|dark1f ; atomik tmp+mv
+    local want="$1" tmp
+    [[ "$want" == "legacy" || "$want" == "dark1f" ]] || return 1
+    mkdir -p "$SLOWDNS_DIR" || return 1
+    tmp="$(mktemp "$SLOWDNS_DIR/.engine.XXXXXX")" || return 1
+    if printf '%s\n' "$want" > "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$ENGINE_FILE"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+# Default legacy ditulis eksplisit bila file belum valid, supaya
+# keadaan routing selalu terbaca jelas (tidak menebak dari ketiadaan).
+ensure_engine_default() {
+    local cur
+    cur="$(read_first_line "$ENGINE_FILE")"
+    if [[ "$cur" != "legacy" && "$cur" != "dark1f" ]]; then
+        engine_write legacy || fail "Gagal menulis $ENGINE_FILE (default legacy)."
+        say "Engine nsinject: legacy (default fail-closed, NSDNS :15354)."
+    fi
+}
+dark_arch_name() {
+    case "$(uname -m)" in
+        x86_64|amd64) printf 'slowdns-dark-linux-amd64' ;;
+        aarch64|arm64) printf 'slowdns-dark-linux-arm64' ;;
+        *) return 1 ;;
+    esac
+}
+# Hash payload Dark wajib cocok SHA256SUMS sebelum deploy/switch.
+# Gagal = engine dipaksa legacy dulu (fail-closed), lalu return 1.
+verify_dark_payload() {
+    local bin_dark sums_out
+    bin_dark="$(dark_arch_name)" || { warn "Arsitektur $(uname -m) tidak punya binary slowdns-dark."; return 1; }
+    if [[ ! -f "$LIB_DIR/$bin_dark" || ! -f "$LIB_DIR/SHA256SUMS" ]]; then
+        warn "Payload $bin_dark / SHA256SUMS tidak ada di $LIB_DIR."
+        engine_write legacy || true
+        return 1
+    fi
+    sums_out="$(cd "$LIB_DIR" && sha256sum -c SHA256SUMS 2>&1 || true)"
+    if ! grep -q "^slowdns-dark-linux-amd64: OK$" <<<"$sums_out" \
+        || ! grep -q "^slowdns-dark-linux-arm64: OK$" <<<"$sums_out"; then
+        warn "Verifikasi sha256 slowdns-dark GAGAL. Jangan pakai binary ini; engine dipaksa legacy."
+        engine_write legacy || true
+        return 1
+    fi
+    return 0
+}
+# Verifikasi instance Dark yang terpasang: unit env app-lock dark,
+# domain nsinject + kunci + MTU 1232 + upstream di ExecStart, service
+# aktif, listener :5302, hash binary terpasang = payload, dan baris
+# journal 'app-lock mode=dark' (bila journalctl ada). Tanpa ini
+# DARK_OK=0 dan switch dark1f ditolak.
+verify_dark_instance() {
+    local dom bin_dark want_hash got_hash i
+    dom="$(dom_nsdns)"
+    [[ -n "$dom" && "${dom%%.*}" == nsinject-* ]] || return 1
+    [[ -s "$KEY_FILE" && -s "$PUB_FILE" ]] || return 1
+    [[ "$(pub_dnstt)" =~ ^[0-9a-fA-F]{64}$ ]] || return 1
+    [[ -f "$UNIT_DARK" && -x "$BIN_DARK" ]] || return 1
+    grep -q '^Environment=SLOWDNS_APP_LOCK=1$' "$UNIT_DARK" || return 1
+    grep -q '^Environment=SLOWDNS_APP_LOCK_MODE=dark$' "$UNIT_DARK" || return 1
+    grep -qF -- "-udp :5302" "$UNIT_DARK" || return 1
+    grep -qF -- "-privkey-file /etc/slowdns/server.key" "$UNIT_DARK" || return 1
+    grep -qF -- "-mtu 1232" "$UNIT_DARK" || return 1
+    grep -qF -- " $dom " "$UNIT_DARK" || return 1
+    grep -qE '127\.0\.0\.1:(109|10053)$' "$UNIT_DARK" || return 1
+    bin_dark="$(dark_arch_name)" || return 1
+    want_hash="$(awk -v f="$bin_dark" '$2 == f {print $1}' "$LIB_DIR/SHA256SUMS" 2>/dev/null | head -n1)"
+    got_hash="$(sha256sum "$BIN_DARK" 2>/dev/null | awk '{print $1}')"
+    [[ -n "$want_hash" && "$got_hash" == "$want_hash" ]] || return 1
+    systemctl is-active --quiet slowdns-dark.service || return 1
+    ss -H -uln "sport = :5302" 2>/dev/null | grep -q . || return 1
+    if command -v journalctl >/dev/null 2>&1; then
+        for i in 1 2 3 4 5; do
+            if journalctl -u slowdns-dark.service -n 50 --no-pager 2>/dev/null \
+                | grep -qF 'app-lock mode=dark'; then
+                return 0
+            fi
+            sleep 1
+        done
+        return 1
+    fi
+    return 0
+}
+
 write_domain_files() { # $1=host $2=tunnel $3=hc $4=xray
     local host="$1" tun="$2" hc="$3" xray="$4"
     mkdir -p "$SLOWDNS_DIR" /etc/xray /root
@@ -287,6 +396,7 @@ render_units() {
     for t in slowdns.service slowdns-1ft.service slowdns-hc.service slowdns-rules.service; do
         [[ -f "$LIB_DIR/$t" ]] || fail "Template unit $t tidak ditemukan di $LIB_DIR."
     done
+    ensure_engine_default
     # Upstream 1FTunnel resmi: SSH langsung. Dropbear :109 bila listen,
     # selain itu fallback mux panel :10053 (HC/NSDNS tetap lewat mux).
     local ssh_upstream="127.0.0.1:10053"
@@ -317,6 +427,32 @@ render_units() {
         && fail 'Template slowdns-hc.service masih berisi placeholder sesudah substitusi.'
     install -o root -g root -m 0644 /tmp/slowdns-hc.service.tmp "$UNIT_HC"
     rm -f /tmp/slowdns-hc.service.tmp
+    # Dark VPN Only :5302 (v85): domain nsinject dari /etc/nsdns/nsdomain,
+    # kunci /etc/slowdns/server.key, MTU 1232, upstream sama dengan
+    # 1FTunnel (Dropbear :109 bila listen, selain itu mux :10053).
+    # Domain belum ada/bukan nsinject- = unit tidak dirender dan engine
+    # dipaksa legacy (fresh install: NSDNS dipasang sesudah merged,
+    # dark-verify/engine dark1f merender ulang sesudahnya).
+    local nsinject_dom
+    nsinject_dom="$(dom_nsdns)"
+    if [[ -n "$nsinject_dom" && "${nsinject_dom%%.*}" == nsinject-* ]] && valid_domain "$nsinject_dom"; then
+        [[ -f "$LIB_DIR/slowdns-dark.service" ]] \
+            || { engine_write legacy || true; fail "Template unit slowdns-dark.service tidak ditemukan di $LIB_DIR; engine dipaksa legacy."; }
+        sed -e "s/__NSINJECT_DOMAIN__/${nsinject_dom}/g" \
+            -e "s/__SSH_UPSTREAM__/${ssh_upstream}/g" \
+            "$LIB_DIR/slowdns-dark.service" > /tmp/slowdns-dark.service.tmp
+        grep -q '__[A-Z_]*__' /tmp/slowdns-dark.service.tmp \
+            && { engine_write legacy || true; fail 'Template slowdns-dark.service masih berisi placeholder sesudah substitusi; engine dipaksa legacy.'; }
+        install -o root -g root -m 0644 /tmp/slowdns-dark.service.tmp "$UNIT_DARK"
+        rm -f /tmp/slowdns-dark.service.tmp
+        say "Unit slowdns-dark dirender: $nsinject_dom -> :5302 (app-lock dark, upstream $ssh_upstream, engine=$(engine_current))."
+    else
+        if [[ "$(engine_current)" == "dark1f" ]]; then
+            engine_write legacy || true
+            warn "Domain nsinject tidak valid/kosong ($NSINJECT_FILE); engine dipaksa legacy (NSDNS :15354)."
+        fi
+        say "DARK_OK=0 (domain nsinject belum ada di $NSINJECT_FILE; unit slowdns-dark belum dirender, engine=legacy)"
+    fi
     install -o root -g root -m 0644 "$LIB_DIR/slowdns-rules.service" "$UNIT_RULES"
     install -o root -g root -m 0755 "$LIB_DIR/ns-slowdns-rules-apply" "$RULES_APPLY"
     # v76: probe nyata bila payload media tersedia di pohon panel/stage.
@@ -395,15 +531,26 @@ print_info() {
     local host tun hc xray pub hpub
     host="$(dom_host)"; tun="$(dom_tunnel)"; hc="$(dom_hc)"; xray="$(dom_xray)"
     pub="$(pub_dnstt)"; hpub="$(pub_hc)"
+    local engine; engine="$(engine_current)"
     say ''
-    say 'SELESAI -- SlowDNS aktif (1FTunnel :5301 terpisah, HC merged :5300, NSDNS :15354).'
+    say "SELESAI -- SlowDNS aktif (1FTunnel :5301 terpisah, HC merged :5300, engine nsinject=$engine)."
+    say "  Engine        : $engine ($ENGINE_FILE; legacy=NSDNS :15354, dark1f=Dark VPN Only :5302)"
     say "  Host VPS      : $host"
     say "  NS 1FTunnel   : $tun  -> slowdns-1ft :5301 (app-lock aktif) -> SSH langsung (Dropbear 127.0.0.1:109 bila listen, selain itu mux 127.0.0.1:10053)"
     say "  NS HC         : $hc  -> relay HC (127.0.0.1:15353)"
     say "  NS Xray       : $xray  -> slowdns-1ft :5301 -> Xray WS (127.0.0.1:10001-10003)"
-    [[ -n "$(dom_nsdns)" ]] && say "  NS NSDNS      : $(dom_nsdns)  -> NSDNS HC (127.0.0.1:10053, UDP :15354)"
+    if [[ "$engine" == "dark1f" && -n "$(dom_nsdns)" ]]; then
+        say "  NS Dark VPN Only: $(dom_nsdns)  -> slowdns-dark :5302 (app-lock dark)"
+    elif [[ -n "$(dom_nsdns)" ]]; then
+        say "  NS NSDNS      : $(dom_nsdns)  -> NSDNS HC (127.0.0.1:10053, UDP :15354)"
+        say "  NS Dark (siap): $(dom_nsdns)  -> slowdns-dark :5302 belum routing (engine legacy)"
+    fi
     say "  PubKey dnstt  : $pub"
-    [[ -n "$(pub_nsdns)" ]] && say "  PubKey NSDNS  : $(pub_nsdns)"
+    if [[ "$engine" == "dark1f" ]]; then
+        say "  PubKey Dark VPN Only: $pub"
+    elif [[ -n "$(pub_nsdns)" ]]; then
+        say "  PubKey NSDNS  : $(pub_nsdns)"
+    fi
     say "  PubKey HC     : $hpub"
     say "  Dispatcher    : ns-dns-demux :5353 (satu DNAT :53 -> 127.0.0.1:5353, routing per suffix NS)"
     say '  PENTING       : NS terpisah per aplikasi, JANGAN ditukar/dipakai bersama.'
@@ -429,6 +576,17 @@ print_info() {
     say "  NS         : $hc"
     say "  Public key : $hpub"
     say ''
+    if [[ "$engine" == "dark1f" && -n "$(dom_nsdns)" ]]; then
+        say ''
+        say 'Isi di Dark VPN (SlowDNS Dark VPN Only, tanpa material):'
+        say "  NS         : $(dom_nsdns)"
+        say "  Public key : $pub"
+        say '  Rollback   : ns-slowdns-setup engine legacy (kembali NSDNS :15354)'
+    elif [[ -n "$(dom_nsdns)" ]]; then
+        say ''
+        say 'Dark VPN Only belum routing (engine legacy). Switch eksplisit sesudah verifikasi:'
+        say '  menu SlowDNS opsi 22, atau: ns-slowdns-setup engine dark1f'
+    fi
     say 'Akun (buat/trial/hapus/perpanjang) tetap lewat menu [05] SLOWDNS MENU.'
 }
 
@@ -465,15 +623,16 @@ do_install() {
 
     # Verifikasi hash binary SEBELUM deploy (tangkap output dulu baru grep
     # -- pola "sha256sum -c | grep -q" + pipefail bisa gagal palsu SIGPIPE).
-    local arch bin_name bin_1ft sums_out
+    local arch bin_name bin_1ft bin_dark sums_out
     arch="$(uname -m)"
     case "$arch" in
-        x86_64)  bin_name="dnstt-server-linux-amd64"; bin_1ft="slowdns-1ft-linux-amd64" ;;
-        aarch64) bin_name="dnstt-server-linux-arm64"; bin_1ft="slowdns-1ft-linux-arm64" ;;
+        x86_64)  bin_name="dnstt-server-linux-amd64"; bin_1ft="slowdns-1ft-linux-amd64"; bin_dark="slowdns-dark-linux-amd64" ;;
+        aarch64) bin_name="dnstt-server-linux-arm64"; bin_1ft="slowdns-1ft-linux-arm64"; bin_dark="slowdns-dark-linux-arm64" ;;
         *) fail "Arsitektur $arch tidak didukung (hanya x86_64 / aarch64)." ;;
     esac
     [[ -f "$LIB_DIR/$bin_name" ]] || fail "Binary $bin_name tidak ada di $LIB_DIR."
     [[ -f "$LIB_DIR/$bin_1ft" ]] || fail "Binary $bin_1ft tidak ada di $LIB_DIR."
+    [[ -f "$LIB_DIR/$bin_dark" ]] || { engine_write legacy || true; fail "Binary $bin_dark tidak ada di $LIB_DIR; engine dipaksa legacy."; }
     [[ -f "$LIB_DIR/SHA256SUMS" ]] || fail "SHA256SUMS tidak ada di $LIB_DIR."
     [[ -f "$LIB_DIR/slowdns-hc" ]] || fail "Binary slowdns-hc tidak ada di $LIB_DIR."
     sums_out="$(cd "$LIB_DIR" && sha256sum -c SHA256SUMS 2>&1 || true)"
@@ -483,12 +642,18 @@ do_install() {
         || fail "Verifikasi sha256 $bin_1ft GAGAL. Jangan pakai binary ini."
     echo "$sums_out" | grep -q "^slowdns-hc: OK$" \
         || fail "Verifikasi sha256 slowdns-hc GAGAL. Jangan pakai binary ini."
-    say "sha256 $bin_name + $bin_1ft + slowdns-hc OK."
+    if ! grep -q "^slowdns-dark-linux-amd64: OK$" <<<"$sums_out" \
+        || ! grep -q "^slowdns-dark-linux-arm64: OK$" <<<"$sums_out"; then
+        engine_write legacy || true
+        fail "Verifikasi sha256 slowdns-dark GAGAL. Jangan pakai binary ini; engine dipaksa legacy."
+    fi
+    say "sha256 $bin_name + $bin_1ft + $bin_dark + slowdns-hc OK."
 
     # Deploy binary (nama baru dnstt-slowdns -- jangan tertukar dengan
     # dnstt lama /etc/slowdns/dnstt-server atau dnstt-1ftunnel).
     install -o root -g root -m 0755 "$LIB_DIR/$bin_name" "$BIN_DNSTT"
     install -o root -g root -m 0755 "$LIB_DIR/$bin_1ft" "$BIN_1FT"
+    install -o root -g root -m 0755 "$LIB_DIR/$bin_dark" "$BIN_DARK"
     install -o root -g root -m 0755 "$LIB_DIR/slowdns-hc" "$BIN_HC"
     # Smoke test: kedua binary bisa -gen-key.
     local wd
@@ -497,6 +662,8 @@ do_install() {
         || { rm -rf -- "$wd"; fail 'Smoke test dnstt-slowdns -gen-key gagal.'; }
     (cd "$wd" && "$BIN_1FT" -gen-key -privkey-file k1ft -pubkey-file p1ft) >/dev/null 2>&1 \
         || { rm -rf -- "$wd"; fail 'Smoke test slowdns-1ft -gen-key gagal.'; }
+    (cd "$wd" && "$BIN_DARK" -gen-key -privkey-file kdark -pubkey-file pdark) >/dev/null 2>&1 \
+        || { rm -rf -- "$wd"; engine_write legacy || true; fail 'Smoke test slowdns-dark -gen-key gagal; engine dipaksa legacy.'; }
     (cd "$wd" && "$BIN_HC" -gen-key -privkey-file k2 -pubkey-file p2) >/dev/null 2>&1 \
         || { rm -rf -- "$wd"; fail 'Smoke test slowdns-hc -gen-key gagal.'; }
     rm -rf -- "$wd"
@@ -504,6 +671,7 @@ do_install() {
     ensure_dnstt_key
     ensure_hc_key
     write_domain_files "$host" "$tun" "$hc" "$xray"
+    ensure_engine_default
     render_units
 
     # Matikan jalur lama bila masih jalan (supaya :53/:5300 bebas). File
@@ -538,6 +706,27 @@ do_install() {
     systemctl enable slowdns-hc.service >/dev/null 2>&1 || true
     systemctl restart slowdns-hc.service || fail 'slowdns-hc gagal start; periksa journalctl -u slowdns-hc.service.'
     wait_listen 15353 "127.0.0.1:15353" || fail 'slowdns-hc tidak mendengarkan di 127.0.0.1:15353.'
+    say 'HC_OK=1 (dnstt merged :5300 + relay HC 127.0.0.1:15353 listen)'
+    say 'ONEFT_OK=1 (slowdns-1ft :5301 listen, app-lock aktif)'
+    # Dark instance: dipasang+diverifikasi TANPA mengubah routing.
+    # Engine tetap apa adanya (default legacy); switch hanya lewat
+    # `engine dark1f`. Domain nsinject belum ada (fresh) = lewati.
+    if [[ -f "$UNIT_DARK" ]]; then
+        systemctl enable slowdns-dark.service >/dev/null 2>&1 || true
+        if ! systemctl restart slowdns-dark.service; then
+            engine_write legacy || true
+            say 'DARK_OK=0 (slowdns-dark gagal start; engine dipaksa legacy, NSDNS :15354 tetap routing)'
+            fail 'SlowDNS Dark VPN Only gagal start; periksa journalctl -u slowdns-dark.service.'
+        fi
+        if ! wait_listen 5302 '\(\*\|0\.0\.0\.0\):5302' || ! verify_dark_instance; then
+            engine_write legacy || true
+            say 'DARK_OK=0 (slowdns-dark belum terverifikasi :5302/app-lock dark; engine dipaksa legacy)'
+            fail 'SlowDNS Dark VPN Only belum terverifikasi; periksa journalctl -u slowdns-dark.service.'
+        fi
+        say "DARK_OK=1 (slowdns-dark aktif, :5302 listen, app-lock dark, engine=$(engine_current))"
+    else
+        say 'DARK_OK=0 (unit slowdns-dark belum ada; domain nsinject belum terpasang, engine=legacy)'
+    fi
     for svc in slowdns slowdns-1ft slowdns-hc slowdns-mux; do
         systemctl is-active --quiet "$svc" || fail "Service $svc tidak aktif setelah restart."
     done
@@ -555,17 +744,29 @@ do_status() {
     say "NS HC       : ${hc:-'-'}"
     say "NS Xray     : ${xray:-'-'}"
     say "NS NSDNS    : $(dom_nsdns)"
+    say "Engine      : $(engine_current) ($ENGINE_FILE; legacy=NSDNS :15354, dark1f=Dark VPN Only :5302)"
     say "PubKey dnstt: ${pub:-'-'}"
-    say "PubKey NSDNS: $(pub_nsdns)"
+    if [[ "$(engine_current)" == "dark1f" ]]; then
+        say "PubKey Dark VPN Only: ${pub:-'-'}"
+    else
+        say "PubKey NSDNS: $(pub_nsdns)"
+    fi
     say "PubKey HC   : ${hpub:-'-'}"
     say "Merged      : $([[ -f "$MERGED_MARKER" ]] && echo 'ya (v58.5)' || echo 'belum')"
-    for svc in slowdns slowdns-1ft slowdns-hc slowdns-mux xray nsdns ns-dns-demux; do
+    for svc in slowdns slowdns-1ft slowdns-dark slowdns-hc slowdns-mux xray nsdns ns-dns-demux; do
         if systemctl is-active --quiet "$svc" 2>/dev/null; then say "  $svc: aktif"; else say "  $svc: TIDAK aktif"; fi
     done
     say 'Listener UDP:'
     ss -H -uln "sport = :5300" 2>/dev/null | sed 's/^/  /' || true
     ss -H -uln "sport = :5301" 2>/dev/null | sed 's/^/  /' || true
+    ss -H -uln "sport = :5302" 2>/dev/null | sed 's/^/  /' || true
     ss -H -uln "sport = :15353" 2>/dev/null | sed 's/^/  /' || true
+    ss -H -uln "sport = :15354" 2>/dev/null | sed 's/^/  /' || true
+    if verify_dark_instance; then
+        say "DARK_OK=1 (slowdns-dark :5302 app-lock dark terverifikasi, engine=$(engine_current))"
+    else
+        say "DARK_OK=0 (slowdns-dark belum terverifikasi, engine=$(engine_current))"
+    fi
     say 'Aturan DNAT :53 -> demux 127.0.0.1:5353 (v81):'
     { iptables -t nat -S SLOWDNS_MERGED 2>/dev/null | grep -E 'dport 53.*DNAT.*127.0.0.1:5353' || true; } | sed 's/^/  /'
     ss -H -uln "sport = :5353" 2>/dev/null | sed 's/^/  demux /' || true
@@ -574,6 +775,156 @@ do_status() {
         say 'Probe nyata SlowDNS/NSDNS (backend + resolver publik):'
         /usr/local/sbin/ns-slowdns-probe || say '  [GAGAL] probe SlowDNS/NSDNS gagal (lihat baris PROBE_OK di atas)'
     fi
+}
+
+# --- Engine switch legacy|dark1f + dark-verify (v85) -----------------------
+# dark-verify: deploy payload terverifikasi hash, render unit, start
+# slowdns-dark, verifikasi :5302/app-lock dark. TIDAK mengubah engine
+# (selain memaksa legacy bila verifikasi gagal = fail-closed).
+do_dark_verify() {
+    ensure_engine_default
+    local dom bin_dark wd
+    dom="$(dom_nsdns)"
+    if [[ -z "$dom" || "${dom%%.*}" != nsinject-* ]] || ! valid_domain "$dom"; then
+        engine_write legacy || true
+        say "DARK_OK=0 (domain nsinject tidak valid/kosong di $NSINJECT_FILE; engine=legacy)"
+        return 1
+    fi
+    if [[ ! -s "$KEY_FILE" || ! -s "$PUB_FILE" ]]; then
+        engine_write legacy || true
+        say "DARK_OK=0 (kunci $KEY_FILE / pubkey $PUB_FILE belum ada; engine=legacy)"
+        return 1
+    fi
+    derive_pub "$KEY_FILE" "$PUB_FILE"
+    if ! verify_dark_payload; then
+        say 'DARK_OK=0 (hash payload slowdns-dark gagal; engine=legacy)'
+        return 1
+    fi
+    bin_dark="$(dark_arch_name)"
+    install -o root -g root -m 0755 "$LIB_DIR/$bin_dark" "$BIN_DARK"
+    wd="$(mktemp -d /tmp/ns-dark-smoke.XXXXXX)"
+    if ! (cd "$wd" && "$BIN_DARK" -gen-key -privkey-file k -pubkey-file p) >/dev/null 2>&1; then
+        rm -rf -- "$wd"
+        engine_write legacy || true
+        say 'DARK_OK=0 (smoke test slowdns-dark -gen-key gagal; engine=legacy)'
+        return 1
+    fi
+    rm -rf -- "$wd"
+    if [[ -z "$(dom_tunnel)" || -z "$(dom_hc)" || -z "$(dom_xray)" ]]; then
+        engine_write legacy || true
+        say 'DARK_OK=0 (domain tunnel/HC/Xray belum lengkap; engine=legacy)'
+        return 1
+    fi
+    # Render ulang semua unit dari file domain (termasuk slowdns-dark
+    # dengan domain nsinject + upstream Dropbear/mux terbaru).
+    render_units
+    systemctl daemon-reload
+    systemctl enable slowdns-dark.service >/dev/null 2>&1 || true
+    if ! systemctl restart slowdns-dark.service; then
+        engine_write legacy || true
+        say 'DARK_OK=0 (slowdns-dark gagal start; engine=legacy, periksa journalctl -u slowdns-dark.service)'
+        return 1
+    fi
+    if ! wait_listen 5302 '\(\*\|0\.0\.0\.0\):5302' || ! verify_dark_instance; then
+        engine_write legacy || true
+        say 'DARK_OK=0 (slowdns-dark belum terverifikasi :5302/app-lock dark; engine=legacy)'
+        return 1
+    fi
+    say "DARK_OK=1 (slowdns-dark aktif, :5302 listen, app-lock dark, $dom, engine=$(engine_current))"
+    return 0
+}
+
+do_engine() {
+    local want="${1:-status}"
+    case "$want" in
+        status|"")
+            ensure_engine_default
+            say "ENGINE=$(engine_current)"
+            say "NS nsinject : $(dom_nsdns)"
+            if [[ "$(engine_current)" == "dark1f" ]]; then
+                say 'Routing     : suffix nsinject/NSDNS -> slowdns-dark :5302 (Dark VPN Only)'
+                say "PubKey Dark VPN Only: $(pub_dnstt)"
+            else
+                say 'Routing     : suffix nsinject/NSDNS -> NSDNS :15354 (legacy/rollback)'
+            fi
+            say 'HC          : :5300 (tetap)'
+            say '1FTunnel/Xray: :5301 (tetap)'
+            if verify_dark_instance; then
+                say 'DARK_OK=1 (slowdns-dark :5302 app-lock dark terverifikasi)'
+            else
+                say 'DARK_OK=0 (slowdns-dark belum terverifikasi; switch dark1f akan ditolak)'
+            fi
+            if systemctl is-active --quiet nsdns.service 2>/dev/null \
+                && ss -H -uln "sport = :15354" 2>/dev/null | grep -q .; then
+                say 'NSDNS_OK=1 (nsdns aktif, :15354 listen, siap rollback)'
+            else
+                say 'NSDNS_OK=0 (nsdns belum aktif/listen :15354)'
+            fi
+            say 'Switch      : ns-slowdns-setup engine dark1f | ns-slowdns-setup engine legacy'
+            ;;
+        dark1f)
+            # Verifikasi PENUH sebelum routing pindah. Gagal di titik
+            # mana pun = engine tetap/dipaksa legacy (fail-closed).
+            if ! do_dark_verify; then
+                say 'ENGINE=legacy'
+                say 'Switch dark1f DITOLAK: Dark belum terverifikasi, routing tetap NSDNS :15354.'
+                return 1
+            fi
+            # Jalur lain wajib tetap sehat sebelum switch.
+            local other_ok=1
+            systemctl is-active --quiet ns-dns-demux.service || other_ok=0
+            ss -H -uln "sport = :5353" 2>/dev/null | grep -q . || other_ok=0
+            ss -H -uln "sport = :5300" 2>/dev/null | grep -q . || other_ok=0
+            ss -H -uln "sport = :5301" 2>/dev/null | grep -q . || other_ok=0
+            if [[ "$other_ok" -ne 1 ]]; then
+                engine_write legacy || true
+                say 'DARK_OK=1'
+                say 'DEMUX_OK=0'
+                say 'ENGINE=legacy'
+                say 'Switch dark1f DITOLAK: demux/HC :5300/1FT :5301 belum sehat, routing tetap NSDNS :15354.'
+                return 1
+            fi
+            engine_write dark1f || fail "Gagal menulis $ENGINE_FILE."
+            # Demux membaca engine tiap cache 2 dtk.
+            sleep 3
+            say 'ENGINE=dark1f'
+            say 'DARK_OK=1 (suffix nsinject/NSDNS -> slowdns-dark :5302, app-lock dark)'
+            say 'DEMUX_OK=1 (ns-dns-demux aktif, :5353 listen)'
+            say 'HC_OK=1 (:5300 listen)'
+            say 'ONEFT_OK=1 (:5301 listen)'
+            say "NS Dark VPN Only: $(dom_nsdns)"
+            say "PubKey Dark VPN Only: $(pub_dnstt)"
+            say 'Tanpa material. Rollback: ns-slowdns-setup engine legacy'
+            ;;
+        legacy)
+            # Rollback selalu boleh: tulis legacy dulu, demux kembali
+            # mengarahkan suffix nsinject/NSDNS ke NSDNS :15354.
+            engine_write legacy || fail "Gagal menulis $ENGINE_FILE."
+            sleep 3
+            say 'ENGINE=legacy'
+            local nsdns_ok=1
+            systemctl is-active --quiet nsdns.service 2>/dev/null || nsdns_ok=0
+            ss -H -uln "sport = :15354" 2>/dev/null | grep -q . || nsdns_ok=0
+            if [[ "$nsdns_ok" -eq 1 ]]; then
+                say 'NSDNS_OK=1 (suffix nsinject/NSDNS -> NSDNS :15354)'
+            else
+                say 'NSDNS_OK=0 (engine sudah legacy, tetapi nsdns belum aktif/listen :15354; periksa journalctl -u nsdns.service)'
+            fi
+            if systemctl is-active --quiet ns-dns-demux.service 2>/dev/null \
+                && ss -H -uln "sport = :5353" 2>/dev/null | grep -q .; then
+                say 'DEMUX_OK=1 (ns-dns-demux aktif, :5353 listen)'
+            else
+                say 'DEMUX_OK=0 (ns-dns-demux belum aktif/listen :5353)'
+            fi
+            ss -H -uln "sport = :5300" 2>/dev/null | grep -q . && say 'HC_OK=1 (:5300 listen)' || say 'HC_OK=0 (:5300 belum listen)'
+            ss -H -uln "sport = :5301" 2>/dev/null | grep -q . && say 'ONEFT_OK=1 (:5301 listen)' || say 'ONEFT_OK=0 (:5301 belum listen)'
+            [[ "$nsdns_ok" -eq 1 ]]
+            ;;
+        *)
+            say 'Pakai: ns-slowdns-setup engine [legacy|dark1f|status]' >&2
+            return 2
+            ;;
+    esac
 }
 
 # --- Cloudflare (port dari standalone v9.9; kredensial TIDAK disimpan) ------
@@ -975,9 +1326,11 @@ do_autopoint() {
 
 # --- Main -------------------------------------------------------------------
 usage() {
-    say 'Pakai: ns-slowdns-setup <install|render-units|auto-point|status|help> [argumen]'
+    say 'Pakai: ns-slowdns-setup <install|render-units|engine|dark-verify|auto-point|status|help> [argumen]'
     say '  install [tunnel [hc [xray]]]  pasang/upgrade SlowDNS merged'
     say '  render-units                  render ulang unit dari file domain'
+    say '  engine [legacy|dark1f|status] switch engine nsinject (default legacy)'
+    say '  dark-verify                   pasang+verifikasi Dark :5302 (tanpa switch)'
     say '  auto-point [--offer]          pointing DNS via Cloudflare (termasuk NSDNS)'
     say '  status                        ringkasan service + domain'
 }
@@ -985,6 +1338,8 @@ cmd="${1:-install}"
 case "$cmd" in
     install)      shift; do_install "$@" ;;
     render-units) render_units ;;
+    engine)       shift; do_engine "${1:-status}" ;;
+    dark-verify)  do_dark_verify ;;
     auto-point)
         shift
         if [[ "${1:-}" == "--offer" ]]; then do_autopoint 1; else do_autopoint 0; fi
