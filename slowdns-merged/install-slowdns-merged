@@ -779,6 +779,22 @@ do_install() {
     # Xray panel harus tetap jalan (rute -xray-route menunjuk ke sana).
     systemctl is-active --quiet xray || warn 'Service xray TIDAK aktif -- jalur Xray tidak akan jalan sampai xray diperbaiki.'
     if systemctl is-active --quiet ns-dns-demux.service && ss -H -uln 'sport = :5353' 2>/dev/null | grep -q .; then say 'DEMUX_OK=1 (ns-dns-demux aktif, :5353 listen)'; else say 'DEMUX_OK=0'; fi
+    # NSDNS (engine legacy) wajib hidup sesudah update: installer ini
+    # sebelumnya hanya mengecek :15354 tanpa pernah me-restart nsdns,
+    # jadi service yang mati sebelum update tetap mati dan update
+    # dinyatakan gagal (NSDNS_OK=0 -> rollback). Perbaiki dulu:
+    # daemon-reload, enable, restart, tunggu listen.
+    if [[ "$(engine_current)" != "dark1f" && -n "$(dom_nsdns)" ]]; then
+        if ! ss -H -uln 'sport = :15354' 2>/dev/null | grep -q .; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl enable nsdns.service >/dev/null 2>&1 || true
+            systemctl restart nsdns.service >/dev/null 2>&1 || true
+            for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+                ss -H -uln 'sport = :15354' 2>/dev/null | grep -q . && break
+                sleep 1
+            done
+        fi
+    fi
     if ss -H -uln 'sport = :15354' 2>/dev/null | grep -q .; then say 'NSDNS_OK=1 (:15354 listen, siap rollback)'; else say 'NSDNS_OK=0 (:15354 belum listen)'; fi
     _udp_ok=1; for _p in 7100 7200 7300; do ss -H -tln "sport = :$_p" 2>/dev/null | grep -q . || _udp_ok=0; done
     say "UDPGW_OK=$_udp_ok (7100/7200/7300)"
