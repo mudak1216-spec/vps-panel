@@ -69,11 +69,15 @@ STAGE_DIR="$(mktemp -d /tmp/ns-update-script.XXXXXX)" || exit 1
 trap 'rm -rf "$STAGE_DIR"' EXIT
 mkdir -p "$STAGE_DIR/menu" "$STAGE_DIR/media" "$STAGE_DIR/slowdns-merged" "$STAGE_DIR/nsdns"
 
-download() { # $1=url $2=tujuan-staging
+download() { # $1=url $2=tujuan-staging; cache-bust: raw CDN bisa
+    # menyajikan versi lama beberapa menit sesudah push, itu sebab
+    # update mengaku sukses tapi config lama yang terpasang.
+    local url="$1"
+    case "$url" in *raw.githubusercontent.com*) url="$url?ns=$(date +%s)$$";; esac
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 15 --max-time 60 -o "$2" "$1" 2>/dev/null
+        curl -fsSL -H 'Cache-Control: no-cache' --connect-timeout 15 --max-time 60 -o "$2" "$url" 2>/dev/null
     else
-        wget -q -T 60 -O "$2" "$1" 2>/dev/null
+        wget -q --no-cache -T 60 -O "$2" "$url" 2>/dev/null
     fi
 }
 check_script() { # file script: tidak kosong, shebang shell, bash -n lolos
@@ -166,6 +170,20 @@ if [[ $DRY_RUN -eq 1 ]]; then
     [[ -z "$FAILED" ]] && exit 0 || exit 1
 fi
 
+# Self-update: script yang SEDANG berjalan adalah versi lama; logika
+# baru (mis. paksa HAProxy) baru berlaku run berikutnya, jadi user
+# merasa sudah update tapi perilaku lama. Bila versi terunduh beda,
+# eksekusi ulang versi baru sekali dengan argumen sama.
+if [[ "${NS_UPDATE_REEXEC:-0}" != "1" && -s "$STAGE_DIR/menu/update-script" ]] \
+   && ! cmp -s "$STAGE_DIR/menu/update-script" "$0" 2>/dev/null; then
+    echo -e "${Y}Versi update-script baru terunduh; menjalankan versi baru...${NC}"
+    cp -f "$STAGE_DIR/menu/update-script" /tmp/ns-update-script-new.$$ && chmod 755 /tmp/ns-update-script-new.$$
+    REEXEC_ARGS=(--yes)
+    [[ $FORCE_PARTIAL -eq 1 ]] && REEXEC_ARGS+=(--force-partial)
+    [[ $RETURN_MENU -eq 1 ]] && REEXEC_ARGS+=(--menu)
+    NS_UPDATE_REEXEC=1 exec /tmp/ns-update-script-new.$$ "${REEXEC_ARGS[@]}"
+fi
+
 # Cadangkan versi lama sebelum memasang apa pun.
 BACKUP_DIR="$BACKUP_ROOT/backup-menu-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$BACKUP_DIR/sbin" "$BACKUP_DIR/systemd" || {
@@ -248,7 +266,15 @@ mkdir -p /usr/local/bin 2>/dev/null || true
 # mempertahankan config lama: itu sebab TLS pernah tetap ke Dropbear
 # walau update mengaku sukses.
 HA_BIN="$(command -v haproxy 2>/dev/null || true)"
-[[ -z "$HA_BIN" && -x /usr/sbin/haproxy ]] && HA_BIN=/usr/sbin/haproxy
+for _p in /usr/sbin/haproxy /usr/local/sbin/haproxy /usr/local/bin/haproxy /opt/haproxy/sbin/haproxy; do
+    [[ -z "$HA_BIN" && -x "$_p" ]] && HA_BIN="$_p"
+done
+if [[ -z "$HA_BIN" ]]; then
+    # Dulu: diam-diam dilewati, update mengaku sukses, TLS tetap ke
+    # Dropbear. Sekarang gagal keras dan terlihat.
+    INSTALL_FAILED="$INSTALL_FAILED haproxy-binary-tidak-ada"
+    echo -e "${R}Binary haproxy tidak ditemukan; config 443 TIDAK diperbarui. Update dinyatakan GAGAL.${NC}"
+fi
 if [[ -n "$HA_BIN" ]]; then
     HA_VER=$("$HA_BIN" -v 2>/dev/null | head -n1 | awk '{print $3}')
     case "$HA_VER" in 1.8*|1.9*|2.0*|2.1*) HA_CFG=haproxy-1.8.cfg;; *) HA_CFG=haproxy.cfg;; esac
@@ -261,6 +287,11 @@ if [[ -n "$HA_BIN" ]]; then
     if download "${BASE}media/$HA_CFG" "$STAGE_DIR/media/$HA_CFG" && [[ -s "$STAGE_DIR/media/$HA_CFG" ]]; then
         HA_DOMAIN=$(grep -oE 'server_name [^;]+' /etc/nginx/conf.d/xray.conf 2>/dev/null | head -n1 | awk '{print $2}')
         [[ -n "$HA_DOMAIN" ]] && sed -i "s/xxx/${HA_DOMAIN}/g" "$STAGE_DIR/media/$HA_CFG"
+        if ! grep -q 'is_tls_record' "$STAGE_DIR/media/$HA_CFG"; then
+            INSTALL_FAILED="$INSTALL_FAILED haproxy-config-lama"
+            echo -e "${R}Config HAProxy terunduh masih versi lama (tanpa is_tls_record); tidak dipasang. Coba update lagi beberapa menit.${NC}"
+            HA_CHECK_OUT="config lama"; false
+        else
         HA_CHECK_OUT=$("$HA_BIN" -c -f "$STAGE_DIR/media/$HA_CFG" 2>&1)
         if [[ $? -eq 0 ]]; then
             cp -f /etc/haproxy/haproxy.cfg /etc/haproxy/haproxy.cfg.bak 2>/dev/null || true
@@ -291,7 +322,15 @@ EOF_HA
             else
                 HA_LISTEN=1
             fi
-            if systemctl is-active --quiet haproxy 2>/dev/null && [[ $HA_LISTEN -eq 1 ]] \
+            # Probe fungsional: TLS ke 127.0.0.1:443 tidak boleh
+            # dibalas banner SSH (Dropbear). Tanpa openssl, lewati.
+            HA_PROBE=1
+            if command -v openssl >/dev/null 2>&1; then
+                if timeout 6 openssl s_client -connect 127.0.0.1:443 -servername localhost </dev/null 2>&1 | grep -q 'wrong version number'; then
+                    HA_PROBE=0
+                fi
+            fi
+            if systemctl is-active --quiet haproxy 2>/dev/null && [[ $HA_LISTEN -eq 1 && $HA_PROBE -eq 1 ]] \
                && grep -q 'is_tls_record' /etc/haproxy/haproxy.cfg; then
                 echo -e "${G}HAProxy terupdate & aktif (versi $HA_VER, :443 listen): TLS/WS 443 -> HTTPS, SSH polos 443/80 -> Dropbear.${NC}"
             else
@@ -304,6 +343,7 @@ EOF_HA
             INSTALL_FAILED="$INSTALL_FAILED haproxy-config"
             echo -e "${R}Config HAProxy baru tidak valid; config lama dipertahankan. Error validasi:${NC}"
             echo "$HA_CHECK_OUT" | tail -n 5
+        fi
         fi
     else
         INSTALL_FAILED="$INSTALL_FAILED haproxy-unduh"
