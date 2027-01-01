@@ -293,8 +293,12 @@ if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     # Timer yang sudah aktif di-restart agar unit baru terbaca;
     # timer nonaktif dibiarkan nonaktif (update tidak mengubah status).
+    # UDPGW wajib hidup: unit yang ada tetapi mati harus dihidupkan,
+    # bukan hanya di-restart bila sudah aktif (log Dark VPN
+    # 2027-01-01: 7300/7200/7100 tidak tersedia).
     for t in udp-mini-1 udp-mini-2 udp-mini-3; do
-        if systemctl is-active --quiet "$t" 2>/dev/null; then
+        if [[ -f "$SYSTEMD_DIR/$t.service" ]]; then
+            systemctl enable "$t" >/dev/null 2>&1 || true
             systemctl restart "$t" >/dev/null 2>&1 || true
         fi
     done

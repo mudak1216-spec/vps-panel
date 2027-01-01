@@ -37,13 +37,19 @@ fetch() { # $1=path repo
     [[ -s "$STAGE/$1" ]] || { echo "Payload kosong: $1" >&2; exit 1; }
 }
 
+mkdir -p "$STAGE/media"
 for f in \
   slowdns-merged/slowdns-1ft-linux-amd64 \
   slowdns-merged/slowdns-1ft-linux-arm64 \
   slowdns-merged/SHA256SUMS \
-  slowdns-merged/BINARIES-README.txt; do
+  slowdns-merged/BINARIES-README.txt \
+  media/ns-udpgw \
+  media/udp-mini-1.service \
+  media/udp-mini-2.service \
+  media/udp-mini-3.service; do
     fetch "$f"
 done
+python3 -m py_compile "$STAGE/media/ns-udpgw" || { echo "ns-udpgw tidak valid." >&2; exit 1; }
 
 # Verifikasi di staging sebelum menyentuh instalasi: dua baris
 # hash slowdns-1ft wajib OK (binary lain tidak ikut diunduh).
@@ -61,10 +67,13 @@ rm -f "$STAGE/smoke.key" "$STAGE/smoke.pub"
 
 BACKUP="/root/ns-update-v84-backup-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$BACKUP"
-for f in /usr/local/bin/slowdns-1ft \
+for f in /usr/local/bin/slowdns-1ft /usr/local/bin/ns-udpgw \
          "$LIB/slowdns-1ft-linux-amd64" \
          "$LIB/slowdns-1ft-linux-arm64" \
-         "$LIB/SHA256SUMS" "$LIB/BINARIES-README.txt"; do
+         "$LIB/SHA256SUMS" "$LIB/BINARIES-README.txt" \
+         /etc/systemd/system/udp-mini-1.service \
+         /etc/systemd/system/udp-mini-2.service \
+         /etc/systemd/system/udp-mini-3.service; do
     [[ -e "$f" ]] && cp -a "$f" "$BACKUP/" || true
 done
 echo "Backup: $BACKUP"
@@ -100,6 +109,39 @@ if [[ "$LISTEN" -ne 1 ]] || ! systemctl is-active --quiet slowdns-1ft; then
     echo "slowdns-1ft tidak listen :5301 sesudah update." >&2
     rollback
     exit 1
+fi
+
+# UDPGW: log Dark VPN 2027-01-01 menunjukkan 7300/7200/7100 tidak
+# tersedia. Panel mengatur ns-udpgw lewat udp-mini-1/2/3, tetapi
+# update lama hanya me-restart bila sudah aktif, jadi service yang
+# mati/hilang tidak pernah hidup lagi. Pastikan terpasang+aktif di
+# sini; kegagalan UDPGW dilaporkan jelas tanpa menggagalkan v84.
+UDPGW_OK=1
+install -o root -g root -m 0755 "$STAGE/media/ns-udpgw" /usr/local/bin/ns-udpgw || UDPGW_OK=0
+for n in 1 2 3; do
+    case $n in 1) uport=7100;; 2) uport=7200;; 3) uport=7300;; esac
+    install -o root -g root -m 0644 "$STAGE/media/udp-mini-$n.service" \
+        "/etc/systemd/system/udp-mini-$n.service" || UDPGW_OK=0
+    sed -i "s|^ExecStart=.*|ExecStart=/usr/bin/python3 /usr/local/bin/ns-udpgw ${uport}|" \
+        "/etc/systemd/system/udp-mini-$n.service" || UDPGW_OK=0
+done
+systemctl daemon-reload || UDPGW_OK=0
+for n in 1 2 3; do
+    systemctl enable "udp-mini-$n" >/dev/null 2>&1 || UDPGW_OK=0
+    systemctl restart "udp-mini-$n" || UDPGW_OK=0
+done
+for uport in 7100 7200 7300; do
+    ULISTEN=0
+    for _ in $(seq 1 25); do
+        if ss -H -tln | grep -qE "127\.0\.0\.1:${uport}[[:space:]]"; then ULISTEN=1; break; fi
+        sleep 0.2
+    done
+    [[ "$ULISTEN" -eq 1 ]] || UDPGW_OK=0
+done
+if [[ "$UDPGW_OK" -eq 1 ]]; then
+    echo "UDPGW_OK=1 (ns-udpgw listen 127.0.0.1:7100/7200/7300)"
+else
+    echo "PERINGATAN: UDPGW belum terverifikasi; cek journalctl -u udp-mini-1 -u udp-mini-2 -u udp-mini-3" >&2
 fi
 
 if [[ -x /usr/local/sbin/ns-slowdns-probe ]]; then

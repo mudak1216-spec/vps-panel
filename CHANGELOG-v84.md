@@ -21,6 +21,13 @@ Update VPS yang sudah v83:
 bash <(curl -Ls https://raw.githubusercontent.com/mudak1216-spec/vps-panel/main/update-v84.sh)
 ```
 
+- UDPGW dipastikan hidup oleh `update-v84.sh`: `ns-udpgw` +
+  unit `udp-mini-1/2/3` dipasang ulang, di-enable, di-restart, dan
+  diverifikasi listen `127.0.0.1:7100/7200/7300` (`UDPGW_OK=1`).
+  Ini menutup celah update lama yang hanya me-restart UDPGW bila
+  sudah aktif, sehingga service mati tidak pernah hidup lagi
+  (log Dark VPN 2027-01-01: UDPGW tidak tersedia).
+
 Catatan: belum terbukti live sampai update dijalankan di VPS lalu
 dites dari 1FTunnel dan Dark VPN (HC/NSDNS sebagai kontrol).
 Restart `slowdns-1ft` memutus sesi 1FTunnel/Xray aktif sesaat;
