@@ -115,7 +115,10 @@ fetch_all "$UNIT_FILES" media unit
 # Installer SlowDNS merged + template unitnya: dulu TIDAK ikut update,
 # jadi perbaikan installer (mis. pubkey diturunkan ulang dari privkey)
 # tidak pernah sampai ke VPS yang hanya update lewat menu.
-fetch_all "install-slowdns-merged ns-slowdns-rules-apply" slowdns-merged script
+fetch_all "install-slowdns-merged ns-slowdns-rules-apply cf-lib.sh" slowdns-merged script
+# Installer NSDNS (nama NS pendek) dari root repo.
+TOTAL=$((TOTAL+1))
+if download "${BASE}install-nsdns.sh" "$STAGE_DIR/install-nsdns.sh" && check_script "$STAGE_DIR/install-nsdns.sh"; then OK_COUNT=$((OK_COUNT+1)); else FAILED="$FAILED install-nsdns.sh(unduh)"; fi
 fetch_all "slowdns.service slowdns-hc.service slowdns-rules.service" slowdns-merged unit
 # ns-udpgw (python, /usr/local/bin): dulu tidak ikut update, jadi
 # perbaikan protokol UDPGW tidak pernah sampai ke VPS.
@@ -209,9 +212,10 @@ for f in menu update-script; do
 done
 MERGED_LIB="${NS_MERGED_LIB_DIR:-/usr/local/lib/ns-tunneling/slowdns-merged}"
 mkdir -p "$MERGED_LIB" 2>/dev/null || true
-for f in install-slowdns-merged ns-slowdns-rules-apply; do
+for f in install-slowdns-merged ns-slowdns-rules-apply cf-lib.sh; do
     [[ -s "$STAGE_DIR/slowdns-merged/$f" ]] && install_one "$STAGE_DIR/slowdns-merged/$f" "$MERGED_LIB/$f" 755
 done
+[[ -s "$STAGE_DIR/install-nsdns.sh" ]] && install_one "$STAGE_DIR/install-nsdns.sh" "$SBIN_DIR/ns-nsdns-setup" 750
 for f in slowdns.service slowdns-hc.service slowdns-rules.service; do
     [[ -s "$STAGE_DIR/slowdns-merged/$f" ]] && install_one "$STAGE_DIR/slowdns-merged/$f" "$MERGED_LIB/$f" 644
 done
