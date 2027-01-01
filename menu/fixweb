@@ -119,6 +119,7 @@ fix_configs() {
        || ! grep -q '127.0.0.1:1011' "$hacfg" \
        || grep -q 'alpn h2,http/1.1' "$hacfg" \
        || ! grep -q 'alpn http/1.1,h2' "$hacfg" \
+       || ! grep -q 'is_tls_record' "$hacfg" \
        || { command -v haproxy >/dev/null 2>&1 && ! haproxy -f "$hacfg" -c -q >/dev/null 2>&1; }; then
         local bak; bak="$(backup_file "$hacfg")"
         if install_config "$(haproxy_cfg_src)" "$hacfg" "haproxy.cfg"; then
