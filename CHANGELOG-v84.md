@@ -15,13 +15,19 @@ service, routing, kunci, atau port:
 - SHA-256 amd64 `f1899d5b…`, arm64 `be99cb51…`
   (lihat `slowdns-merged/SHA256SUMS`).
 
-Update VPS yang sudah v83:
+Update VPS yang sudah v83 — jalur utama lewat menu panel:
+pilih **Update Script** di menu (menjalankan `update-script`),
+yang kini sekalian memasang binary app-lock v84, memverifikasi
+hash + `slowdns-1ft` aktif/app-lock/:5301 listen/demux, dan
+memasang/menghidupkan UDPGW dengan output `UDPGW_OK=1`.
+
+Alternatif manual:
 
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/mudak1216-spec/vps-panel/main/update-v84.sh)
 ```
 
-- UDPGW dipastikan hidup oleh `update-v84.sh`: `ns-udpgw` +
+- UDPGW dipastikan hidup oleh menu `update-script` dan `update-v84.sh`: `ns-udpgw` +
   unit `udp-mini-1/2/3` dipasang ulang, di-enable, di-restart, dan
   diverifikasi listen `127.0.0.1:7100/7200/7300` (`UDPGW_OK=1`).
   Ini menutup celah update lama yang hanya me-restart UDPGW bila

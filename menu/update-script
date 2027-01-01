@@ -123,6 +123,7 @@ fetch_all "slowdns.service slowdns-1ft.service slowdns-hc.service slowdns-rules.
 # ns-udpgw (python, /usr/local/bin): dulu tidak ikut update, jadi
 # perbaikan protokol UDPGW tidak pernah sampai ke VPS.
 fetch_all "ns-udpgw" media python
+fetch_all "udp-mini-1.service udp-mini-2.service udp-mini-3.service" media unit
 # Binary NSDNS server cepat (batch EDNS besar)
 for f in nsdns-server nsdns-server-arm64; do
     TOTAL=$((TOTAL+1))
@@ -219,6 +220,15 @@ done
 for f in menu update-script; do
     [[ -s "$STAGE_DIR/menu/$f" ]] && install_one "$STAGE_DIR/menu/$f" "$SBIN_DIR/$f" 755
 done
+# Verifikasi hash binary app-lock v84 di staging sebelum dipasang.
+if [[ -s "$STAGE_DIR/slowdns-merged/SHA256SUMS" ]]; then
+    CHECK="$(cd "$STAGE_DIR/slowdns-merged" && sha256sum -c --ignore-missing SHA256SUMS 2>/dev/null)"
+    if ! grep -q '^slowdns-1ft-linux-amd64: OK$' <<<"$CHECK" || ! grep -q '^slowdns-1ft-linux-arm64: OK$' <<<"$CHECK"; then
+        echo -e "${R}Hash slowdns-1ft v84 gagal; update dibatalkan.${NC}"
+        exit 1
+    fi
+    echo -e "${G}Hash slowdns-1ft v84 (app-lock Dark VPN+1FTunnel) terverifikasi.${NC}"
+fi
 MERGED_LIB="${NS_MERGED_LIB_DIR:-/usr/local/lib/ns-tunneling/slowdns-merged}"
 mkdir -p "$MERGED_LIB" 2>/dev/null || true
 for f in install-slowdns-merged ns-slowdns-rules-apply cf-lib.sh; do
@@ -263,25 +273,25 @@ fi
 # privkey server, dan service di-restart dengan konfigurasi terbaru.
 if [[ "${NS_UPDATE_SKIP_SLOWDNS:-0}" != "1" && -x "$SBIN_DIR/ns-slowdns-setup" ]] \
    && { [[ -s /etc/slowdns/nsdomain ]] || [[ -f "$SYSTEMD_DIR/slowdns.service" ]]; }; then
-    echo -e "${Y}Memperbarui SlowDNS v83 (1FTunnel :5301 app-lock + HC :5300 + demux)...${NC}"
+    echo -e "${Y}Memperbarui SlowDNS v84 (Dark VPN + 1FTunnel :5301 app-lock + HC :5300 + demux)...${NC}"
     if "$SBIN_DIR/ns-slowdns-setup" install; then
         # Verifikasi nyata: unit 1FT ada, app-lock aktif, service hidup,
         # port 5301 listen. Tanpa ini update tidak boleh mengaku sukses.
-        V83_OK=1
-        [[ -f "$SYSTEMD_DIR/slowdns-1ft.service" ]] || V83_OK=0
-        grep -q 'SLOWDNS_APP_LOCK=1' "$SYSTEMD_DIR/slowdns-1ft.service" 2>/dev/null || V83_OK=0
+        V84_OK=1
+        [[ -f "$SYSTEMD_DIR/slowdns-1ft.service" ]] || V84_OK=0
+        grep -q 'SLOWDNS_APP_LOCK=1' "$SYSTEMD_DIR/slowdns-1ft.service" 2>/dev/null || V84_OK=0
         if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-            systemctl is-active --quiet slowdns-1ft.service || V83_OK=0
-            systemctl is-active --quiet ns-dns-demux.service || V83_OK=0
+            systemctl is-active --quiet slowdns-1ft.service || V84_OK=0
+            systemctl is-active --quiet ns-dns-demux.service || V84_OK=0
         fi
         if command -v ss >/dev/null 2>&1; then
-            ss -H -uln 'sport = :5301' 2>/dev/null | grep -q . || V83_OK=0
+            ss -H -uln 'sport = :5301' 2>/dev/null | grep -q . || V84_OK=0
         fi
-        if [[ $V83_OK -eq 1 ]]; then
-            echo -e "${G}SlowDNS v83 terverifikasi: slowdns-1ft aktif, app-lock=1, :5301 listen, demux aktif.${NC}"
+        if [[ $V84_OK -eq 1 ]]; then
+            echo -e "${G}SlowDNS v84 terverifikasi: slowdns-1ft aktif, app-lock Dark VPN+1FTunnel=1, :5301 listen, demux aktif.${NC}"
         else
-            echo -e "${R}SlowDNS v83 BELUM terverifikasi; periksa journalctl -u slowdns-1ft.service -u ns-dns-demux.service${NC}"
-            INSTALL_FAILED="$INSTALL_FAILED slowdns-v83-verify"
+            echo -e "${R}SlowDNS v84 BELUM terverifikasi; periksa journalctl -u slowdns-1ft.service -u ns-dns-demux.service${NC}"
+            INSTALL_FAILED="$INSTALL_FAILED slowdns-v84-verify"
         fi
     else
         echo -e "${R}Update SlowDNS gagal; periksa journalctl -u slowdns.service -u slowdns-1ft.service${NC}"
@@ -296,12 +306,41 @@ if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     # UDPGW wajib hidup: unit yang ada tetapi mati harus dihidupkan,
     # bukan hanya di-restart bila sudah aktif (log Dark VPN
     # 2027-01-01: 7300/7200/7100 tidak tersedia).
-    for t in udp-mini-1 udp-mini-2 udp-mini-3; do
-        if [[ -f "$SYSTEMD_DIR/$t.service" ]]; then
-            systemctl enable "$t" >/dev/null 2>&1 || true
-            systemctl restart "$t" >/dev/null 2>&1 || true
+    UDPGW_OK=1
+    for n in 1 2 3; do
+        case $n in 1) uport=7100;; 2) uport=7200;; 3) uport=7300;; esac
+        if [[ -s "$STAGE_DIR/media/udp-mini-$n.service" ]]; then
+            install_one "$STAGE_DIR/media/udp-mini-$n.service" "$SYSTEMD_DIR/udp-mini-$n.service" 644 || UDPGW_OK=0
+            sed -i "s|^ExecStart=.*|ExecStart=/usr/bin/python3 /usr/local/bin/ns-udpgw ${uport}|" "$SYSTEMD_DIR/udp-mini-$n.service" || UDPGW_OK=0
+        else
+            UDPGW_OK=0
         fi
     done
+    [[ -x /usr/local/bin/ns-udpgw ]] || UDPGW_OK=0
+    systemctl daemon-reload >/dev/null 2>&1 || UDPGW_OK=0
+    for t in udp-mini-1 udp-mini-2 udp-mini-3; do
+        systemctl enable "$t" >/dev/null 2>&1 || UDPGW_OK=0
+        systemctl restart "$t" >/dev/null 2>&1 || UDPGW_OK=0
+        systemctl is-active --quiet "$t" || UDPGW_OK=0
+    done
+    if command -v ss >/dev/null 2>&1; then
+        for uport in 7100 7200 7300; do
+            ULISTEN=0
+            for _ in $(seq 1 25); do
+                if ss -H -tln | grep -qE "127\.0\.0\.1:${uport}[[:space:]]"; then ULISTEN=1; break; fi
+                sleep 0.2
+            done
+            [[ "$ULISTEN" -eq 1 ]] || UDPGW_OK=0
+        done
+    else
+        UDPGW_OK=0
+    fi
+    if [[ "$UDPGW_OK" -eq 1 ]]; then
+        echo -e "${G}UDPGW_OK=1 (ns-udpgw listen 127.0.0.1:7100/7200/7300)${NC}"
+    else
+        echo -e "${R}UDPGW_OK=0; UDPGW belum terverifikasi, periksa journalctl -u udp-mini-1 -u udp-mini-2 -u udp-mini-3${NC}"
+        INSTALL_FAILED="$INSTALL_FAILED udpgw-verify"
+    fi
     for t in ns-security.timer ns-limit-login.timer ns-backup.timer ns-cert.timer; do
         if systemctl is-active --quiet "$t" 2>/dev/null; then
             systemctl restart "$t" >/dev/null 2>&1 || true
