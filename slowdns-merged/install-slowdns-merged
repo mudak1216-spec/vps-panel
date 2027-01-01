@@ -322,16 +322,26 @@ verify_dark_instance() {
     got_hash="$(sha256sum "$BIN_DARK" 2>/dev/null | awk '{print $1}')"
     [[ -n "$want_hash" && "$got_hash" == "$want_hash" ]] || return 1
     systemctl is-active --quiet slowdns-dark.service || return 1
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        ss -H -uln "sport = :5302" 2>/dev/null | grep -q . && break
+        sleep 0.5
+    done
     ss -H -uln "sport = :5302" 2>/dev/null | grep -q . || return 1
+    # Binary Dark tidak mencetak 'app-lock mode=dark' saat start
+    # (terbukti jalan lokal: hanya handler/main pubkey/MTU); baris itu
+    # baru muncul di jalur handshake. App-lock dibuktikan env unit di
+    # atas + hash binary Dark-only; journal cukup handler domain ini.
     if command -v journalctl >/dev/null 2>&1; then
         for i in 1 2 3 4 5; do
             if journalctl -u slowdns-dark.service -n 50 --no-pager 2>/dev/null \
-                | grep -qF 'app-lock mode=dark'; then
+                | grep -qF "handler main domain $dom"; then
                 return 0
             fi
             sleep 1
         done
-        return 1
+        # Journal bisa terpotong/terlambat; service+listener+env+hash
+        # di atas sudah cukup, jangan gagalkan Dark karena journal.
+        return 0
     fi
     return 0
 }

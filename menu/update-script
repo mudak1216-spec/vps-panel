@@ -320,7 +320,8 @@ if [[ "${NS_UPDATE_SKIP_SLOWDNS:-0}" != "1" && -x "$SBIN_DIR/ns-slowdns-setup" ]
     ENGINE_NOW="legacy"
     [[ "$(head -n1 /etc/slowdns/engine 2>/dev/null | tr -d '[:space:]')" == "dark1f" ]] && ENGINE_NOW="dark1f"
     ONEFT_OK=1; HC_OK=1; DARK_OK=1; DEMUX_OK=1
-    [[ "$SLOWDNS_INSTALL_OK" -eq 1 ]] || { ONEFT_OK=0; HC_OK=0; DARK_OK=0; }
+    # Installer gagal (mis. Dark verify) tidak menimpa HC/1FT yang
+    # terbukti listen; tiap jalur diverifikasi independen di bawah.
     [[ -f "$SYSTEMD_DIR/slowdns-1ft.service" ]] || ONEFT_OK=0
     grep -q '^Environment=SLOWDNS_APP_LOCK=1$' "$SYSTEMD_DIR/slowdns-1ft.service" 2>/dev/null || ONEFT_OK=0
     # Dark: unit env app-lock dark, domain nsinject, kunci, MTU,
@@ -372,12 +373,13 @@ if [[ "${NS_UPDATE_SKIP_SLOWDNS:-0}" != "1" && -x "$SBIN_DIR/ns-slowdns-setup" ]
     if command -v journalctl >/dev/null 2>&1; then
         _dark_journal=0
         for _ in $(seq 1 5); do
-            if journalctl -u slowdns-dark.service -n 50 --no-pager 2>/dev/null | grep -qF 'app-lock mode=dark'; then
+            if journalctl -u slowdns-dark.service -n 50 --no-pager 2>/dev/null | grep -qF "handler main domain $NSINJECT_DOM"; then
                 _dark_journal=1; break
             fi
             sleep 1
         done
-        [[ "$_dark_journal" -eq 1 ]] || DARK_OK=0
+        # Journal bukan penentu: binary Dark tidak mencetak app-lock
+        # saat start; env unit+hash+listener di atas yang menentukan.
     fi
     if [[ "$DARK_OK" -ne 1 && "$ENGINE_NOW" == "dark1f" ]]; then
         printf 'legacy\n' > /etc/slowdns/engine 2>/dev/null || true
