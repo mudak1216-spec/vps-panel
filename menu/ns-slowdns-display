@@ -137,6 +137,25 @@ nsd_load() {
     NSD_TUNNEL="${NSD_TUNNEL:-}"; NSD_HC="${NSD_HC:-}"; NSD_XRAY="${NSD_XRAY:-}"
     NSD_PUB="${NSD_PUB:-}"; NSD_HC_PUB="${NSD_HC_PUB:-}"; NSD_HOST="${NSD_HOST:-}"
     NSD_NSDNS="${NSD_NSDNS:-}"; NSD_NSDNS_PUB="${NSD_NSDNS_PUB:-}"
+    # Peringatan NS kembar antar-mesin (konfigurasi lama/manual):
+    # handshake akan nyasar karena server tidak bisa membedakan.
+    NSD_NS_DUP=""
+    local _a _b
+    for _a in "$NSD_TUNNEL" "$NSD_HC" "$NSD_XRAY" "$NSD_NSDNS"; do
+        [[ -n "$_a" ]] || continue
+        for _b in "$NSD_TUNNEL" "$NSD_HC" "$NSD_XRAY" "$NSD_NSDNS"; do
+            [[ "$_a" != "$_b" && "${_a,,}" == "${_b,,}" ]] && NSD_NS_DUP="$_a"
+        done
+    done
+    # Perbandingan di atas tidak menangkap nilai identik persis dari
+    # dua file; cek pasangan eksplisit:
+    [[ -n "$NSD_TUNNEL" && "${NSD_TUNNEL,,}" == "${NSD_HC,,}" ]] && NSD_NS_DUP="$NSD_TUNNEL"
+    [[ -n "$NSD_TUNNEL" && "${NSD_TUNNEL,,}" == "${NSD_XRAY,,}" ]] && NSD_NS_DUP="$NSD_TUNNEL"
+    [[ -n "$NSD_TUNNEL" && "${NSD_TUNNEL,,}" == "${NSD_NSDNS,,}" ]] && NSD_NS_DUP="$NSD_TUNNEL"
+    [[ -n "$NSD_HC" && "${NSD_HC,,}" == "${NSD_XRAY,,}" ]] && NSD_NS_DUP="$NSD_HC"
+    [[ -n "$NSD_HC" && "${NSD_HC,,}" == "${NSD_NSDNS,,}" ]] && NSD_NS_DUP="$NSD_HC"
+    [[ -n "$NSD_XRAY" && "${NSD_XRAY,,}" == "${NSD_NSDNS,,}" ]] && NSD_NS_DUP="$NSD_XRAY"
+    return 0
 }
 
 nsd_dns_tag() {
@@ -180,6 +199,9 @@ nsd_show_3path() {
         [[ -n "$NSD_TUNNEL" || -n "$NSD_HC" || -n "${NSD_NSDNS:-}" ]] || return 0
     fi
     acct_section "SLOWDNS"
+    acct_row "NS terpisah per aplikasi, jangan ditukar: satu NS tidak bisa"
+    acct_row "melayani dua handshake/mesin (server membedakan dari NS saja)."
+    [[ -n "${NSD_NS_DUP:-}" ]] && acct_row "PERINGATAN: NS $NSD_NS_DUP dipakai dua aplikasi sekaligus, buat NS terpisah di menu SlowDNS." 
     if [[ "$primary" == "xray" ]]; then
         acct_kv "NS Xray" "$NSD_XRAY" "$CY"; acct_kv "PubKey" "${NSD_PUB:--}"
         # NS 1FTunnel/HC sengaja tidak ditampilkan di akun Xray.
