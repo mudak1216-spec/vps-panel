@@ -139,7 +139,7 @@ _nsdns="$(first_line /etc/nsdns/nsdomain)"
 [[ -n "$_hc" ]] && ui_kv_plain "NS HC" "$_hc"
 [[ -n "$_xray" ]] && ui_kv_plain "NS Xray" "$_xray"
 [[ -n "$_nsdns" ]] && ui_kv_plain "NS NSDNS" "$_nsdns"
-ui_row "Service SlowDNS: $(svc_dot slowdns) | HC: $(svc_dot slowdns-hc) | Mux: $(svc_dot slowdns-mux) | NSDNS: $(svc_dot nsdns)"
+ui_row "Service SlowDNS: $(svc_dot slowdns) | 1FT: $(svc_dot slowdns-1ft) | HC: $(svc_dot slowdns-hc) | Mux: $(svc_dot slowdns-mux) | NSDNS: $(svc_dot nsdns)"
 ui_end
 ui_item 1 "Create Slowdns Account"
 ui_item 2 "Trial Slowdns Account"
@@ -248,11 +248,11 @@ case $opt in
     done
     echo ""
     ui_note "begin session terakhir (dnstt merged):"
-    journalctl -u slowdns.service -n 200 --no-pager 2>/dev/null | grep "begin session" | tail -3 || echo "(belum ada sesi masuk)"
+    journalctl -u slowdns-1ft.service -n 200 --no-pager 2>/dev/null | grep "begin session" | tail -3 || echo "(belum ada sesi masuk)"
     echo ""
     read -rp "Restart service SlowDNS (slowdns + slowdns-hc)? [y/N] " ans
     if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
-        systemctl restart slowdns.service slowdns-hc.service
+        systemctl restart slowdns.service slowdns-1ft.service slowdns-hc.service
         sleep 1
         for svc in slowdns slowdns-hc; do
             if systemctl is-active --quiet "$svc" 2>/dev/null; then ui_ok "$svc aktif"; else ui_err "$svc TIDAK aktif"; fi
@@ -272,26 +272,26 @@ case $opt in
     ;;
 16)
     clear
-    UNIT=/etc/systemd/system/slowdns.service
+    UNIT=/etc/systemd/system/slowdns-1ft.service
     if [[ ! -f "$UNIT" ]]; then
         ui_err "SlowDNS merged belum dipasang. Pilih opsi 10 dulu."
         echo ""
         read -n 1 -s -r -p "Tekan tombol apa saja untuk kembali ke menu"
         exec menu
     fi
-    if grep -q '^Environment=SLOWDNS_APP_LOCK=on' "$UNIT"; then
-        sed -i 's/^Environment=SLOWDNS_APP_LOCK=on/#Environment=SLOWDNS_APP_LOCK=on/' "$UNIT"
+    if grep -q '^Environment=SLOWDNS_APP_LOCK=1' "$UNIT"; then
+        sed -i 's/^Environment=SLOWDNS_APP_LOCK=1/#Environment=SLOWDNS_APP_LOCK=1/' "$UNIT"
         systemctl daemon-reload
-        systemctl restart slowdns.service
+        systemctl restart slowdns-1ft.service
         ui_ok "App Lock DIMATIKAN -- klien dnstt lain boleh tersambung lagi."
-    elif grep -q '^#Environment=SLOWDNS_APP_LOCK=on' "$UNIT"; then
-        sed -i 's/^#Environment=SLOWDNS_APP_LOCK=on/Environment=SLOWDNS_APP_LOCK=on/' "$UNIT"
+    elif grep -q '^#Environment=SLOWDNS_APP_LOCK=1' "$UNIT"; then
+        sed -i 's/^#Environment=SLOWDNS_APP_LOCK=1/Environment=SLOWDNS_APP_LOCK=1/' "$UNIT"
         systemctl daemon-reload
-        systemctl restart slowdns.service
+        systemctl restart slowdns-1ft.service
         ui_ok "App Lock DINYALAKAN -- hanya 1FTunnel >= 0.7.22 yang bisa tersambung."
         echo ""
         ui_note "Log (harus ada 'app lock on'):"
-        journalctl -u slowdns.service -n 20 --no-pager 2>/dev/null | grep -i "app lock" || echo "(baris 'app lock on' belum muncul -- cek journalctl -u slowdns.service)"
+        journalctl -u slowdns-1ft.service -n 20 --no-pager 2>/dev/null | grep -i "app lock" || echo "(baris 'app lock on' belum muncul -- cek journalctl -u slowdns-1ft.service)"
     else
         ui_err "Baris SLOWDNS_APP_LOCK tidak ditemukan di $UNIT -- unit mungkin sudah diubah manual."
     fi

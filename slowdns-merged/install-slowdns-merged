@@ -77,8 +77,10 @@ PUB_FILE="$SLOWDNS_DIR/server.pub"
 HC_KEY_FILE="$HC_DIR/server.key"         # kunci HC relay (terpisah)
 HC_PUB_FILE="$HC_DIR/server.pub"
 BIN_DNSTT="/usr/local/bin/dnstt-slowdns"
+BIN_1FT="/usr/local/bin/slowdns-1ft"
 BIN_HC="/usr/local/bin/slowdns-hc"
 UNIT_DNSTT="/etc/systemd/system/slowdns.service"
+UNIT_1FT="/etc/systemd/system/slowdns-1ft.service"
 UNIT_HC="/etc/systemd/system/slowdns-hc.service"
 UNIT_RULES="/etc/systemd/system/slowdns-rules.service"
 RULES_APPLY="/usr/local/sbin/ns-slowdns-rules-apply"
@@ -290,7 +292,7 @@ render_units() {
     tun="$(dom_tunnel)"; hc="$(dom_hc)"; xray="$(dom_xray)"
     [[ -n "$tun" && -n "$hc" && -n "$xray" ]] \
         || fail 'File domain belum lengkap (nsdomain/hc-domain/xray-domain). Jalankan install dulu.'
-    for t in slowdns.service slowdns-hc.service slowdns-rules.service; do
+    for t in slowdns.service slowdns-1ft.service slowdns-hc.service slowdns-rules.service; do
         [[ -f "$LIB_DIR/$t" ]] || fail "Template unit $t tidak ditemukan di $LIB_DIR."
     done
     # Upstream 1FTunnel resmi: SSH langsung. Dropbear :109 bila listen,
@@ -309,6 +311,14 @@ render_units() {
         && fail 'Template slowdns.service masih berisi placeholder sesudah substitusi.'
     install -o root -g root -m 0644 /tmp/slowdns.service.tmp "$UNIT_DNSTT"
     rm -f /tmp/slowdns.service.tmp
+    sed -e "s/__SSH_DOMAIN__/${tun}/g" \
+        -e "s/__SSH_UPSTREAM__/${ssh_upstream}/g" \
+        -e "s/__XRAY_DOMAIN__/${xray}/g" \
+        "$LIB_DIR/slowdns-1ft.service" > /tmp/slowdns-1ft.service.tmp
+    grep -q '__[A-Z_]*__' /tmp/slowdns-1ft.service.tmp \
+        && fail 'Template slowdns-1ft.service masih berisi placeholder sesudah substitusi.'
+    install -o root -g root -m 0644 /tmp/slowdns-1ft.service.tmp "$UNIT_1FT"
+    rm -f /tmp/slowdns-1ft.service.tmp
     sed -e "s/__HC_DOMAIN__/${hc}/g" \
         "$LIB_DIR/slowdns-hc.service" > /tmp/slowdns-hc.service.tmp
     grep -q '__[A-Z_]*__' /tmp/slowdns-hc.service.tmp \
@@ -394,11 +404,11 @@ print_info() {
     host="$(dom_host)"; tun="$(dom_tunnel)"; hc="$(dom_hc)"; xray="$(dom_xray)"
     pub="$(pub_dnstt)"; hpub="$(pub_hc)"
     say ''
-    say 'SELESAI -- SlowDNS merged aktif (satu dnstt :5300, 3 jalur).'
+    say 'SELESAI -- SlowDNS aktif (1FTunnel :5301 terpisah, HC merged :5300, NSDNS :15354).'
     say "  Host VPS      : $host"
-    say "  NS 1FTunnel   : $tun  -> SSH langsung (Dropbear 127.0.0.1:109 bila listen, selain itu mux 127.0.0.1:10053)"
+    say "  NS 1FTunnel   : $tun  -> slowdns-1ft :5301 (app-lock aktif) -> SSH langsung (Dropbear 127.0.0.1:109 bila listen, selain itu mux 127.0.0.1:10053)"
     say "  NS HC         : $hc  -> relay HC (127.0.0.1:15353)"
-    say "  NS Xray       : $xray  -> Xray WS (127.0.0.1:10001-10003)"
+    say "  NS Xray       : $xray  -> slowdns-1ft :5301 -> Xray WS (127.0.0.1:10001-10003)"
     [[ -n "$(dom_nsdns)" ]] && say "  NS NSDNS      : $(dom_nsdns)  -> NSDNS HC (127.0.0.1:10053, UDP :15354)"
     say "  PubKey dnstt  : $pub"
     [[ -n "$(pub_nsdns)" ]] && say "  PubKey NSDNS  : $(pub_nsdns)"
@@ -463,32 +473,38 @@ do_install() {
 
     # Verifikasi hash binary SEBELUM deploy (tangkap output dulu baru grep
     # -- pola "sha256sum -c | grep -q" + pipefail bisa gagal palsu SIGPIPE).
-    local arch bin_name sums_out
+    local arch bin_name bin_1ft sums_out
     arch="$(uname -m)"
     case "$arch" in
-        x86_64)  bin_name="dnstt-server-linux-amd64" ;;
-        aarch64) bin_name="dnstt-server-linux-arm64" ;;
+        x86_64)  bin_name="dnstt-server-linux-amd64"; bin_1ft="slowdns-1ft-linux-amd64" ;;
+        aarch64) bin_name="dnstt-server-linux-arm64"; bin_1ft="slowdns-1ft-linux-arm64" ;;
         *) fail "Arsitektur $arch tidak didukung (hanya x86_64 / aarch64)." ;;
     esac
     [[ -f "$LIB_DIR/$bin_name" ]] || fail "Binary $bin_name tidak ada di $LIB_DIR."
+    [[ -f "$LIB_DIR/$bin_1ft" ]] || fail "Binary $bin_1ft tidak ada di $LIB_DIR."
     [[ -f "$LIB_DIR/SHA256SUMS" ]] || fail "SHA256SUMS tidak ada di $LIB_DIR."
     [[ -f "$LIB_DIR/slowdns-hc" ]] || fail "Binary slowdns-hc tidak ada di $LIB_DIR."
     sums_out="$(cd "$LIB_DIR" && sha256sum -c SHA256SUMS 2>&1 || true)"
     echo "$sums_out" | grep -q "^$bin_name: OK$" \
         || fail "Verifikasi sha256 $bin_name GAGAL. Jangan pakai binary ini."
+    echo "$sums_out" | grep -q "^$bin_1ft: OK$" \
+        || fail "Verifikasi sha256 $bin_1ft GAGAL. Jangan pakai binary ini."
     echo "$sums_out" | grep -q "^slowdns-hc: OK$" \
         || fail "Verifikasi sha256 slowdns-hc GAGAL. Jangan pakai binary ini."
-    say "sha256 $bin_name + slowdns-hc OK."
+    say "sha256 $bin_name + $bin_1ft + slowdns-hc OK."
 
     # Deploy binary (nama baru dnstt-slowdns -- jangan tertukar dengan
     # dnstt lama /etc/slowdns/dnstt-server atau dnstt-1ftunnel).
     install -o root -g root -m 0755 "$LIB_DIR/$bin_name" "$BIN_DNSTT"
+    install -o root -g root -m 0755 "$LIB_DIR/$bin_1ft" "$BIN_1FT"
     install -o root -g root -m 0755 "$LIB_DIR/slowdns-hc" "$BIN_HC"
     # Smoke test: kedua binary bisa -gen-key.
     local wd
     wd="$(mktemp -d /tmp/ns-merged-smoke.XXXXXX)"
     (cd "$wd" && "$BIN_DNSTT" -gen-key -privkey-file k -pubkey-file p) >/dev/null 2>&1 \
         || { rm -rf -- "$wd"; fail 'Smoke test dnstt-slowdns -gen-key gagal.'; }
+    (cd "$wd" && "$BIN_1FT" -gen-key -privkey-file k1ft -pubkey-file p1ft) >/dev/null 2>&1 \
+        || { rm -rf -- "$wd"; fail 'Smoke test slowdns-1ft -gen-key gagal.'; }
     (cd "$wd" && "$BIN_HC" -gen-key -privkey-file k2 -pubkey-file p2) >/dev/null 2>&1 \
         || { rm -rf -- "$wd"; fail 'Smoke test slowdns-hc -gen-key gagal.'; }
     rm -rf -- "$wd"
@@ -524,10 +540,13 @@ do_install() {
     systemctl enable slowdns.service >/dev/null 2>&1 || true
     systemctl restart slowdns.service || fail 'SlowDNS merged gagal start; periksa journalctl -u slowdns.service.'
     wait_listen 5300 '\(\*\|0\.0\.0\.0\):5300' || fail 'SlowDNS merged tidak mendengarkan di *:5300 (harus semua interface, bukan 127.0.0.1).'
+    systemctl enable slowdns-1ft.service >/dev/null 2>&1 || true
+    systemctl restart slowdns-1ft.service || fail 'SlowDNS 1FTunnel gagal start; periksa journalctl -u slowdns-1ft.service.'
+    wait_listen 5301 '\(\*\|0\.0\.0\.0\):5301' || fail 'SlowDNS 1FTunnel tidak mendengarkan di *:5301.'
     systemctl enable slowdns-hc.service >/dev/null 2>&1 || true
     systemctl restart slowdns-hc.service || fail 'slowdns-hc gagal start; periksa journalctl -u slowdns-hc.service.'
     wait_listen 15353 "127.0.0.1:15353" || fail 'slowdns-hc tidak mendengarkan di 127.0.0.1:15353.'
-    for svc in slowdns slowdns-hc slowdns-mux; do
+    for svc in slowdns slowdns-1ft slowdns-hc slowdns-mux; do
         systemctl is-active --quiet "$svc" || fail "Service $svc tidak aktif setelah restart."
     done
     # Xray panel harus tetap jalan (rute -xray-route menunjuk ke sana).
@@ -548,11 +567,12 @@ do_status() {
     say "PubKey NSDNS: $(pub_nsdns)"
     say "PubKey HC   : ${hpub:-'-'}"
     say "Merged      : $([[ -f "$MERGED_MARKER" ]] && echo 'ya (v58.5)' || echo 'belum')"
-    for svc in slowdns slowdns-hc slowdns-mux xray nsdns ns-dns-demux; do
+    for svc in slowdns slowdns-1ft slowdns-hc slowdns-mux xray nsdns ns-dns-demux; do
         if systemctl is-active --quiet "$svc" 2>/dev/null; then say "  $svc: aktif"; else say "  $svc: TIDAK aktif"; fi
     done
     say 'Listener UDP:'
     ss -H -uln "sport = :5300" 2>/dev/null | sed 's/^/  /' || true
+    ss -H -uln "sport = :5301" 2>/dev/null | sed 's/^/  /' || true
     ss -H -uln "sport = :15353" 2>/dev/null | sed 's/^/  /' || true
     say 'Aturan DNAT :53 -> demux 127.0.0.1:5353 (v81):'
     { iptables -t nat -S SLOWDNS_MERGED 2>/dev/null | grep -E 'dport 53.*DNAT.*127.0.0.1:5353' || true; } | sed 's/^/  /'
@@ -935,7 +955,7 @@ do_autopoint() {
             host="$new_host"; tun="$new_tun"; hc="$new_hc"; xray="$new_xray"
             write_domain_files "$host" "$tun" "$hc" "$xray"
             render_units
-            systemctl restart slowdns.service slowdns-hc.service 2>/dev/null || true
+            systemctl restart slowdns.service slowdns-1ft.service slowdns-hc.service 2>/dev/null || true
         fi
     fi
     # Self-NS delegation tunnel/HC/Xray (bukti installer Klmpk

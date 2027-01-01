@@ -119,7 +119,7 @@ fetch_all "install-slowdns-merged ns-slowdns-rules-apply cf-lib.sh" slowdns-merg
 # Installer NSDNS (nama NS pendek) dari root repo.
 TOTAL=$((TOTAL+1))
 if download "${BASE}install-nsdns.sh" "$STAGE_DIR/install-nsdns.sh" && check_script "$STAGE_DIR/install-nsdns.sh"; then OK_COUNT=$((OK_COUNT+1)); else FAILED="$FAILED install-nsdns.sh(unduh)"; fi
-fetch_all "slowdns.service slowdns-hc.service slowdns-rules.service" slowdns-merged unit
+fetch_all "slowdns.service slowdns-1ft.service slowdns-hc.service slowdns-rules.service" slowdns-merged unit
 # ns-udpgw (python, /usr/local/bin): dulu tidak ikut update, jadi
 # perbaikan protokol UDPGW tidak pernah sampai ke VPS.
 fetch_all "ns-udpgw" media python
@@ -142,7 +142,7 @@ for f in ns-dns-demux-linux-amd64 ns-dns-demux-linux-arm64 ns-dns-demux.service 
     fi
 done
 # Binary dnstt accept-payload 1FTunnel + SHA256SUMS
-for f in dnstt-server-linux-amd64 dnstt-server-linux-arm64 SHA256SUMS; do
+for f in dnstt-server-linux-amd64 dnstt-server-linux-arm64 slowdns-1ft-linux-amd64 slowdns-1ft-linux-arm64 SHA256SUMS; do
     TOTAL=$((TOTAL+1))
     if download "${BASE}slowdns-merged/$f" "$STAGE_DIR/slowdns-merged/$f" && [[ -s "$STAGE_DIR/slowdns-merged/$f" ]]; then
         OK_COUNT=$((OK_COUNT+1))
@@ -225,11 +225,11 @@ for f in install-slowdns-merged ns-slowdns-rules-apply cf-lib.sh; do
     [[ -s "$STAGE_DIR/slowdns-merged/$f" ]] && install_one "$STAGE_DIR/slowdns-merged/$f" "$MERGED_LIB/$f" 755
 done
 [[ -s "$STAGE_DIR/install-nsdns.sh" ]] && install_one "$STAGE_DIR/install-nsdns.sh" "$SBIN_DIR/ns-nsdns-setup" 750
-for f in slowdns.service slowdns-hc.service slowdns-rules.service; do
+for f in slowdns.service slowdns-1ft.service slowdns-hc.service slowdns-rules.service; do
     [[ -s "$STAGE_DIR/slowdns-merged/$f" ]] && install_one "$STAGE_DIR/slowdns-merged/$f" "$MERGED_LIB/$f" 644
 done
 [[ -s "$STAGE_DIR/slowdns-merged/install-slowdns-merged" ]] && install_one "$STAGE_DIR/slowdns-merged/install-slowdns-merged" "$SBIN_DIR/ns-slowdns-setup" 750
-for f in dnstt-server-linux-amd64 dnstt-server-linux-arm64; do
+for f in dnstt-server-linux-amd64 dnstt-server-linux-arm64 slowdns-1ft-linux-amd64 slowdns-1ft-linux-arm64; do
     [[ -s "$STAGE_DIR/slowdns-merged/$f" ]] && install_one "$STAGE_DIR/slowdns-merged/$f" "$MERGED_LIB/$f" 755
 done
 [[ -s "$STAGE_DIR/slowdns-merged/SHA256SUMS" ]] && install_one "$STAGE_DIR/slowdns-merged/SHA256SUMS" "$MERGED_LIB/SHA256SUMS" 644
@@ -266,7 +266,7 @@ if [[ "${NS_UPDATE_SKIP_SLOWDNS:-0}" != "1" && -f /etc/slowdns/merged && -s /etc
     if "$SBIN_DIR/ns-slowdns-setup" install; then
         echo -e "${G}SlowDNS merged terupdate.${NC}"
     else
-        echo -e "${R}Update SlowDNS merged gagal; periksa journalctl -u slowdns.service${NC}"
+        echo -e "${R}Update SlowDNS gagal; periksa journalctl -u slowdns.service -u slowdns-1ft.service${NC}"
         INSTALL_FAILED="$INSTALL_FAILED slowdns-merged-install"
     fi
 fi

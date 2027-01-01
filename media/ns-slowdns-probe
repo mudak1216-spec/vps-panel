@@ -7,7 +7,8 @@ dibuang (NSDNS) sehingga resolver operator memvonis delegasi mati.
 Juga routing nsinject- peka huruf: query 0x20 huruf-campur nyasar
 ke dnstt -> NXDOMAIN. Probe v79 karena itu WAJIB, per mode:
   (a) backend poll frame VALID langsung: SlowDNS TXT poll dnstt
-      127.0.0.1:5300 dan NSDNS type61 poll 127.0.0.1:15354,
+      127.0.0.1:5301, HC type61 poll merged 127.0.0.1:5300,
+      dan NSDNS type61 poll 127.0.0.1:15354,
       keduanya wajib NOERROR;
   (b) backend apex lewat demux 127.0.0.1:5353 qtype NS dengan
       QNAME huruf-campur, wajib NOERROR;
@@ -40,7 +41,8 @@ tanpa SlowDNS). Exit 0 hanya bila semua yang terkonfigurasi OK.
 Domain dibaca dari /etc/slowdns/nsdomain + /etc/nsdns/nsdomain.
 Override untuk pengujian (env): NS_PROBE_SLOWDNS_DOMAIN,
 NS_PROBE_NSDNS_DOMAIN, NS_PROBE_SLOWDNS_FILE, NS_PROBE_NSDNS_FILE,
-NS_PROBE_BACKEND_HOST, NS_PROBE_SLOWDNS_PORT, NS_PROBE_NSDNS_PORT,
+NS_PROBE_BACKEND_HOST, NS_PROBE_1FTUNNEL_PORT, NS_PROBE_HC_PORT,
+NS_PROBE_NSDNS_PORT,
 NS_PROBE_RESOLVERS (koma), NS_PROBE_TIMEOUT (detik),
 NS_PROBE_SKIP_PUBLIC=1, NS_PROBE_SKIP_RULES=1, NS_PROBE_APEX_PORT,
 NS_IPTABLES.
@@ -325,7 +327,7 @@ def check_rules(slowdns_domain, nsdns_domain):
         # v80: tepat satu tujuan DNAT demux :5353; DNAT langsung ke
         # backend lama (5354/15354/5300) = pinning, wajib tidak ada.
         ok = "DNAT" in chain and "127.0.0.1:5353" in chain
-        for old in ("127.0.0.1:5354", "127.0.0.1:15354", "127.0.0.1:5300"):
+        for old in ("127.0.0.1:5354", "127.0.0.1:15354", "127.0.0.1:5300", "127.0.0.1:5301"):
             if old in chain:
                 ok = False
     # Counter paket: bukti query benar-benar melewati chain (naik
@@ -351,7 +353,8 @@ def main():
     except ValueError:
         pass
     backend_host = env("NS_PROBE_BACKEND_HOST", "127.0.0.1")
-    slow_port = int(env("NS_PROBE_SLOWDNS_PORT", "5300") or "5300")
+    slow_port = int(env("NS_PROBE_1FTUNNEL_PORT", env("NS_PROBE_SLOWDNS_PORT", "5301")) or "5301")
+    hc_port = int(env("NS_PROBE_HC_PORT", "5300") or "5300")
     nsdns_port = int(env("NS_PROBE_NSDNS_PORT", "15354") or "15354")
     apex_port = int(env("NS_PROBE_DEMUX_PORT", env("NS_PROBE_APEX_PORT", "5353")) or "5353")
     resolvers = [r.strip() for r in
@@ -361,6 +364,8 @@ def main():
 
     slow_domain = read_domain("NS_PROBE_SLOWDNS_DOMAIN",
                               "NS_PROBE_SLOWDNS_FILE", "/etc/slowdns/nsdomain")
+    hc_domain = read_domain("NS_PROBE_HC_DOMAIN",
+                            "NS_PROBE_HC_FILE", "/etc/slowdns/hc-domain")
     nsdns_domain = read_domain("NS_PROBE_NSDNS_DOMAIN",
                                "NS_PROBE_NSDNS_FILE", "/etc/nsdns/nsdomain")
 
@@ -369,6 +374,9 @@ def main():
     slow_ok, _ = probe_mode("SLOWDNS", slow_domain, backend_host, slow_port,
                             QTYPE_TXT, apex_port, resolvers, timeout,
                             skip_public)
+    hc_ok, _ = probe_mode("SLOWDNS_HC", hc_domain, backend_host, hc_port,
+                          QTYPE_61, apex_port, resolvers, timeout,
+                          skip_public)
     nsdns_ok, _ = probe_mode("NSDNS", nsdns_domain, backend_host, nsdns_port,
                              QTYPE_61, apex_port, resolvers, timeout,
                              skip_public)
@@ -398,10 +406,11 @@ def main():
     rules_ok = check_rules(slow_domain, nsdns_domain)
 
     print("SLOWDNS_PROBE_OK=%d" % (1 if slow_ok else 0))
+    print("SLOWDNS_HC_PROBE_OK=%d" % (1 if hc_ok else 0))
     print("NSDNS_PROBE_OK=%d" % (1 if nsdns_ok else 0))
     print("SLOWDNS_RULES_OK=%d" % (1 if rules_ok else 0))
     print("SLOWDNS_DEMUX_OK=%d" % (1 if demux_ok else 0))
-    return 0 if (slow_ok and nsdns_ok and rules_ok and demux_ok) else 1
+    return 0 if (slow_ok and hc_ok and nsdns_ok and rules_ok and demux_ok) else 1
 
 
 if __name__ == "__main__":

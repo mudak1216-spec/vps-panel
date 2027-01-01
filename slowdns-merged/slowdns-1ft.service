@@ -1,0 +1,23 @@
+[Unit]
+Description=SlowDNS 1FTunnel server (NS TUNNELING VIP, backend terpisah)
+After=network-online.target slowdns-mux.service ns-dns-demux.service
+Wants=network-online.target slowdns-mux.service ns-dns-demux.service
+
+[Service]
+User=dnstt
+ExecStartPre=+/usr/local/sbin/ns-slowdns-rules-apply apply
+ExecStart=/usr/local/bin/slowdns-1ft -udp :5301 -privkey-file /etc/slowdns/server.key -mtu 1232 -xray-domain __XRAY_DOMAIN__ -xray-route /vless=127.0.0.1:10001,/vmess=127.0.0.1:10002,/trojan-ws=127.0.0.1:10003 __SSH_DOMAIN__ __SSH_UPSTREAM__
+Environment=SLOWDNS_APP_LOCK=1
+Environment=SLOWDNS_KCP_WINDOW=2048
+Environment=SLOWDNS_KCP_INTERVAL=10
+Environment=SLOWDNS_KCP_ACK_NODELAY=1
+Environment=GOGC=300
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -125,6 +125,7 @@ if command -v flock >/dev/null 2>&1; then
 fi
 
 LISTEN="${SLOWDNS_LISTEN_PORT:-5300}"
+ONEFT_PORT="${SLOWDNS_1FTUNNEL_PORT:-5301}"
 CHAIN="SLOWDNS_MERGED"
 NSDNS_PORT=15354
 APEX_PORT=5354
@@ -356,7 +357,7 @@ clean_other_backend() {
 # paket hasil DNAT ke 127.0.0.1:5300/15354). Buka portnya di sana juga.
 open_host_firewall() {
     local ports="53" p
-    slowdns_configured && ports="$ports $LISTEN"
+    slowdns_configured && ports="$ports $LISTEN $ONEFT_PORT"
     nsdns_configured && ports="$ports $NSDNS_PORT"
     { slowdns_configured || nsdns_configured; } && ports="$ports $DEMUX_PORT"
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
@@ -390,11 +391,11 @@ open_host_firewall() {
         say "NFT_UDP53=no-inet-filter-input"
         return 0
     fi
-    if printf '%s' "$chain_dump" | grep -qE 'policy drop|udp dport (53|5300|15354).*drop|drop.*udp dport'; then
-        say "PERINGATAN: ruleset nft inet filter input men-drop (policy/rule) yang bisa memblokir UDP 53/5300/15354."
+    if printf '%s' "$chain_dump" | grep -qE 'policy drop|udp dport (53|5300|5301|15354).*drop|drop.*udp dport'; then
+        say "PERINGATAN: ruleset nft inet filter input men-drop (policy/rule) yang bisa memblokir UDP 53/5300/5301/15354."
         if printf '%s' "$chain_dump" | grep -qE 'udp dport \{[^}]*53[^}]*\} accept'; then
             say "NFT_UDP53_ACCEPT=already"
-        elif nft insert rule inet filter input udp dport "{ 53, $DEMUX_PORT, $LISTEN, $NSDNS_PORT }" accept 2>/dev/null; then
+        elif nft insert rule inet filter input udp dport "{ 53, $DEMUX_PORT, $LISTEN, $ONEFT_PORT, $NSDNS_PORT }" accept 2>/dev/null; then
             say "NFT_UDP53_ACCEPT=1"
         else
             say "NFT_UDP53_ACCEPT=0 (gagal menyisipkan accept nft; periksa: nft list ruleset)"
@@ -637,7 +638,8 @@ apply_rules6() {
     "$IP6T" -C INPUT -p udp --dport 53 -j ACCEPT 2>/dev/null || "$IP6T" -I INPUT -p udp --dport 53 -j ACCEPT 2>/dev/null || true
     "$IP6T" -C INPUT -i lo -p udp --dport "$LISTEN" -j ACCEPT 2>/dev/null || "$IP6T" -I INPUT -i lo -p udp --dport "$LISTEN" -j ACCEPT 2>/dev/null || true
     if nsdns_configured; then
-        "$IP6T" -C INPUT -i lo -p udp --dport "$NSDNS_PORT" -j ACCEPT 2>/dev/null || "$IP6T" -I INPUT -i lo -p udp --dport "$NSDNS_PORT" -j ACCEPT 2>/dev/null || true
+        "$IP6T" -C INPUT -i lo -p udp --dport "$ONEFT_PORT" -j ACCEPT 2>/dev/null || "$IP6T" -I INPUT -i lo -p udp --dport "$ONEFT_PORT" -j ACCEPT 2>/dev/null || true
+    "$IP6T" -C INPUT -i lo -p udp --dport "$NSDNS_PORT" -j ACCEPT 2>/dev/null || "$IP6T" -I INPUT -i lo -p udp --dport "$NSDNS_PORT" -j ACCEPT 2>/dev/null || true
     fi
     "$IP6T" -C INPUT -i lo -p udp --dport "$DEMUX_PORT" -j ACCEPT 2>/dev/null || "$IP6T" -I INPUT -i lo -p udp --dport "$DEMUX_PORT" -j ACCEPT 2>/dev/null || true
     say "  IPv6: aturan SlowDNS/NSDNS cermin DNAT ::1 terpasang (ip6tables)."
@@ -700,7 +702,7 @@ apply_rules() {
     clean_other_backend
     open_host_firewall
 
-    say "Aturan SlowDNS aktif v81: UDP 53 -> DNAT 127.0.0.1:${DEMUX_PORT} ns-dns-demux (apex NOERROR inline / nsinject- -> NSDNS :${NSDNS_PORT} / umum -> dnstt :${LISTEN}, routing per paket); PREROUTING saja, NOTRACK UDP 53 dibersihkan, backend $IPTABLES_BACKEND."
+    say "Aturan SlowDNS aktif v81: UDP 53 -> DNAT 127.0.0.1:${DEMUX_PORT} ns-dns-demux (apex NOERROR inline / nsinject- -> NSDNS :${NSDNS_PORT} / 1FTunnel+Xray -> slowdns-1ft :${ONEFT_PORT} / HC -> dnstt :${LISTEN}, routing per paket); PREROUTING saja, NOTRACK UDP 53 dibersihkan, backend $IPTABLES_BACKEND."
     "$IPT" -C INPUT -p udp --dport 53 -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -p udp --dport 53 -j ACCEPT
     # INPUT loopback untuk paket hasil DNAT: iif tetap interface luar
     # walau daddr 127.0.0.1, jadi accept -d 127.0.0.1 DAN -i lo.
@@ -710,7 +712,10 @@ apply_rules() {
         "$IPT" -C INPUT -p udp --dport "$LISTEN" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -p udp --dport "$LISTEN" -j ACCEPT
     fi
     if nsdns_configured; then
-        "$IPT" -C INPUT -d 127.0.0.1 -p udp --dport "$NSDNS_PORT" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -d 127.0.0.1 -p udp --dport "$NSDNS_PORT" -j ACCEPT
+        "$IPT" -C INPUT -d 127.0.0.1 -p udp --dport "$ONEFT_PORT" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -d 127.0.0.1 -p udp --dport "$ONEFT_PORT" -j ACCEPT
+    "$IPT" -C INPUT -i lo -p udp --dport "$ONEFT_PORT" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -i lo -p udp --dport "$ONEFT_PORT" -j ACCEPT
+    "$IPT" -C INPUT -p udp --dport "$ONEFT_PORT" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -p udp --dport "$ONEFT_PORT" -j ACCEPT
+    "$IPT" -C INPUT -d 127.0.0.1 -p udp --dport "$NSDNS_PORT" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -d 127.0.0.1 -p udp --dport "$NSDNS_PORT" -j ACCEPT
         "$IPT" -C INPUT -i lo -p udp --dport "$NSDNS_PORT" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -i lo -p udp --dport "$NSDNS_PORT" -j ACCEPT
         "$IPT" -C INPUT -p udp --dport "$NSDNS_PORT" -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -p udp --dport "$NSDNS_PORT" -j ACCEPT
     fi
@@ -735,7 +740,7 @@ apply_rules() {
         if slowdns_configured || nsdns_configured; then
             [[ "${NS_DEMUX_LISTEN_CHECK:-}" == "skip" ]] || udp_listen "$DEMUX_PORT" || return 1
             printf '%s\n' "$chain_dump" | grep -q "DNAT.*127.0.0.1:$DEMUX_PORT" || return 1
-            if printf '%s\n' "$chain_dump" | grep -qE "DNAT.*127\.0\.0\.1:($APEX_PORT|$NSDNS_PORT|$LISTEN)([^0-9]|$)"; then
+            if printf '%s\n' "$chain_dump" | grep -qE "DNAT.*127\.0\.0\.1:($APEX_PORT|$NSDNS_PORT|$LISTEN|$ONEFT_PORT)([^0-9]|$)"; then
                 return 1
             fi
         fi
