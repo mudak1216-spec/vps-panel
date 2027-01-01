@@ -702,7 +702,7 @@ apply_rules() {
     clean_other_backend
     open_host_firewall
 
-    say "Aturan SlowDNS aktif v81: UDP 53 -> DNAT 127.0.0.1:${DEMUX_PORT} ns-dns-demux (apex NOERROR inline / nsinject- -> NSDNS :${NSDNS_PORT} / 1FTunnel+Xray -> slowdns-1ft :${ONEFT_PORT} / HC -> dnstt :${LISTEN}, routing per paket); PREROUTING saja, NOTRACK UDP 53 dibersihkan, backend $IPTABLES_BACKEND."
+    say "Aturan SlowDNS aktif v83: UDP 53 -> DNAT 127.0.0.1:${DEMUX_PORT} ns-dns-demux (apex NOERROR inline / nsinject- -> NSDNS :${NSDNS_PORT} / 1FTunnel+Xray -> slowdns-1ft :${ONEFT_PORT} / HC -> dnstt :${LISTEN}, routing per paket); PREROUTING saja, NOTRACK UDP 53 dibersihkan, backend $IPTABLES_BACKEND."
     "$IPT" -C INPUT -p udp --dport 53 -j ACCEPT 2>/dev/null || "$IPT" -I INPUT -p udp --dport 53 -j ACCEPT
     # INPUT loopback untuk paket hasil DNAT: iif tetap interface luar
     # walau daddr 127.0.0.1, jadi accept -d 127.0.0.1 DAN -i lo.
