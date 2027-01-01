@@ -34,7 +34,28 @@ bash <(curl -Ls https://raw.githubusercontent.com/mudak1216-spec/vps-panel/main/
   sudah aktif, sehingga service mati tidak pernah hidup lagi
   (log Dark VPN 2027-01-01: UDPGW tidak tersedia).
 
+Rollback NSDNS (2027-01-01, hanya perbaikan koneksi): sesudah
+Update Script v84 jalur NSDNS (`nsinject-ha` demux →
+`127.0.0.1:15354`) tidak menjawab (ans0/resp0), padahal log
+15:36 vc123 konek ping 68-80 ms. Penyebab di sisi update:
+binary `/opt/nsdns/nsdns-server` terganti build 2.7.34 adaptive
+lalu di-restart `||true` tanpa verifikasi/rollback.
+
+- Binary NSDNS server amd64 + arm64 di-rollback ke build basis
+  v83 2.7.25 terakhir terbukti (dari riwayat git commit
+  `5911f01`). SHA-256 amd64
+  `b08649ce7d378259824736e2dbcc47b92bbb62660ad170d5cae8bdb6b810876d`,
+  arm64
+  `7e8057a630b3cf0a83551a4d2c1013638d678ef454ff2e421e564f06c977f399`.
+- Kunci/material/domain/routing/MTU/DNAT, app-lock v84, dan
+  UDPGW tidak diubah.
+- Menu **Update Script** kini me-restart `nsdns.service` sesudah
+  installer SlowDNS, memverifikasi hash binary rollback +
+  `is-active` + listen UDP `:15354`, dan mencetak `NSDNS_OK=1`;
+  bila gagal mencetak `NSDNS_OK=0` dan update dinyatakan gagal
+  (tidak lagi ditelan `||true`).
+
 Catatan: belum terbukti live sampai update dijalankan di VPS lalu
 dites dari 1FTunnel dan Dark VPN (HC/NSDNS sebagai kontrol).
 Restart `slowdns-1ft` memutus sesi 1FTunnel/Xray aktif sesaat;
-HC/NSDNS tidak disentuh update ini.
+restart `nsdns.service` memutus sesi NSDNS aktif sesaat.

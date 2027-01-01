@@ -124,7 +124,7 @@ fetch_all "slowdns.service slowdns-1ft.service slowdns-hc.service slowdns-rules.
 # perbaikan protokol UDPGW tidak pernah sampai ke VPS.
 fetch_all "ns-udpgw" media python
 fetch_all "udp-mini-1.service udp-mini-2.service udp-mini-3.service" media unit
-# Binary NSDNS server cepat (batch EDNS besar)
+# Binary NSDNS server rollback basis v83 (2.7.25, terakhir terbukti konek)
 for f in nsdns-server nsdns-server-arm64; do
     TOTAL=$((TOTAL+1))
     if download "${BASE}nsdns/$f" "$STAGE_DIR/nsdns/$f" && [[ -s "$STAGE_DIR/nsdns/$f" ]]; then
@@ -243,12 +243,28 @@ for f in dnstt-server-linux-amd64 dnstt-server-linux-arm64 slowdns-1ft-linux-amd
     [[ -s "$STAGE_DIR/slowdns-merged/$f" ]] && install_one "$STAGE_DIR/slowdns-merged/$f" "$MERGED_LIB/$f" 755
 done
 [[ -s "$STAGE_DIR/slowdns-merged/SHA256SUMS" ]] && install_one "$STAGE_DIR/slowdns-merged/SHA256SUMS" "$MERGED_LIB/SHA256SUMS" 644
-# Pasang NSDNS server baru + restart bila terpasang
-case "$(uname -m)" in aarch64|arm64) NSDNS_NEW=nsdns-server-arm64;; *) NSDNS_NEW=nsdns-server;; esac
+# Pasang binary NSDNS rollback basis v83 (2.7.25). Restart + verifikasi
+# dilakukan SESUDAH installer SlowDNS di bawah, bukan di sini, supaya
+# keadaan akhir yang diverifikasi adalah keadaan sesudah semua installer.
+# Kunci/material/domain/routing/MTU/DNAT tidak disentuh.
+case "$(uname -m)" in
+    aarch64|arm64)
+        NSDNS_NEW=nsdns-server-arm64
+        NSDNS_EXPECTED_SHA256="7e8057a630b3cf0a83551a4d2c1013638d678ef454ff2e421e564f06c977f399" ;;
+    *)
+        NSDNS_NEW=nsdns-server
+        NSDNS_EXPECTED_SHA256="b08649ce7d378259824736e2dbcc47b92bbb62660ad170d5cae8bdb6b810876d" ;;
+esac
+NSDNS_BINARY_INSTALLED=0
 if [[ -s "$STAGE_DIR/nsdns/$NSDNS_NEW" && -d /opt/nsdns ]]; then
-    install_one "$STAGE_DIR/nsdns/$NSDNS_NEW" "/opt/nsdns/nsdns-server" 755
-    systemctl restart nsdns.service >/dev/null 2>&1 || true
-    echo -e "${G}NSDNS server terupdate & restart.${NC}"
+    if install_one "$STAGE_DIR/nsdns/$NSDNS_NEW" "/opt/nsdns/nsdns-server" 755; then
+        NSDNS_BINARY_INSTALLED=1
+        echo -e "${G}Binary NSDNS rollback 2.7.25 terpasang; restart sesudah installer SlowDNS.${NC}"
+    else
+        echo -e "${R}Gagal memasang binary NSDNS rollback ke /opt/nsdns/nsdns-server.${NC}"
+    fi
+else
+    echo -e "${R}Binary NSDNS rollback / direktori /opt/nsdns tidak ditemukan.${NC}"
 fi
 mkdir -p /usr/local/bin 2>/dev/null || true
 [[ -s "$STAGE_DIR/media/ns-udpgw" ]] && install_one "$STAGE_DIR/media/ns-udpgw" "/usr/local/bin/ns-udpgw" 755
@@ -297,6 +313,44 @@ if [[ "${NS_UPDATE_SKIP_SLOWDNS:-0}" != "1" && -x "$SBIN_DIR/ns-slowdns-setup" ]
         echo -e "${R}Update SlowDNS gagal; periksa journalctl -u slowdns.service -u slowdns-1ft.service${NC}"
         INSTALL_FAILED="$INSTALL_FAILED slowdns-merged-install"
     fi
+fi
+
+# NSDNS: restart sesudah installer SlowDNS, lalu verifikasi nyata
+# (hash binary rollback + service aktif + listen UDP :15354).
+# Kegagalan TIDAK ditelan ||true: NSDNS_OK=0 dan update gagal jelas.
+NSDNS_OK=1
+[[ "$NSDNS_BINARY_INSTALLED" -eq 1 ]] || NSDNS_OK=0
+if command -v sha256sum >/dev/null 2>&1 && [[ -s /opt/nsdns/nsdns-server ]]; then
+    NSDNS_ACTUAL_SHA256="$(sha256sum /opt/nsdns/nsdns-server 2>/dev/null | awk '{print $1}')"
+    [[ "$NSDNS_ACTUAL_SHA256" == "$NSDNS_EXPECTED_SHA256" ]] || NSDNS_OK=0
+else
+    NSDNS_OK=0
+fi
+if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl daemon-reload >/dev/null 2>&1 || NSDNS_OK=0
+    systemctl restart nsdns.service >/dev/null 2>&1 || NSDNS_OK=0
+    systemctl is-active --quiet nsdns.service || NSDNS_OK=0
+else
+    NSDNS_OK=0
+fi
+if command -v ss >/dev/null 2>&1; then
+    NSDNS_LISTEN=0
+    for _ in $(seq 1 25); do
+        if ss -H -uln 'sport = :15354' 2>/dev/null | grep -q .; then NSDNS_LISTEN=1; break; fi
+        sleep 0.2
+    done
+    [[ "$NSDNS_LISTEN" -eq 1 ]] || NSDNS_OK=0
+else
+    NSDNS_OK=0
+fi
+if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl is-active --quiet nsdns.service || NSDNS_OK=0
+fi
+if [[ "$NSDNS_OK" -eq 1 ]]; then
+    echo -e "${G}NSDNS_OK=1 (rollback 2.7.25, nsdns.service aktif, listen UDP :15354)${NC}"
+else
+    echo -e "${R}NSDNS_OK=0; NSDNS belum terverifikasi, periksa journalctl -u nsdns.service${NC}"
+    INSTALL_FAILED="$INSTALL_FAILED nsdns-verify"
 fi
 
 if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
