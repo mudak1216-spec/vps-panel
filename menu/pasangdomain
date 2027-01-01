@@ -76,10 +76,13 @@ IP=$(curl -4 -fsS https://ipv4.icanhazip.com) || {
 
 HOST_LABEL="$(random_host_label)"
 HOST_DOMAIN="${HOST_LABEL}.${DOMAIN}"
-NS_TUNNEL="ns-$(random_suffix).${DOMAIN}"
-NS_HC="slow-$(random_suffix).${DOMAIN}"
-NS_XRAY="nsx-$(random_suffix).${DOMAIN}"
-NS_NSDNS="nsinject-$(random_suffix).${DOMAIN}"
+# NS pendek: label 4 karakter langsung di bawah zona, tanpa awalan
+# panjang/bersarang -- total panjang NS minimal untuk payload SlowDNS.
+# NSDNS wajib awalan nsinject- (routing demux), suffix dipendekkan 2.
+NS_TUNNEL="$(random_host_label).${DOMAIN}"
+NS_HC="$(random_host_label).${DOMAIN}"
+NS_XRAY="$(random_host_label).${DOMAIN}"
+NS_NSDNS="nsinject-$(random_suffix | cut -c1-2).${DOMAIN}"
 
 echo -e "Host VPS        : ${G}${HOST_DOMAIN}${NC}"
 echo -e "NS 1FTunnel     : ${G}${NS_TUNNEL}${NC}"
