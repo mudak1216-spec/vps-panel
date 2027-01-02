@@ -58,7 +58,7 @@ echo -e "${Y}──────────────────────�
 echo -e "        ${W}NS TUNNELING · UPDATE SCRIPT${NC}"
 echo -e "${Y}──────────────────────────────────────────${NC}"
 echo -e "Sumber : $BASE"
-echo -e "Versi update-script: 2027-01-02.5 (NSDNS stream prioritas ping/UDPGW, poll downstream)"
+echo -e "Versi update-script: 2027-01-02.6 (NSDNS anti retx-flood, fair queue, RTO Karn)"
 echo -e "Tujuan : $SBIN_DIR (menu+helper), $SYSTEMD_DIR (unit)"
 [[ $DRY_RUN -eq 1 ]] && echo -e "${Y}Mode dry-run: tidak ada file yang dipasang.${NC}"
 if [[ $YES -eq 0 && -t 0 ]]; then
