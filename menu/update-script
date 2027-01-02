@@ -58,7 +58,7 @@ echo -e "${Y}──────────────────────�
 echo -e "        ${W}NS TUNNELING · UPDATE SCRIPT${NC}"
 echo -e "${Y}──────────────────────────────────────────${NC}"
 echo -e "Sumber : $BASE"
-echo -e "Versi update-script: 2027-01-01.4 (nginx WS 1010 tanpa http2 + bridge)"
+echo -e "Versi update-script: 2027-01-02.1 (fq_codel + sysctl UDP anti-bufferbloat)"
 echo -e "Tujuan : $SBIN_DIR (menu+helper), $SYSTEMD_DIR (unit)"
 [[ $DRY_RUN -eq 1 ]] && echo -e "${Y}Mode dry-run: tidak ada file yang dipasang.${NC}"
 if [[ $YES -eq 0 && -t 0 ]]; then
@@ -558,6 +558,73 @@ if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
             systemctl restart "$t" >/dev/null 2>&1 || true
         fi
     done
+fi
+
+# Anti-bufferbloat SlowDNS: fq_codel di interface default +
+# buffer UDP besar agar burst sesi DNS tidak drop di VPS.
+# Aman: interface dideteksi dari default route, gagal tuning
+# tidak menggagalkan update, persist lewat sysctl.d + unit
+# oneshot systemd.
+if [[ $DRY_RUN -eq 0 ]]; then
+    mkdir -p /etc/sysctl.d
+    cat > /etc/sysctl.d/99-ns-udp.conf <<'SYSCTL'
+net.core.rmem_max=16777216
+net.core.wmem_max=16777216
+net.core.rmem_default=2621440
+net.core.wmem_default=2621440
+net.ipv4.udp_mem=65536 131072 262144
+net.core.netdev_max_backlog=5000
+SYSCTL
+    if sysctl -p /etc/sysctl.d/99-ns-udp.conf >/dev/null 2>&1; then
+        echo -e "${G}sysctl UDP terpasang: rmem/wmem max 16MB, default 2.5MB.${NC}"
+    else
+        echo -e "${Y}sysctl UDP gagal diterapkan; file tetap di /etc/sysctl.d/99-ns-udp.conf${NC}"
+    fi
+    # OpenSSH keepalive toleran spike SlowDNS 800-1500ms:
+    # 30s x 6 = 180s sebelum sesi dianggap mati. Drop-in
+    # terpisah, config utama tidak disentuh; validasi dulu,
+    # rollback drop-in bila sshd -t gagal.
+    if [[ -d /etc/ssh/sshd_config.d ]] && command -v sshd >/dev/null 2>&1; then
+        cat > /etc/ssh/sshd_config.d/99-ns-keepalive.conf <<'SSHD'
+ClientAliveInterval 30
+ClientAliveCountMax 6
+TCPKeepAlive yes
+Compression no
+SSHD
+        if sshd -t 2>/dev/null; then
+            systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+            echo -e "${G}OpenSSH keepalive 30x6 (toleransi 180 dtk), Compression no.${NC}"
+        else
+            rm -f /etc/ssh/sshd_config.d/99-ns-keepalive.conf
+            echo -e "${Y}sshd -t gagal; drop-in keepalive dibatalkan.${NC}"
+        fi
+    fi
+    DEFAULT_IFACE="$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')"
+    if [[ -n "$DEFAULT_IFACE" ]] && command -v tc >/dev/null 2>&1; then
+        if tc qdisc replace dev "$DEFAULT_IFACE" root fq_codel 2>/dev/null; then
+            echo -e "${G}fq_codel aktif di $DEFAULT_IFACE (anti-bufferbloat).${NC}"
+            cat > "$SYSTEMD_DIR/ns-fq-codel.service" <<UNIT
+[Unit]
+Description=NS fq_codel anti-bufferbloat
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'IFACE=\$(ip route show default | awk "/default/ {print \\\$5; exit}"); [ -n "\$IFACE" ] && tc qdisc replace dev "\$IFACE" root fq_codel'
+[Install]
+WantedBy=multi-user.target
+UNIT
+            if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+                systemctl daemon-reload >/dev/null 2>&1 || true
+                systemctl enable ns-fq-codel.service >/dev/null 2>&1 || true
+            fi
+        else
+            echo -e "${Y}fq_codel gagal dipasang di $DEFAULT_IFACE; dilewati.${NC}"
+        fi
+    else
+        echo -e "${Y}Interface default/tc tidak ditemukan; fq_codel dilewati.${NC}"
+    fi
 fi
 
 echo -e "${Y}──────────────────────────────────────────${NC}"
