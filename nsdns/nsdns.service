@@ -1,5 +1,5 @@
 [Unit]
-Description=NSDNS SlowDNS server (NS Inject Pro, root sendiri)
+Description=NSDNS SlowDNS server (mesin baru dari nol)
 After=network-online.target slowdns-mux.service ns-dns-demux.service
 Wants=network-online.target slowdns-mux.service ns-dns-demux.service
 
@@ -15,7 +15,7 @@ ExecStartPre=-+/usr/local/sbin/ns-slowdns-rules-apply apply
 # internal ke w=256 (server snd/rcv 64/128); menaikkan flag seperti
 # SlowDNS standar (2048) TIDAK berpengaruh. -record-type hc = profil
 # MTU downstream batch yang memang dipakai klien NSDNS.
-ExecStart=/opt/nsdns/nsdns-server -listen :15354 -domain __NSDNS_DOMAIN__ -ns-host __NSDNS_HOST__ -backend 127.0.0.1:10053 -privkey-file /opt/nsdns/server-noise.key -ns-material /opt/nsdns/server-material.json -record-type hc -kcp-window 512
+ExecStart=/opt/nsdns/nsdns-server -udp :15354 -backend 127.0.0.1:109 -privkey-file /opt/nsdns/server-noise.key __NSDNS_DOMAIN__
 Environment=GOGC=300
 Restart=always
 RestartSec=3
