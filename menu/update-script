@@ -58,7 +58,7 @@ echo -e "${Y}──────────────────────�
 echo -e "        ${W}NS TUNNELING · UPDATE SCRIPT${NC}"
 echo -e "${Y}──────────────────────────────────────────${NC}"
 echo -e "Sumber : $BASE"
-echo -e "Versi update-script: 2027-01-02.2 (UDPGW udp-mini dibuat+restart+probe)"
+echo -e "Versi update-script: 2027-01-02.3 (NSDNS mesin baru dari nol, satu sesi mux prioritas)"
 echo -e "Tujuan : $SBIN_DIR (menu+helper), $SYSTEMD_DIR (unit)"
 [[ $DRY_RUN -eq 1 ]] && echo -e "${Y}Mode dry-run: tidak ada file yang dipasang.${NC}"
 if [[ $YES -eq 0 && -t 0 ]]; then
@@ -256,8 +256,35 @@ done
 case "$(uname -m)" in aarch64|arm64) NSDNS_NEW=nsdns-server-arm64;; *) NSDNS_NEW=nsdns-server;; esac
 if [[ -s "$STAGE_DIR/nsdns/$NSDNS_NEW" && -d /opt/nsdns ]]; then
     install_one "$STAGE_DIR/nsdns/$NSDNS_NEW" "/opt/nsdns/nsdns-server" 755
+    # Mesin baru: unit lama ExecStart flag lama tidak cocok.
+    _nsdom="$(head -n1 /etc/nsdns/nsdomain 2>/dev/null | tr -d '[:space:]')"
+    if [[ -n "$_nsdom" ]]; then
+        cat > "$SYSTEMD_DIR/nsdns.service" <<UNIT
+[Unit]
+Description=NSDNS SlowDNS server (mesin baru dari nol)
+After=network-online.target ns-dns-demux.service
+Wants=network-online.target ns-dns-demux.service
+[Service]
+Type=simple
+User=root
+ExecStartPre=-+/usr/local/sbin/ns-slowdns-rules-apply apply
+ExecStart=/opt/nsdns/nsdns-server -udp :15354 -backend 127.0.0.1:109 -privkey-file /opt/nsdns/server-noise.key $_nsdom
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+[Install]
+WantedBy=multi-user.target
+UNIT
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
     systemctl restart nsdns.service >/dev/null 2>&1 || true
-    echo -e "${G}NSDNS server terupdate & restart.${NC}"
+    sleep 1
+    if ss -uln 2>/dev/null | grep -q ':15354 '; then
+        echo -e "${G}NSDNS mesin baru aktif: UDP 15354 listen, NS $_nsdom, pubkey tetap $(head -n1 /etc/nsdns/server.pub 2>/dev/null).${NC}"
+    else
+        INSTALL_FAILED="$INSTALL_FAILED nsdns-tidak-listen"
+        echo -e "${R}NSDNS mesin baru TIDAK listen 15354; cek: journalctl -u nsdns -n 30${NC}"
+    fi
 fi
 mkdir -p /usr/local/bin 2>/dev/null || true
 [[ -s "$STAGE_DIR/media/ns-udpgw" ]] && install_one "$STAGE_DIR/media/ns-udpgw" "/usr/local/bin/ns-udpgw" 755
