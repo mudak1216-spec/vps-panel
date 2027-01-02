@@ -58,7 +58,7 @@ echo -e "${Y}──────────────────────�
 echo -e "        ${W}NS TUNNELING · UPDATE SCRIPT${NC}"
 echo -e "${Y}──────────────────────────────────────────${NC}"
 echo -e "Sumber : $BASE"
-echo -e "Versi update-script: 2027-01-02.1 (fq_codel + sysctl UDP anti-bufferbloat)"
+echo -e "Versi update-script: 2027-01-02.2 (UDPGW udp-mini dibuat+restart+probe)"
 echo -e "Tujuan : $SBIN_DIR (menu+helper), $SYSTEMD_DIR (unit)"
 [[ $DRY_RUN -eq 1 ]] && echo -e "${Y}Mode dry-run: tidak ada file yang dipasang.${NC}"
 if [[ $YES -eq 0 && -t 0 ]]; then
@@ -261,6 +261,43 @@ if [[ -s "$STAGE_DIR/nsdns/$NSDNS_NEW" && -d /opt/nsdns ]]; then
 fi
 mkdir -p /usr/local/bin 2>/dev/null || true
 [[ -s "$STAGE_DIR/media/ns-udpgw" ]] && install_one "$STAGE_DIR/media/ns-udpgw" "/usr/local/bin/ns-udpgw" 755
+# UDPGW: dulu update hanya memasang binary ns-udpgw, unit udp-mini
+# tidak pernah dibuat/di-restart di jalur update, jadi klien selalu
+# "UDPGW tidak tersedia (7300/7200/7100)" walau binary ada.
+# Buat unit bila hilang, enable+restart, lalu probe port listen.
+UDPGW_OK=0
+for _n in 1 2 3; do
+    case $_n in 1) _uport=7100;; 2) _uport=7200;; 3) _uport=7300;; esac
+    _uf="$SYSTEMD_DIR/udp-mini-$_n.service"
+    if [[ ! -s "$_uf" ]]; then
+        cat > "$_uf" <<UNIT
+[Unit]
+Description=NS UDPGW (udp-mini $_n port $_uport)
+After=network-online.target
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/ns-udpgw $_uport
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=multi-user.target
+UNIT
+    fi
+done
+systemctl daemon-reload >/dev/null 2>&1 || true
+for _n in 1 2 3; do
+    systemctl enable "udp-mini-$_n" >/dev/null 2>&1 || true
+    systemctl restart "udp-mini-$_n" >/dev/null 2>&1 || true
+done
+sleep 1
+for _uport in 7100 7200 7300; do
+    if ss -tln 2>/dev/null | grep -q ":$_uport "; then UDPGW_OK=$((UDPGW_OK+1)); fi
+done
+if [[ $UDPGW_OK -gt 0 ]]; then
+    echo -e "${G}UDPGW aktif: $UDPGW_OK/3 port (7100/7200/7300).${NC}"
+else
+    INSTALL_FAILED="$INSTALL_FAILED udpgw-tidak-listen"
+    echo -e "${R}UDPGW TIDAK listen di 7100/7200/7300 sesudah restart udp-mini; cek: journalctl -u udp-mini-3 -n 30${NC}"
+fi
 # HAProxy: TLS 443 -> handler HTTPS, HTTP -> plain, SSH polos 443/80
 # yang diam menunggu banner server -> Dropbear. Kegagalan di sini HARUS
 # terlihat dan menggagalkan update (INSTALL_FAILED), bukan diam-diam
